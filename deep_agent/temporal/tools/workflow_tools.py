@@ -86,20 +86,21 @@ def _parse_note(note: str) -> dict[str, str]:
 
 
 async def count_user_workflows(user_id: str) -> int:
-    """Count how many workflow schedules a user owns."""
-    try:
-        client = await get_temporal_client()
-        count = 0
-        async for sched in await client.list_schedules():
-            if not sched.id.startswith(_SCHED_PREFIX):
-                continue
-            note = sched.schedule.state.note if sched.schedule.state else ""
-            parsed = _parse_note(note)
-            if parsed.get("created_by") == user_id:
-                count += 1
-        return count
-    except Exception:
-        return 0
+    """Count how many workflow schedules a user owns.
+
+    Raises on Temporal errors so the caller fails closed (denies creation)
+    rather than silently allowing unlimited workflows.
+    """
+    client = await get_temporal_client()
+    count = 0
+    async for sched in await client.list_schedules():
+        if not sched.id.startswith(_SCHED_PREFIX):
+            continue
+        note = sched.schedule.state.note if sched.schedule.state else ""
+        parsed = _parse_note(note)
+        if parsed.get("created_by") == user_id:
+            count += 1
+    return count
 
 
 async def create_workflow(
@@ -375,7 +376,13 @@ async def update_workflow(
                 schedule.spec = ScheduleSpec(cron_expressions=[cron])
                 wf_name = name.removeprefix(_SCHED_PREFIX)
                 if schedule.state:
-                    schedule.state.note = f"{wf_name} | {cron}"
+                    existing = _parse_note(schedule.state.note or "")
+                    owner = existing.get("created_by", "")
+                    schedule.state.note = (
+                        f"{wf_name} | {cron} | {owner}"
+                        if owner
+                        else f"{wf_name} | {cron}"
+                    )
 
             return ScheduleUpdate(schedule=schedule)
 

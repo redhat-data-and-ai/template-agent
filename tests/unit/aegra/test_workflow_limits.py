@@ -71,13 +71,15 @@ class TestCountUserWorkflows:
         assert count == 0
 
     @pytest.mark.asyncio
-    async def test_returns_zero_on_error(self):
-        with patch(
-            "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
-            side_effect=Exception("connection failed"),
+    async def test_raises_on_temporal_error(self):
+        with (
+            patch(
+                "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
+                side_effect=Exception("connection failed"),
+            ),
+            pytest.raises(Exception, match="connection failed"),
         ):
-            count = await count_user_workflows("alice")
-        assert count == 0
+            await count_user_workflows("alice")
 
     @pytest.mark.asyncio
     async def test_skips_non_sched_prefix(self):
