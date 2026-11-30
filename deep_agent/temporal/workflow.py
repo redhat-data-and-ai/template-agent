@@ -79,6 +79,7 @@ class BlueprintWorkflow:
                 message=blueprint["prompt"],
                 timeout=timeout_s,
                 service_account=blueprint.get("service_account", ""),
+                workflow_name=blueprint.get("name", ""),
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
