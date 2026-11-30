@@ -13,6 +13,7 @@ class AgentCall(BaseModel):
     environment: str = "preprod"
     message: str
     timeout: int = 300
+    service_account: str = ""
 
 
 class StepResponse(BaseModel):

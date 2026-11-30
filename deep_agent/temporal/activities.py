@@ -87,7 +87,7 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
     )
 
     base = _agent_base_url(gw, call.environment, call.org, call.agent)
-    sa_username = temporal_config.sa_username
+    sa_username = call.service_account or temporal_config.sa_username
 
     async with client:
         resp = await client.post(

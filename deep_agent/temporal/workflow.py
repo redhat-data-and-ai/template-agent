@@ -78,6 +78,7 @@ class BlueprintWorkflow:
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
                 timeout=timeout_s,
+                service_account=blueprint.get("service_account", ""),
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
@@ -109,6 +110,10 @@ class BlueprintWorkflow:
                     ),
                     message=message,
                     timeout=step_timeout,
+                    service_account=step.get(
+                        "service_account",
+                        blueprint.get("service_account", ""),
+                    ),
                 )
                 resp = await self._invoke_agent(call, retry)
                 if resp.error:
