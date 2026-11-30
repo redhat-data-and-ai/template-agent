@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 pytest.importorskip("presidio_analyzer")
 
+pytestmark = pytest.mark.slow
+
 from deep_agent.src.pii.config import ActionType, PIIRule
 from deep_agent.src.pii.detector import PIIMatch
 from deep_agent.src.pii.presidio_detector import PresidioDetector, _RULE_TO_ENTITY
