@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-
 import structlog
 from temporalio.client import Client
 
@@ -24,35 +22,16 @@ def get_auth_provider() -> AifAuthProvider:
     return _auth
 
 
-class _RefreshableMetadata(Mapping[str, str]):
-    """Metadata wrapper that refreshes JWT on every access via __iter__.
-
-    Temporal SDK reads rpc_metadata on each gRPC call. This ensures
-    the JWT is always fresh without a custom interceptor.
-    """
-
-    def __init__(self, provider: AifAuthProvider) -> None:
-        self._provider = provider
-        self._cached: dict[str, str] = {}
-
-    async def refresh(self) -> None:
-        self._cached = await self._provider.temporal_metadata()
-
-    def __getitem__(self, key: str) -> str:
-        return self._cached[key]
-
-    def __iter__(self) -> Iterator[str]:
-        """Iterate over metadata keys."""
-        return iter(self._cached)
-
-    def __len__(self) -> int:
-        return len(self._cached)
-
-
 async def get_temporal_client() -> Client:
-    """Return the shared Temporal Client. Creates on first call."""
+    """Return the shared Temporal Client. Creates on first call.
+
+    Refreshes rpc_metadata on every call so cached clients use current
+    credentials. The refresh is cheap (returns cached token until near
+    expiry).
+    """
     global _client
     if _client is not None:
+        _client.rpc_metadata = await get_auth_provider().temporal_metadata()
         return _client
 
     auth = get_auth_provider()
@@ -62,12 +41,14 @@ async def get_temporal_client() -> Client:
         temporal_config.host,
         namespace=temporal_config.namespace,
         rpc_metadata=rpc_metadata,
+        tls=temporal_config.tls_enabled,
     )
     logger.info(
         "temporal_client_connected",
         host=temporal_config.host,
         namespace=temporal_config.namespace,
         auth_enabled=auth.enabled,
+        tls=temporal_config.tls_enabled,
     )
     return _client
 

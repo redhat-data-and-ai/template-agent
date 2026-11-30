@@ -1,12 +1,12 @@
-"""Workflow management MCP tools — CRUD on Temporal schedules.
+"""Workflow management tools — CRUD on Temporal schedules.
 
-Used by the LangGraph agent via MCP protocol for chat-based workflow management.
-Also reused by workflow_routes.py REST API for form-based management.
+Used by workflow_routes.py REST API for form-based management.
 All tools share the same Temporal Client singleton.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -19,12 +19,49 @@ logger = structlog.get_logger()
 
 _GATEWAY_URL = os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
 _AGENT_NAME = os.environ.get(
-    "AIF_AGENT_NAME", os.environ.get("DEPLOYED_AGENT_NAME", "local-agent")
+    "AIF_AGENT_NAME",
+    os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
 )
 _AGENT_ORG = os.environ.get(
     "AIF_AGENT_ORG", os.environ.get("DEPLOYED_AGENT_ORG", "aurora")
 )
 _AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
+
+_SCHED_PREFIX = "sched-"
+
+
+def _to_schedule_id(name: str) -> str:
+    """Convert a workflow name to a schedule ID.
+
+    Always prepends the prefix. Callers must pass the raw
+    workflow name, never a schedule ID.
+    """
+    return f"{_SCHED_PREFIX}{name}"
+
+
+def _safe_literal(value: str) -> str:
+    """Escape a string for use in a Temporal visibility query literal."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _decode_blueprint(action: Any) -> dict[str, Any]:
+    """Decode the blueprint dict from a schedule action's args.
+
+    Temporal 1.36.0 may store args as protobuf Payload objects
+    rather than plain dicts.
+    """
+    if not hasattr(action, "args") or not action.args:
+        return {}
+    raw = action.args[0]
+    if isinstance(raw, dict):
+        return raw
+    if hasattr(raw, "data"):
+        try:
+            result: dict[str, Any] = json.loads(raw.data)
+            return result
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+    return {}
 
 
 async def create_workflow(
@@ -33,6 +70,8 @@ async def create_workflow(
     cron: str,
     service_account: str = "",
     metadata: dict[str, Any] | None = None,
+    timeout_minutes: int = 30,
+    retries: int = 3,
 ) -> dict[str, Any]:
     """Create a scheduled workflow that runs the agent on a cron schedule.
 
@@ -42,6 +81,8 @@ async def create_workflow(
         cron: Cron expression (e.g., '0 9 * * MON' = every Monday 9 AM)
         service_account: Optional service account name for headless auth
         metadata: Optional key-value pairs passed to the Worker at runtime
+        timeout_minutes: Max execution time in minutes (default 30)
+        retries: Max retry attempts (default 3)
     """
     try:
         client = await get_temporal_client()
@@ -54,7 +95,7 @@ async def create_workflow(
             ScheduleState,
         )
 
-        schedule_id = f"sched-{name}"
+        schedule_id = _to_schedule_id(name)
         await client.create_schedule(
             id=schedule_id,
             schedule=Schedule(
@@ -69,8 +110,10 @@ async def create_workflow(
                         "org": _AGENT_ORG,
                         "environment": _AGENT_ENV,
                         "metadata": metadata or {},
+                        "timeout_minutes": timeout_minutes,
+                        "retries": retries,
                     },
-                    id=f"wf-{name}" + "-{{.ScheduledTime.Format `20060102-150405`}}",
+                    id=(f"wf-{name}-{{{{.ScheduledTime.Format `20060102-150405`}}}}"),
                     task_queue=temporal_config.task_queue,
                 ),
                 spec=ScheduleSpec(cron_expressions=[cron]),
@@ -84,13 +127,16 @@ async def create_workflow(
             "id": schedule_id,
             "name": name,
             "cron": cron,
-            "message": f"Workflow '{name}' created and scheduled with cron '{cron}'.",
+            "message": (f"Workflow '{name}' created and scheduled with cron '{cron}'."),
         }
     except Exception as e:
         if "already" in str(e).lower():
             return {
                 "status": "error",
-                "message": f"Workflow '{name}' already exists. Use a different name or delete it first.",
+                "message": (
+                    f"Workflow '{name}' already exists."
+                    " Use a different name or delete it first."
+                ),
             }
         logger.error("workflow_create_failed", error=str(e))
         return {"status": "error", "message": str(e)}
@@ -102,7 +148,7 @@ async def list_workflows() -> dict[str, Any]:
         client = await get_temporal_client()
         workflows = []
         async for sched in await client.list_schedules():
-            if not sched.id.startswith("sched-"):
+            if not sched.id.startswith(_SCHED_PREFIX):
                 continue
             next_runs = sched.info.next_action_times or []
             recent = sched.info.recent_actions or []
@@ -116,21 +162,23 @@ async def list_workflows() -> dict[str, Any]:
                 cron = cron_exprs[0]
             workflows.append(
                 {
-                    "name": sched.id.removeprefix("sched-"),
+                    "name": sched.id.removeprefix(_SCHED_PREFIX),
                     "id": sched.id,
                     "status": "paused" if paused else "active",
                     "cron": cron,
-                    "next_run": str(next_runs[0]) if next_runs else "not scheduled",
-                    "last_run": str(recent[-1].started_at) if recent else "never",
+                    "next_run": (str(next_runs[0]) if next_runs else "not scheduled"),
+                    "last_run": (str(recent[-1].started_at) if recent else "never"),
                 }
             )
         return {
             "status": "success",
             "count": len(workflows),
             "workflows": workflows,
-            "message": f"Found {len(workflows)} workflow(s)."
-            if workflows
-            else "No workflows found.",
+            "message": (
+                f"Found {len(workflows)} workflow(s)."
+                if workflows
+                else "No workflows found."
+            ),
         }
     except Exception as e:
         logger.error("workflow_list_failed", error=str(e))
@@ -141,7 +189,7 @@ async def delete_workflow(name: str) -> dict[str, Any]:
     """Delete a scheduled workflow."""
     try:
         client = await get_temporal_client()
-        schedule_id = name if name.startswith("sched-") else f"sched-{name}"
+        schedule_id = _to_schedule_id(name)
         await client.get_schedule_handle(schedule_id).delete()
         logger.info("workflow_deleted", name=name)
         return {
@@ -151,30 +199,48 @@ async def delete_workflow(name: str) -> dict[str, Any]:
     except Exception:
         return {
             "status": "error",
-            "message": f"Workflow '{name}' not found or could not be deleted.",
+            "message": (f"Workflow '{name}' not found or could not be deleted."),
         }
 
 
 async def pause_workflow(name: str) -> dict[str, Any]:
-    """Pause a scheduled workflow."""
+    """Pause a scheduled workflow without changing its note metadata."""
     try:
         client = await get_temporal_client()
-        schedule_id = name if name.startswith("sched-") else f"sched-{name}"
-        await client.get_schedule_handle(schedule_id).pause(note="Paused via chat")
-        return {"status": "success", "message": f"Workflow '{name}' paused."}
+        schedule_id = _to_schedule_id(name)
+        handle = client.get_schedule_handle(schedule_id)
+        desc = await handle.describe()
+        existing_note = desc.schedule.state.note if desc.schedule.state else ""
+        await handle.pause(note=existing_note or "Paused")
+        return {
+            "status": "success",
+            "message": f"Workflow '{name}' paused.",
+        }
     except Exception as e:
-        return {"status": "error", "message": f"Could not pause '{name}': {e}"}
+        return {
+            "status": "error",
+            "message": f"Could not pause '{name}': {e}",
+        }
 
 
 async def resume_workflow(name: str) -> dict[str, Any]:
-    """Resume a paused workflow."""
+    """Resume a paused workflow without changing its note metadata."""
     try:
         client = await get_temporal_client()
-        schedule_id = name if name.startswith("sched-") else f"sched-{name}"
-        await client.get_schedule_handle(schedule_id).unpause(note="Resumed via chat")
-        return {"status": "success", "message": f"Workflow '{name}' resumed."}
+        schedule_id = _to_schedule_id(name)
+        handle = client.get_schedule_handle(schedule_id)
+        desc = await handle.describe()
+        existing_note = desc.schedule.state.note if desc.schedule.state else ""
+        await handle.unpause(note=existing_note or "Resumed")
+        return {
+            "status": "success",
+            "message": f"Workflow '{name}' resumed.",
+        }
     except Exception as e:
-        return {"status": "error", "message": f"Could not resume '{name}': {e}"}
+        return {
+            "status": "error",
+            "message": f"Could not resume '{name}': {e}",
+        }
 
 
 async def update_workflow(
@@ -188,51 +254,73 @@ async def update_workflow(
     """Update an existing scheduled workflow's cron, prompt, or settings."""
     try:
         client = await get_temporal_client()
-        schedule_id = name if name.startswith("sched-") else f"sched-{name}"
+        schedule_id = _to_schedule_id(name)
         handle = client.get_schedule_handle(schedule_id)
 
-        from temporalio.client import ScheduleUpdate
+        from temporalio.client import (
+            ScheduleActionStartWorkflow,
+            ScheduleSpec,
+            ScheduleUpdate,
+        )
 
-        async def updater(input: Any) -> ScheduleUpdate:
+        async def updater(
+            input: Any,
+        ) -> ScheduleUpdate:
             schedule = input.description.schedule
             action = schedule.action
-            if hasattr(action, "args") and action.args:
-                blueprint = action.args[0]
-                if isinstance(blueprint, dict):
-                    if prompt is not None:
-                        blueprint["prompt"] = prompt
-                    if service_account is not None:
-                        blueprint["service_account"] = service_account
-                    if timeout_minutes is not None:
-                        blueprint["timeout_minutes"] = timeout_minutes
-                    if retries is not None:
-                        blueprint["retries"] = retries
-            if cron is not None:
-                from temporalio.client import ScheduleSpec
 
+            blueprint = _decode_blueprint(action)
+            changed = False
+            if prompt is not None:
+                blueprint["prompt"] = prompt
+                changed = True
+            if service_account is not None:
+                blueprint["service_account"] = service_account
+                changed = True
+            if timeout_minutes is not None:
+                blueprint["timeout_minutes"] = timeout_minutes
+                changed = True
+            if retries is not None:
+                blueprint["retries"] = retries
+                changed = True
+
+            if changed and isinstance(action, ScheduleActionStartWorkflow):
+                action.args = [blueprint]
+
+            if cron is not None:
                 schedule.spec = ScheduleSpec(cron_expressions=[cron])
-                wf_name = name.removeprefix("sched-")
+                wf_name = name.removeprefix(_SCHED_PREFIX)
                 if schedule.state:
                     schedule.state.note = f"{wf_name} | {cron}"
+
             return ScheduleUpdate(schedule=schedule)
 
         await handle.update(updater)
         logger.info("workflow_updated", name=name, cron=cron, prompt=bool(prompt))
-        return {"status": "success", "message": f"Workflow '{name}' updated."}
+        return {
+            "status": "success",
+            "message": f"Workflow '{name}' updated.",
+        }
     except Exception as e:
         logger.error("workflow_update_failed", error=str(e))
-        return {"status": "error", "message": f"Could not update '{name}': {e}"}
+        return {
+            "status": "error",
+            "message": f"Could not update '{name}': {e}",
+        }
 
 
 async def trigger_workflow(name: str) -> dict[str, Any]:
     """Trigger a workflow to run immediately."""
     try:
         client = await get_temporal_client()
-        schedule_id = name if name.startswith("sched-") else f"sched-{name}"
+        schedule_id = _to_schedule_id(name)
         await client.get_schedule_handle(schedule_id).trigger()
         return {
             "status": "success",
-            "message": f"Workflow '{name}' triggered. It will run shortly.",
+            "message": (f"Workflow '{name}' triggered. It will run shortly."),
         }
     except Exception as e:
-        return {"status": "error", "message": f"Could not trigger '{name}': {e}"}
+        return {
+            "status": "error",
+            "message": f"Could not trigger '{name}': {e}",
+        }

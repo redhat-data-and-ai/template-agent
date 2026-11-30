@@ -9,6 +9,8 @@ import time
 import httpx
 import structlog
 
+from deep_agent.temporal.config import temporal_config
+
 logger = structlog.get_logger()
 
 
@@ -88,9 +90,7 @@ class AifAuthProvider:
         """True when Temporal Server auth is configured with dedicated credentials.
 
         Requires AIF_AUTH_TEMPORAL_CLIENT_ID and AIF_AUTH_TEMPORAL_CLIENT_SECRET
-        to be set to values DIFFERENT from the GW credentials. Using the same
-        client for both fails because GW uses password grant while Temporal
-        needs client_credentials — not all Keycloak clients support both.
+        to be set to values DIFFERENT from the GW credentials.
         """
         if not self._temporal_client_id or not self._temporal_client_secret:
             return False
@@ -116,7 +116,8 @@ class AifAuthProvider:
 
     async def _password_grant(self) -> None:
         logger.info("temporal_gw_token_acquiring", token_url=self._token_url)
-        async with httpx.AsyncClient(timeout=15) as client:
+        ssl_verify = temporal_config.ssl_verify
+        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
             resp = await client.post(
                 self._token_url,
                 data={
@@ -135,12 +136,14 @@ class AifAuthProvider:
         self._gw_refresh = data.get("refresh_token", "")
         self._gw_expires_at = time.time() + data.get("expires_in", 300)
         logger.info(
-            "temporal_gw_token_acquired", expires_in=data.get("expires_in", 300)
+            "temporal_gw_token_acquired",
+            expires_in=data.get("expires_in", 300),
         )
 
     async def _client_credentials_grant(self) -> None:
         logger.info("temporal_jwt_acquiring", token_url=self._token_url)
-        async with httpx.AsyncClient(timeout=15) as client:
+        ssl_verify = temporal_config.ssl_verify
+        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
             resp = await client.post(
                 self._token_url,
                 data={

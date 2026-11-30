@@ -46,5 +46,10 @@ class TemporalConfig:
         """Whether to verify SSL certificates on outbound HTTP calls."""
         return os.environ.get("AIF_SSL_VERIFY", "true").lower() not in ("false", "0")
 
+    @property
+    def tls_enabled(self) -> bool:
+        """Whether to use TLS for Temporal gRPC. Defaults to False for dev server."""
+        return os.environ.get("TEMPORAL_TLS", "false").lower() in ("true", "1")
+
 
 temporal_config = TemporalConfig()
