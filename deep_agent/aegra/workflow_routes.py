@@ -80,8 +80,13 @@ def _check_temporal() -> None:
 
 
 async def _require_auth(request: Request) -> str:
-    """Require authenticated user. Returns user_id or raises 401."""
-    return await authenticated_user_id(request, reject_anonymous=True)
+    """Require privileged role (owner/admin/builder) for workflow management.
+
+    Users with the 'user' role receive 403 Forbidden.
+    """
+    return await authenticated_user_id(
+        request, reject_anonymous=True, developer_only=True
+    )
 
 
 def _validate_name(name: str) -> None:
