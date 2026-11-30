@@ -14,7 +14,7 @@ from deep_agent.temporal.config import temporal_config
 logger = structlog.get_logger()
 
 
-class AifAuthProvider:
+class TemporalAuthProvider:
     """Single auth wrapper for all Temporal connections.
 
     - temporal_metadata(): JWT for Temporal Server gRPC

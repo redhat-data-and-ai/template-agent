@@ -5,20 +5,20 @@ from __future__ import annotations
 import structlog
 from temporalio.client import Client
 
-from deep_agent.temporal.auth import AifAuthProvider
+from deep_agent.temporal.auth import TemporalAuthProvider
 from deep_agent.temporal.config import temporal_config
 
 logger = structlog.get_logger()
 
 _client: Client | None = None
-_auth: AifAuthProvider | None = None
+_auth: TemporalAuthProvider | None = None
 
 
-def get_auth_provider() -> AifAuthProvider:
+def get_auth_provider() -> TemporalAuthProvider:
     """Return the shared auth provider singleton."""
     global _auth
     if _auth is None:
-        _auth = AifAuthProvider()
+        _auth = TemporalAuthProvider()
     return _auth
 
 

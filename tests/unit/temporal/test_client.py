@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import deep_agent.temporal.client as client_mod
-from deep_agent.temporal.auth import AifAuthProvider
+from deep_agent.temporal.auth import TemporalAuthProvider
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +23,7 @@ class TestGetAuthProvider:
         p1 = client_mod.get_auth_provider()
         p2 = client_mod.get_auth_provider()
         assert p1 is p2
-        assert isinstance(p1, AifAuthProvider)
+        assert isinstance(p1, TemporalAuthProvider)
 
     def test_returns_same_instance(self):
         p = client_mod.get_auth_provider()
@@ -38,7 +38,7 @@ class TestGetTemporalClient:
         mock_client.rpc_metadata = {}
 
         with patch.object(
-            AifAuthProvider,
+            TemporalAuthProvider,
             "temporal_metadata",
             new_callable=AsyncMock,
             return_value={},
@@ -59,7 +59,7 @@ class TestGetTemporalClient:
         client_mod._client = mock_client
 
         with patch.object(
-            AifAuthProvider,
+            TemporalAuthProvider,
             "temporal_metadata",
             new_callable=AsyncMock,
             return_value={},
@@ -75,7 +75,7 @@ class TestGetTemporalClient:
 
         new_meta = {"authorization": "Bearer refreshed"}
         with patch.object(
-            AifAuthProvider,
+            TemporalAuthProvider,
             "temporal_metadata",
             new_callable=AsyncMock,
             return_value=new_meta,
