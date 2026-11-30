@@ -47,4 +47,29 @@ if [ -n "$CA_PEM" ]; then
   echo "INFO: Custom CA bundle configured at $BUNDLE_PATH" >&2
 fi
 
+
+# Start Temporal MCP server with watchdog if TEMPORAL_HOST is set.
+# The MCP server runs as a background process in the same container,
+# sharing the same image and env vars. The watchdog restarts it if it dies.
+# Future: convert to sidecar container for better isolation (see docs/SIDECAR-MIGRATION.md).
+if [ -n "$TEMPORAL_HOST" ]; then
+  TEMPORAL_MCP_PORT="${TEMPORAL_MCP_PORT:-5003}"
+  echo "INFO: Starting Temporal MCP server on port $TEMPORAL_MCP_PORT" >&2
+  /app/.venv/bin/python -m deep_agent.temporal.mcp_server &
+  MCP_PID=$!
+
+  # Watchdog: check every 30s, restart if process died
+  (
+    while true; do
+      sleep 30
+      if ! kill -0 "$MCP_PID" 2>/dev/null; then
+        echo "WARN: Temporal MCP server (PID $MCP_PID) died, restarting" >&2
+        /app/.venv/bin/python -m deep_agent.temporal.mcp_server &
+        MCP_PID=$!
+        echo "INFO: Temporal MCP server restarted (PID $MCP_PID)" >&2
+      fi
+    done
+  ) &
+fi
+
 exec "$@"
