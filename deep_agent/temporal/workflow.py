@@ -22,7 +22,7 @@ with workflow.unsafe.imports_passed_through():
         WorkflowState,
     )
 
-RETRY = RetryPolicy(
+DEFAULT_RETRY = RetryPolicy(
     maximum_attempts=3,
     initial_interval=timedelta(seconds=5),
     backoff_coefficient=2.0,
@@ -54,19 +54,29 @@ class BlueprintWorkflow:
         """Execute the blueprint — agent steps and optional approval gates."""
         self._state.workflow_name = blueprint.get("name", "workflow")
 
+        timeout_s = blueprint.get("timeout_minutes", 5) * 60
+        max_attempts = blueprint.get("retries", 3)
+        retry = RetryPolicy(
+            maximum_attempts=max_attempts,
+            initial_interval=timedelta(seconds=5),
+            backoff_coefficient=2.0,
+            maximum_interval=timedelta(minutes=1),
+        )
+
         if "steps" not in blueprint and "prompt" in blueprint:
             call = AgentCall(
                 agent=blueprint.get("agent", "local-agent"),
                 org=blueprint.get("org", "aurora"),
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
+                timeout=timeout_s,
             )
             self._state.current_step = "invoke"
             resp: StepResponse = await workflow.execute_activity(
                 invoke_aif_agent,
                 call,
-                start_to_close_timeout=timedelta(seconds=call.timeout + 30),
-                retry_policy=RETRY,
+                start_to_close_timeout=timedelta(seconds=timeout_s + 30),
+                retry_policy=retry,
             )
             self._state.step_outputs["invoke"] = resp.output
             if resp.error:
@@ -86,20 +96,22 @@ class BlueprintWorkflow:
                 message = self._resolve(
                     step.get("message_template", step.get("prompt", ""))
                 )
+                step_timeout = step.get("timeout", timeout_s)
                 call = AgentCall(
                     agent=step.get("agent", blueprint.get("agent", "local-agent")),
                     org=step.get("org", blueprint.get("org", "aurora")),
                     environment=step.get(
-                        "environment", blueprint.get("environment", "preprod")
+                        "environment",
+                        blueprint.get("environment", "preprod"),
                     ),
                     message=message,
-                    timeout=step.get("timeout", 300),
+                    timeout=step_timeout,
                 )
                 resp = await workflow.execute_activity(
                     invoke_aif_agent,
                     call,
-                    start_to_close_timeout=timedelta(seconds=call.timeout + 30),
-                    retry_policy=RETRY,
+                    start_to_close_timeout=timedelta(seconds=step_timeout + 30),
+                    retry_policy=retry,
                 )
                 self._state.step_outputs[step_id] = resp.output
                 if resp.error:
@@ -111,7 +123,6 @@ class BlueprintWorkflow:
             elif step_type == "approval":
                 self._state.current_step = step_id
                 self._state.waiting_for_approval = True
-                self._approval = None
                 try:
                     timeout_hours = step.get("timeout_hours", 24)
                     await workflow.wait_condition(
@@ -125,20 +136,21 @@ class BlueprintWorkflow:
                     return self._state
 
                 self._state.waiting_for_approval = False
-                self._state.approval = (
-                    self._approval.model_dump() if self._approval else None
-                )
+                decision = self._approval
+                self._approval = None
+                self._state.approval = decision.model_dump() if decision else None
                 self._state.steps_completed.append(step_id)
 
-                if not self._approval.approved:  # type: ignore[attr-defined]
+                if decision is not None and not decision.approved:
                     self._state.current_step = "rejected"
-                    self._state.error = f"Rejected by {self._approval.reviewer}"  # type: ignore[attr-defined]
+                    self._state.error = f"Rejected by {decision.reviewer}"
                     return self._state
 
         self._state.current_step = "completed"
         return self._state
 
     def _resolve(self, template: str) -> str:
+        """Resolve template variables like {prev.output}."""
         result = template
         if "{prev.output}" in result:
             result = result.replace("{prev.output}", self._last_output())
@@ -147,6 +159,7 @@ class BlueprintWorkflow:
         return result
 
     def _last_output(self) -> str:
+        """Return the most recent step output."""
         if not self._state.step_outputs:
             return ""
         return list(self._state.step_outputs.values())[-1]

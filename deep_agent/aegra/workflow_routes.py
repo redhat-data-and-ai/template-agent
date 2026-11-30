@@ -17,6 +17,7 @@ Routes:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -25,6 +26,10 @@ from pydantic import BaseModel
 from deep_agent.aegra.auth_helpers import authenticated_user_id
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.tools.workflow_tools import (
+    _decode_blueprint,
+    _to_schedule_id,
+)
 from deep_agent.temporal.tools.workflow_tools import (
     create_workflow as _create_wf,
 )
@@ -52,18 +57,30 @@ logger = get_python_logger()
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
+_SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
 
 def _check_temporal() -> None:
     """Raise 503 if Temporal is not configured."""
     if not temporal_config.enabled:
         raise HTTPException(
-            status_code=503, detail="Temporal not configured for this agent"
+            status_code=503,
+            detail="Temporal not configured for this agent",
         )
 
 
 async def _require_auth(request: Request) -> str:
     """Require authenticated user. Returns user_id or raises 401."""
     return await authenticated_user_id(request, reject_anonymous=True)
+
+
+def _validate_name(name: str) -> None:
+    """Reject workflow names that are not safe identifiers."""
+    if not _SAFE_NAME_RE.match(name):
+        raise HTTPException(
+            status_code=400,
+            detail="Workflow name must contain only alphanumeric characters, hyphens, and underscores.",
+        )
 
 
 class CreateWorkflowRequest(BaseModel):
@@ -116,8 +133,15 @@ async def create_workflow(
     """Create a new workflow schedule."""
     await _require_auth(request)
     _check_temporal()
+    _validate_name(req.name)
     result = await _create_wf(
-        req.name, req.prompt, req.cron, req.service_account, req.metadata
+        req.name,
+        req.prompt,
+        req.cron,
+        req.service_account,
+        req.metadata,
+        timeout_minutes=req.timeout_minutes,
+        retries=req.retries,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -126,11 +150,15 @@ async def create_workflow(
 
 
 @router.get("", response_model=list[WorkflowSummary])
-async def list_workflows_route(request: Request) -> list[WorkflowSummary]:
+async def list_workflows_route(
+    request: Request,
+) -> list[WorkflowSummary]:
     """List all workflow schedules."""
     await _require_auth(request)
     _check_temporal()
     result = await _list_wf()
+    if result.get("status") == "error":
+        raise HTTPException(status_code=500, detail=result["message"])
     workflows = result.get("workflows", [])
     return [
         WorkflowSummary(
@@ -150,27 +178,16 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     """Get workflow details including blueprint prompt and settings."""
     await _require_auth(request)
     _check_temporal()
+    _validate_name(workflow_id)
     client = await get_temporal_client()
-    sid = workflow_id if workflow_id.startswith("sched-") else f"sched-{workflow_id}"
+    sid = _to_schedule_id(workflow_id)
     try:
         handle = client.get_schedule_handle(sid)
         desc = await handle.describe()
     except Exception:
         raise HTTPException(status_code=404, detail="Workflow not found")
 
-    import json as _json
-
-    blueprint: dict[str, Any] = {}
-    action = desc.schedule.action
-    if hasattr(action, "args") and action.args:
-        raw = action.args[0]
-        if isinstance(raw, dict):
-            blueprint = raw
-        elif hasattr(raw, "data"):
-            try:
-                blueprint = _json.loads(raw.data)
-            except Exception:
-                pass
+    blueprint = _decode_blueprint(desc.schedule.action)
 
     note = desc.schedule.state.note if desc.schedule.state else ""
     cron = note.split(" | ", 1)[1] if " | " in note else None
@@ -180,14 +197,14 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
 
     return {
         "id": sid,
-        "name": sid.removeprefix("sched-"),
+        "name": workflow_id,
         "prompt": blueprint.get("prompt", ""),
         "description": blueprint.get("description", ""),
         "cron": cron,
         "service_account": blueprint.get("service_account", ""),
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
-        "paused": desc.schedule.state.paused if desc.schedule.state else False,
+        "paused": (desc.schedule.state.paused if desc.schedule.state else False),
         "num_actions": desc.info.num_actions,
         "next_action_times": [str(t) for t in (desc.info.next_action_times or [])],
     }
@@ -195,7 +212,9 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
 
 @router.put("/{workflow_id}")
 async def update_workflow(
-    request: Request, workflow_id: str, req: UpdateWorkflowRequest
+    request: Request,
+    workflow_id: str,
+    req: UpdateWorkflowRequest,
 ) -> dict[str, Any]:
     """Update an existing workflow's cron, prompt, or settings."""
     await _require_auth(request)
@@ -250,17 +269,21 @@ async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSumma
     """List past runs for a workflow."""
     await _require_auth(request)
     _check_temporal()
+    _validate_name(workflow_id)
     client = await get_temporal_client()
-    name = workflow_id.removeprefix("sched-")
+    sid = _to_schedule_id(workflow_id)
+    safe_sid = sid.replace("\\", "\\\\").replace('"', '\\"')
     runs: list[WorkflowRunSummary] = []
-    async for wf in client.list_workflows(query=f'WorkflowId STARTS_WITH "wf-{name}-"'):
+    async for wf in client.list_workflows(
+        query=f'TemporalScheduledById = "{safe_sid}"',
+    ):
         runs.append(
             WorkflowRunSummary(
-                run_id=wf.id,
+                run_id=wf.run_id or wf.id,
                 workflow_id=workflow_id,
                 status=str(wf.status),
                 start_time=str(wf.start_time),
-                close_time=str(wf.close_time) if wf.close_time else None,
+                close_time=(str(wf.close_time) if wf.close_time else None),
             )
         )
     return runs

@@ -1,6 +1,7 @@
 """In-process Temporal Worker — runs as background asyncio task inside the agent.
 
 Guarded by TEMPORAL_HOST env var. If not set, Worker does not start.
+Retries connection with exponential backoff on startup failures.
 """
 
 from __future__ import annotations
@@ -19,29 +20,45 @@ logger = structlog.get_logger()
 
 _worker_task: asyncio.Task | None = None
 
+_MAX_RETRIES = 10
+_INITIAL_BACKOFF_S = 5
+
 
 async def _run_worker() -> None:
-    """Worker main loop — polls Temporal for tasks and executes workflows."""
-    try:
-        client = await get_temporal_client()
-        worker = Worker(
-            client,
-            task_queue=temporal_config.task_queue,
-            workflows=[BlueprintWorkflow],
-            activities=[invoke_aif_agent],
-        )
-        logger.info(
-            "temporal_worker_started",
-            task_queue=temporal_config.task_queue,
-            namespace=temporal_config.namespace,
-            host=temporal_config.host,
-        )
-        async with worker:
-            await asyncio.Future()
-    except asyncio.CancelledError:
-        logger.info("temporal_worker_shutting_down")
-    except Exception:
-        logger.exception("temporal_worker_failed")
+    """Worker main loop — retries connection then polls for tasks."""
+    backoff = _INITIAL_BACKOFF_S
+    for attempt in range(1, _MAX_RETRIES + 1):
+        try:
+            client = await get_temporal_client()
+            worker = Worker(
+                client,
+                task_queue=temporal_config.task_queue,
+                workflows=[BlueprintWorkflow],
+                activities=[invoke_aif_agent],
+            )
+            logger.info(
+                "temporal_worker_started",
+                task_queue=temporal_config.task_queue,
+                namespace=temporal_config.namespace,
+                host=temporal_config.host,
+            )
+            async with worker:
+                await asyncio.Future()
+        except asyncio.CancelledError:
+            logger.info("temporal_worker_shutting_down")
+            return
+        except Exception:
+            logger.exception(
+                "temporal_worker_connect_failed",
+                attempt=attempt,
+                max_retries=_MAX_RETRIES,
+                retry_in=backoff,
+            )
+            if attempt == _MAX_RETRIES:
+                logger.error("temporal_worker_gave_up")
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 def start_worker() -> None:
