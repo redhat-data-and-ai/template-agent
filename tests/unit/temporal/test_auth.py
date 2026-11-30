@@ -1,0 +1,231 @@
+"""Unit tests for TemporalAuthProvider."""
+
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from deep_agent.temporal.auth import TemporalAuthProvider
+
+
+@pytest.fixture()
+def _auth_env(monkeypatch):
+    monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso.example/token")
+    monkeypatch.setenv("AIF_AUTH_GW_CLIENT_ID", "gw-client")
+    monkeypatch.setenv("AIF_AUTH_GW_CLIENT_SECRET", "gw-secret")
+    monkeypatch.setenv("AIF_AUTH_GW_USERNAME", "sa-user")
+    monkeypatch.setenv("AIF_AUTH_GW_PASSWORD", "sa-pass")
+    monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "temporal-client")
+    monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "temporal-secret")
+
+
+@pytest.fixture()
+def _no_auth_env(monkeypatch):
+    for key in [
+        "AIF_AUTH_TOKEN_URL",
+        "AIF_TOKEN_URL",
+        "AIF_AUTH_GW_CLIENT_ID",
+        "AIF_CLIENT_ID",
+        "AIF_AUTH_TEMPORAL_CLIENT_ID",
+        "AIF_AUTH_TEMPORAL_CLIENT_SECRET",
+    ]:
+        monkeypatch.delenv(key, raising=False)
+
+
+class TestEnabled:
+    def test_enabled_when_configured(self, _auth_env):
+        auth = TemporalAuthProvider()
+        assert auth.enabled is True
+
+    def test_disabled_when_no_token_url(self, _no_auth_env):
+        auth = TemporalAuthProvider()
+        assert auth.enabled is False
+
+    def test_disabled_when_no_client_id(self, monkeypatch):
+        monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.delenv("AIF_AUTH_GW_CLIENT_ID", raising=False)
+        monkeypatch.delenv("AIF_CLIENT_ID", raising=False)
+        auth = TemporalAuthProvider()
+        assert auth.enabled is False
+
+
+class TestTemporalAuthEnabled:
+    def test_true_with_dedicated_creds(self, _auth_env):
+        auth = TemporalAuthProvider()
+        assert auth.temporal_auth_enabled is True
+
+    def test_false_when_missing_client_id(self, monkeypatch):
+        monkeypatch.delenv("AIF_AUTH_TEMPORAL_CLIENT_ID", raising=False)
+        auth = TemporalAuthProvider()
+        assert auth.temporal_auth_enabled is False
+
+    def test_false_when_missing_secret(self, monkeypatch):
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "tc")
+        monkeypatch.delenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", raising=False)
+        auth = TemporalAuthProvider()
+        assert auth.temporal_auth_enabled is False
+
+    def test_false_when_same_as_gw(self, monkeypatch):
+        monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.setenv("AIF_AUTH_GW_CLIENT_ID", "same-id")
+        monkeypatch.setenv("AIF_AUTH_GW_CLIENT_SECRET", "same-secret")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "same-id")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "same-secret")
+        auth = TemporalAuthProvider()
+        assert auth.temporal_auth_enabled is False
+
+
+class TestGwHeaders:
+    async def test_returns_default_when_disabled(self, _no_auth_env):
+        auth = TemporalAuthProvider()
+        headers = await auth.gw_headers()
+        assert headers == {"Content-Type": "application/json"}
+        assert "Authorization" not in headers
+
+    async def test_returns_bearer_when_enabled(self, _auth_env):
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "access_token": "tok123",
+            "refresh_token": "ref456",
+            "expires_in": 300,
+        }
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_client_cls.return_value = mock_client
+
+            headers = await auth.gw_headers()
+
+        assert headers["Authorization"] == "Bearer tok123"
+        assert headers["X-User-Refresh-Token"] == "ref456"
+        assert headers["Content-Type"] == "application/json"
+
+    async def test_caches_token(self, _auth_env):
+        auth = TemporalAuthProvider()
+        auth._gw_token = "cached-tok"
+        auth._gw_refresh = "cached-ref"
+        auth._gw_expires_at = time.time() + 300
+
+        headers = await auth.gw_headers()
+        assert headers["Authorization"] == "Bearer cached-tok"
+
+    async def test_refreshes_expired_token(self, _auth_env):
+        auth = TemporalAuthProvider()
+        auth._gw_token = "old-tok"
+        auth._gw_expires_at = time.time() - 10
+
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "access_token": "new-tok",
+            "expires_in": 300,
+        }
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_client_cls.return_value = mock_client
+
+            headers = await auth.gw_headers()
+
+        assert headers["Authorization"] == "Bearer new-tok"
+
+
+class TestTemporalMetadata:
+    async def test_returns_empty_when_disabled(self, _no_auth_env):
+        auth = TemporalAuthProvider()
+        metadata = await auth.temporal_metadata()
+        assert metadata == {}
+
+    async def test_returns_empty_when_same_creds(self, monkeypatch):
+        monkeypatch.setenv("AIF_AUTH_GW_CLIENT_ID", "same")
+        monkeypatch.setenv("AIF_AUTH_GW_CLIENT_SECRET", "same")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "same")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "same")
+        auth = TemporalAuthProvider()
+        assert await auth.temporal_metadata() == {}
+
+    async def test_returns_bearer_with_dedicated_creds(self, _auth_env):
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"access_token": "jwt-tok", "expires_in": 300}
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_client_cls.return_value = mock_client
+
+            metadata = await auth.temporal_metadata()
+
+        assert metadata == {"authorization": "Bearer jwt-tok"}
+
+    async def test_caches_temporal_token(self, _auth_env):
+        auth = TemporalAuthProvider()
+        auth._temporal_token = "cached-jwt"
+        auth._temporal_expires_at = time.time() + 300
+
+        metadata = await auth.temporal_metadata()
+        assert metadata == {"authorization": "Bearer cached-jwt"}
+
+
+class TestPasswordGrant:
+    async def test_posts_correct_data(self, _auth_env):
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "expires_in": 300,
+        }
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            await auth._password_grant()
+
+        call_args = mock_client.post.call_args
+        assert call_args[0][0] == "https://sso.example/token"
+        data = call_args[1]["data"]
+        assert data["grant_type"] == "password"
+        assert data["client_id"] == "gw-client"
+        assert data["username"] == "sa-user"
+        assert auth._gw_token == "tok"
+        assert auth._gw_refresh == "ref"
+
+
+class TestClientCredentialsGrant:
+    async def test_posts_correct_data(self, _auth_env):
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"access_token": "jwt", "expires_in": 300}
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            await auth._client_credentials_grant()
+
+        call_args = mock_client.post.call_args
+        data = call_args[1]["data"]
+        assert data["grant_type"] == "client_credentials"
+        assert data["client_id"] == "temporal-client"
+        assert auth._temporal_token == "jwt"
