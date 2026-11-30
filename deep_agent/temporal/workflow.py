@@ -1,7 +1,7 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke AIF agent via GW -> AE
+  - agent: invoke AIF agent via GW -> AE (split or monolithic)
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
@@ -14,10 +14,18 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
-    from deep_agent.temporal.activities import invoke_aif_agent
+    from deep_agent.temporal.activities import (
+        get_agent_result,
+        poll_agent_status,
+        submit_agent_invoke,
+        update_thread_status,
+    )
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
+        PollInput,
+        ResultInput,
+        StatusUpdateInput,
         StepResponse,
         WorkflowState,
     )
@@ -72,12 +80,7 @@ class BlueprintWorkflow:
                 timeout=timeout_s,
             )
             self._state.current_step = "invoke"
-            resp: StepResponse = await workflow.execute_activity(
-                invoke_aif_agent,
-                call,
-                start_to_close_timeout=timedelta(seconds=timeout_s + 30),
-                retry_policy=retry,
-            )
+            resp = await self._invoke_agent(call, retry)
             self._state.step_outputs["invoke"] = resp.output
             if resp.error:
                 self._state.error = resp.error
@@ -107,17 +110,13 @@ class BlueprintWorkflow:
                     message=message,
                     timeout=step_timeout,
                 )
-                resp = await workflow.execute_activity(
-                    invoke_aif_agent,
-                    call,
-                    start_to_close_timeout=timedelta(seconds=step_timeout + 30),
-                    retry_policy=retry,
-                )
-                self._state.step_outputs[step_id] = resp.output
+                resp = await self._invoke_agent(call, retry)
                 if resp.error:
+                    self._state.step_outputs[step_id] = resp.output
                     self._state.error = resp.error
                     self._state.current_step = "failed"
                     return self._state
+                self._state.step_outputs[step_id] = resp.output
                 self._state.steps_completed.append(step_id)
 
             elif step_type == "approval":
@@ -148,6 +147,90 @@ class BlueprintWorkflow:
 
         self._state.current_step = "completed"
         return self._state
+
+    async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
+        """Submit -> poll -> get result using three separate activities.
+
+        Each activity has its own retry and short timeout. Poll uses
+        workflow.sleep (deterministic replay safe) between attempts.
+        """
+        submit = await workflow.execute_activity(
+            submit_agent_invoke,
+            call,
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=retry,
+        )
+
+        poll_input = PollInput(
+            agent=call.agent,
+            org=call.org,
+            environment=call.environment,
+            thread_id=submit.thread_id,
+            run_id=submit.run_id,
+        )
+
+        max_polls = call.timeout // 5
+        for _ in range(max_polls):
+            poll = await workflow.execute_activity(
+                poll_agent_status,
+                poll_input,
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=retry,
+            )
+
+            if poll.status in ("success", "completed"):
+                break
+
+            if poll.status in ("error", "failed"):
+                error_msg = "Agent failed"
+                if poll.run_data:
+                    error_msg = poll.run_data.get(
+                        "error_message", f"Failed: {poll.status}"
+                    )
+                await self._update_status(submit.thread_id, "failed")
+                return StepResponse(
+                    step_id=call.agent,
+                    output="",
+                    error=error_msg,
+                    raw=poll.run_data,
+                )
+
+            await workflow.sleep(timedelta(seconds=5))
+        else:
+            await self._update_status(submit.thread_id, "failed")
+            return StepResponse(
+                step_id=call.agent,
+                output="",
+                error=f"Polling timed out after {max_polls} attempts",
+            )
+
+        result_input = ResultInput(
+            agent=call.agent,
+            org=call.org,
+            environment=call.environment,
+            thread_id=submit.thread_id,
+        )
+        result = await workflow.execute_activity(
+            get_agent_result,
+            result_input,
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=retry,
+        )
+        await self._update_status(submit.thread_id, "success")
+        result_response: StepResponse = result
+        return result_response
+
+    async def _update_status(self, thread_id: str, status: str) -> None:
+        """Update thread metadata with workflow_status."""
+        try:
+            await workflow.execute_activity(
+                update_thread_status,
+                StatusUpdateInput(thread_id=thread_id, workflow_status=status),
+                start_to_close_timeout=timedelta(seconds=15),
+                retry_policy=DEFAULT_RETRY,
+            )
+        except Exception:
+            pass
 
     def _resolve(self, template: str) -> str:
         """Resolve template variables like {prev.output}."""

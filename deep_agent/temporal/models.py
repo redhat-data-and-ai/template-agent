@@ -25,6 +25,47 @@ class StepResponse(BaseModel):
     error: str | None = None
 
 
+class SubmitResult(BaseModel):
+    """Result from submitting an agent invoke."""
+
+    thread_id: str
+    run_id: str
+    invoke_data: dict | None = None
+
+
+class PollInput(BaseModel):
+    """Input for polling agent run status."""
+
+    agent: str
+    org: str = "aurora"
+    environment: str = "preprod"
+    thread_id: str
+    run_id: str
+
+
+class PollResult(BaseModel):
+    """Result from polling agent run status."""
+
+    status: str
+    run_data: dict | None = None
+
+
+class ResultInput(BaseModel):
+    """Input for getting agent result."""
+
+    agent: str
+    org: str = "aurora"
+    environment: str = "preprod"
+    thread_id: str
+
+
+class StatusUpdateInput(BaseModel):
+    """Input for updating thread metadata with workflow status."""
+
+    thread_id: str
+    workflow_status: str
+
+
 class ApprovalDecision(BaseModel):
     """Human approval decision sent via Temporal Signal."""
 

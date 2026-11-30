@@ -6,7 +6,9 @@ import pytest
 
 from deep_agent.temporal.models import (
     ApprovalDecision,
+    PollResult,
     StepResponse,
+    SubmitResult,
 )
 from deep_agent.temporal.workflow import BlueprintWorkflow
 
@@ -70,6 +72,37 @@ class TestBlueprintWorkflowQuery:
         assert wf.status().current_step == "running"
 
 
+def _mock_split_activities(
+    submit_result=None,
+    poll_result=None,
+    get_result=None,
+):
+    """Build a side_effect for workflow.execute_activity that handles split activities."""
+    from deep_agent.temporal.activities import (
+        get_agent_result,
+        poll_agent_status,
+        submit_agent_invoke,
+        update_thread_status,
+    )
+
+    submit = submit_result or SubmitResult(thread_id="t1", run_id="r1")
+    poll = poll_result or PollResult(status="success")
+    get_resp = get_result or StepResponse(step_id="agent", output="AI response")
+
+    async def side_effect(activity_fn, arg, **kwargs):
+        if activity_fn is submit_agent_invoke:
+            return submit
+        if activity_fn is poll_agent_status:
+            return poll
+        if activity_fn is get_agent_result:
+            return get_resp
+        if activity_fn is update_thread_status:
+            return None
+        return StepResponse(step_id="unknown", output="unknown")
+
+    return side_effect
+
+
 class TestBlueprintWorkflowRun:
     @pytest.fixture(autouse=True)
     def _patch_workflow(self):
@@ -78,14 +111,8 @@ class TestBlueprintWorkflowRun:
             mock_wf.run = lambda fn: fn
             mock_wf.signal = lambda fn: fn
             mock_wf.query = lambda fn: fn
-
-            async def mock_execute_activity(activity_fn, call, **kwargs):
-                return StepResponse(
-                    step_id=call.agent if hasattr(call, "agent") else "test",
-                    output="mock AI response",
-                )
-
-            mock_wf.execute_activity = mock_execute_activity
+            mock_wf.sleep = AsyncMock()
+            mock_wf.execute_activity = AsyncMock(side_effect=_mock_split_activities())
             self._mock_wf = mock_wf
             yield
 
@@ -93,28 +120,27 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         blueprint = {"name": "test-wf", "prompt": "hello"}
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="local-agent", output="AI says hi"),
-        ):
-            result = await wf.run(blueprint)
+        result = await wf.run(blueprint)
 
         assert result.workflow_name == "test-wf"
         assert result.current_step == "completed"
-        assert result.step_outputs["invoke"] == "AI says hi"
+        assert result.step_outputs["invoke"] == "AI response"
         assert "invoke" in result.steps_completed
 
     async def test_simple_prompt_error(self):
         wf = BlueprintWorkflow()
         blueprint = {"name": "fail-wf", "prompt": "hello"}
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="agent", output="", error="LLM error"),
-        ):
-            result = await wf.run(blueprint)
+        self._mock_wf.execute_activity = AsyncMock(
+            side_effect=_mock_split_activities(
+                poll_result=PollResult(
+                    status="error",
+                    run_data={"error_message": "LLM error"},
+                ),
+            )
+        )
+
+        result = await wf.run(blueprint)
 
         assert result.current_step == "failed"
         assert result.error == "LLM error"
@@ -129,12 +155,7 @@ class TestBlueprintWorkflowRun:
             ],
         }
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="agent", output="done"),
-        ):
-            result = await wf.run(blueprint)
+        result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
         assert len(result.steps_completed) == 2
@@ -149,12 +170,16 @@ class TestBlueprintWorkflowRun:
             ],
         }
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="agent", output="", error="boom"),
-        ):
-            result = await wf.run(blueprint)
+        self._mock_wf.execute_activity = AsyncMock(
+            side_effect=_mock_split_activities(
+                poll_result=PollResult(
+                    status="failed",
+                    run_data={"error_message": "boom"},
+                ),
+            )
+        )
+
+        result = await wf.run(blueprint)
 
         assert result.current_step == "failed"
         assert len(result.steps_completed) == 0
@@ -164,12 +189,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         blueprint = {"name": "custom-timeout", "prompt": "hi", "timeout_minutes": 10}
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="agent", output="ok"),
-        ):
-            result = await wf.run(blueprint)
+        result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
 
@@ -177,12 +197,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         blueprint = {"name": "zero-retry", "prompt": "hi", "retries": 0}
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value=StepResponse(step_id="agent", output="ok"),
-        ):
-            result = await wf.run(blueprint)
+        result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
 
@@ -190,11 +205,44 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         blueprint = {"name": "empty"}
 
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-        ):
-            result = await wf.run(blueprint)
+        result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
         assert result.steps_completed == []
+
+    async def test_poll_timeout(self):
+        wf = BlueprintWorkflow()
+        blueprint = {"name": "timeout-wf", "prompt": "hi", "timeout_minutes": 1}
+
+        self._mock_wf.execute_activity = AsyncMock(
+            side_effect=_mock_split_activities(
+                poll_result=PollResult(status="running"),
+            )
+        )
+
+        result = await wf.run(blueprint)
+
+        assert result.current_step == "failed"
+        assert "timed out" in result.error
+
+    async def test_update_status_called_on_success(self):
+        wf = BlueprintWorkflow()
+        blueprint = {"name": "status-wf", "prompt": "hi"}
+
+        calls = []
+        original_side_effect = _mock_split_activities()
+
+        async def tracking_side_effect(activity_fn, arg, **kwargs):
+            from deep_agent.temporal.activities import update_thread_status
+
+            if activity_fn is update_thread_status:
+                calls.append(arg.workflow_status)
+                return None
+            return await original_side_effect(activity_fn, arg, **kwargs)
+
+        self._mock_wf.execute_activity = AsyncMock(side_effect=tracking_side_effect)
+
+        result = await wf.run(blueprint)
+
+        assert result.current_step == "completed"
+        assert "success" in calls

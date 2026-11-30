@@ -11,7 +11,12 @@ import asyncio
 import structlog
 from temporalio.worker import Worker
 
-from deep_agent.temporal.activities import invoke_aif_agent
+from deep_agent.temporal.activities import (
+    get_agent_result,
+    poll_agent_status,
+    submit_agent_invoke,
+    update_thread_status,
+)
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.workflow import BlueprintWorkflow
@@ -35,7 +40,12 @@ async def _run_worker() -> None:
                 client,
                 task_queue=temporal_config.task_queue,
                 workflows=[BlueprintWorkflow],
-                activities=[invoke_aif_agent],
+                activities=[
+                    submit_agent_invoke,
+                    poll_agent_status,
+                    get_agent_result,
+                    update_thread_status,
+                ],
             )
             logger.info(
                 "temporal_worker_started",
