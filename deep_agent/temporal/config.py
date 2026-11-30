@@ -51,5 +51,10 @@ class TemporalConfig:
         """Whether to use TLS for Temporal gRPC. Defaults to False for dev server."""
         return os.environ.get("TEMPORAL_TLS", "false").lower() in ("true", "1")
 
+    @property
+    def max_workflows_per_user(self) -> int:
+        """Max workflow schedules a single user can create. 0 = unlimited."""
+        return int(os.environ.get("MAX_WORKFLOWS_PER_USER", "10"))
+
 
 temporal_config = TemporalConfig()
