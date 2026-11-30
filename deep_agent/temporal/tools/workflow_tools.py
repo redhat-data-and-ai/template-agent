@@ -33,9 +33,10 @@ _SCHED_PREFIX = "sched-"
 def _to_schedule_id(name: str) -> str:
     """Convert a workflow name to a schedule ID.
 
-    Always prepends the prefix. Callers must pass the raw
-    workflow name, never a schedule ID.
+    Prepends the prefix if not already present.
     """
+    if name.startswith(_SCHED_PREFIX):
+        return name
     return f"{_SCHED_PREFIX}{name}"
 
 
