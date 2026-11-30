@@ -1,0 +1,76 @@
+"""In-process Temporal Worker — runs as background asyncio task inside the agent.
+
+Guarded by TEMPORAL_HOST env var. If not set, Worker does not start.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import structlog
+from temporalio.worker import Worker
+
+from deep_agent.temporal.activities import invoke_aif_agent
+from deep_agent.temporal.client import get_temporal_client
+from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.workflow import BlueprintWorkflow
+
+logger = structlog.get_logger()
+
+_worker_task: asyncio.Task | None = None
+
+
+async def _run_worker() -> None:
+    """Worker main loop — polls Temporal for tasks and executes workflows."""
+    try:
+        client = await get_temporal_client()
+        worker = Worker(
+            client,
+            task_queue=temporal_config.task_queue,
+            workflows=[BlueprintWorkflow],
+            activities=[invoke_aif_agent],
+        )
+        logger.info(
+            "temporal_worker_started",
+            task_queue=temporal_config.task_queue,
+            namespace=temporal_config.namespace,
+            host=temporal_config.host,
+        )
+        async with worker:
+            await asyncio.Future()
+    except asyncio.CancelledError:
+        logger.info("temporal_worker_shutting_down")
+    except Exception:
+        logger.exception("temporal_worker_failed")
+
+
+def start_worker() -> None:
+    """Start the Worker as a background asyncio task.
+
+    Safe to call from agent startup. Does nothing if TEMPORAL_HOST is not set.
+    """
+    global _worker_task
+
+    if not temporal_config.enabled:
+        logger.info("temporal_worker_disabled", reason="TEMPORAL_HOST not set")
+        return
+
+    if _worker_task is not None and not _worker_task.done():
+        logger.warning("temporal_worker_already_running")
+        return
+
+    _worker_task = asyncio.create_task(_run_worker())
+    logger.info("temporal_worker_task_created")
+
+
+async def stop_worker() -> None:
+    """Stop the Worker gracefully (for agent shutdown)."""
+    global _worker_task
+    if _worker_task is not None and not _worker_task.done():
+        _worker_task.cancel()
+        try:
+            await _worker_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("temporal_worker_stopped")
+    _worker_task = None

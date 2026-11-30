@@ -1,0 +1,50 @@
+"""Temporal configuration — reads from environment variables."""
+
+from __future__ import annotations
+
+import os
+
+
+class TemporalConfig:
+    """Read Temporal settings from env vars. Worker is disabled when TEMPORAL_HOST is not set."""
+
+    @property
+    def host(self) -> str:
+        """Temporal Server gRPC endpoint."""
+        return os.environ.get("TEMPORAL_HOST", os.environ.get("TEMPORAL_ADDRESS", ""))
+
+    @property
+    def namespace(self) -> str:
+        """Temporal namespace for this agent's workflows."""
+        return os.environ.get("TEMPORAL_NAMESPACE", "default")
+
+    @property
+    def task_queue(self) -> str:
+        """Task queue the Worker polls."""
+        return os.environ.get("TEMPORAL_TASK_QUEUE", "aif-workflows")
+
+    @property
+    def enabled(self) -> bool:
+        """True when TEMPORAL_HOST is set."""
+        return bool(self.host)
+
+    @property
+    def gateway_url(self) -> str:
+        """Gateway HTTP endpoint for agent invocation."""
+        return os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
+
+    @property
+    def sa_username(self) -> str:
+        """Service account username for headless invocation."""
+        return os.environ.get(
+            "AIF_USERNAME",
+            os.environ.get("AIF_AUTH_GW_USERNAME", "dataverse-agent-sa"),
+        )
+
+    @property
+    def ssl_verify(self) -> bool:
+        """Whether to verify SSL certificates on outbound HTTP calls."""
+        return os.environ.get("AIF_SSL_VERIFY", "true").lower() not in ("false", "0")
+
+
+temporal_config = TemporalConfig()
