@@ -1,0 +1,296 @@
+"""Workflow and schedule management routes — REST API for Template-UI form.
+
+Uses the shared Temporal Client from deep_agent.temporal.client.
+Same Client is used by the MCP tools and the Worker.
+
+Routes:
+  POST   /api/workflows              Create a workflow + schedule
+  GET    /api/workflows              List workflows
+  GET    /api/workflows/{id}         Get workflow details
+  PUT    /api/workflows/{id}         Update workflow
+  DELETE /api/workflows/{id}         Delete workflow + schedule
+  POST   /api/workflows/{id}/trigger Trigger a run now
+  POST   /api/workflows/{id}/pause   Pause the schedule
+  POST   /api/workflows/{id}/resume  Resume the schedule
+  GET    /api/workflows/{id}/runs    List past runs
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from deep_agent.aegra.auth_helpers import authenticated_user_id
+from deep_agent.temporal.client import get_temporal_client
+from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.tools.workflow_tools import (
+    _decode_blueprint,
+    _to_schedule_id,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    create_workflow as _create_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    delete_workflow as _delete_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    list_workflows as _list_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    pause_workflow as _pause_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    resume_workflow as _resume_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    trigger_workflow as _trigger_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    update_workflow as _update_wf,
+)
+from deep_agent.utils.pylogger import get_python_logger
+
+logger = get_python_logger()
+
+router = APIRouter(prefix="/api/workflows", tags=["workflows"])
+
+_SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def _check_temporal() -> None:
+    """Raise 503 if Temporal is not configured."""
+    if not temporal_config.enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Temporal not configured for this agent",
+        )
+
+
+async def _require_auth(request: Request) -> str:
+    """Require authenticated user. Returns user_id or raises 401."""
+    return await authenticated_user_id(request, reject_anonymous=True)
+
+
+def _validate_name(name: str) -> None:
+    """Reject workflow names that are not safe identifiers."""
+    if not _SAFE_NAME_RE.match(name):
+        raise HTTPException(
+            status_code=400,
+            detail="Workflow name must contain only alphanumeric characters, hyphens, and underscores.",
+        )
+
+
+class CreateWorkflowRequest(BaseModel):
+    """Request body for creating a new workflow schedule."""
+
+    name: str
+    prompt: str
+    cron: str
+    service_account: str = ""
+    metadata: dict = {}
+    timeout_minutes: int = Field(default=30, gt=0)
+    retries: int = Field(default=3, ge=1)
+
+
+class UpdateWorkflowRequest(BaseModel):
+    """Request body for updating an existing workflow schedule."""
+
+    prompt: str | None = None
+    cron: str | None = None
+    service_account: str | None = None
+    timeout_minutes: int | None = Field(default=None, gt=0)
+    retries: int | None = Field(default=None, ge=1)
+
+
+class WorkflowSummary(BaseModel):
+    """Workflow schedule summary returned by the list endpoint."""
+
+    id: str
+    name: str
+    status: str = "active"
+    cron: str | None = None
+    next_run: str | None = None
+    last_run: str | None = None
+
+
+class WorkflowRunSummary(BaseModel):
+    """Past workflow execution summary."""
+
+    run_id: str
+    workflow_id: str
+    status: str
+    start_time: str
+    close_time: str | None = None
+
+
+@router.post("", response_model=dict)
+async def create_workflow(
+    request: Request, req: CreateWorkflowRequest
+) -> dict[str, Any]:
+    """Create a new workflow schedule."""
+    await _require_auth(request)
+    _check_temporal()
+    _validate_name(req.name)
+    result = await _create_wf(
+        req.name,
+        req.prompt,
+        req.cron,
+        req.service_account,
+        req.metadata,
+        timeout_minutes=req.timeout_minutes,
+        retries=req.retries,
+    )
+    if result.get("status") == "error":
+        status_code = 409 if "already exists" in result.get("message", "") else 500
+        raise HTTPException(status_code=status_code, detail=result["message"])
+    return result
+
+
+@router.get("", response_model=list[WorkflowSummary])
+async def list_workflows_route(
+    request: Request,
+) -> list[WorkflowSummary]:
+    """List all workflow schedules."""
+    await _require_auth(request)
+    _check_temporal()
+    result = await _list_wf()
+    if result.get("status") == "error":
+        raise HTTPException(status_code=500, detail=result["message"])
+    workflows = result.get("workflows", [])
+    return [
+        WorkflowSummary(
+            id=w.get("id", ""),
+            name=w.get("name", ""),
+            status=w.get("status", "active"),
+            cron=w.get("cron"),
+            next_run=w.get("next_run"),
+            last_run=w.get("last_run"),
+        )
+        for w in workflows
+    ]
+
+
+@router.get("/{workflow_id}")
+async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
+    """Get workflow details including blueprint prompt and settings."""
+    await _require_auth(request)
+    _check_temporal()
+    _validate_name(workflow_id)
+    sid = _to_schedule_id(workflow_id)
+    try:
+        client = await get_temporal_client()
+        handle = client.get_schedule_handle(sid)
+        desc = await handle.describe()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if "not found" in str(exc).lower():
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
+
+    blueprint = _decode_blueprint(desc.schedule.action)
+
+    note = desc.schedule.state.note if desc.schedule.state else ""
+    cron = note.split(" | ", 1)[1] if " | " in note else None
+    cron_exprs = desc.schedule.spec.cron_expressions if desc.schedule.spec else []
+    if cron_exprs:
+        cron = cron_exprs[0]
+
+    return {
+        "id": sid,
+        "name": workflow_id,
+        "prompt": blueprint.get("prompt", ""),
+        "description": blueprint.get("description", ""),
+        "cron": cron,
+        "service_account": blueprint.get("service_account", ""),
+        "timeout_minutes": blueprint.get("timeout_minutes", 30),
+        "retries": blueprint.get("retries", 3),
+        "paused": (desc.schedule.state.paused if desc.schedule.state else False),
+        "num_actions": desc.info.num_actions,
+        "next_action_times": [str(t) for t in (desc.info.next_action_times or [])],
+    }
+
+
+@router.put("/{workflow_id}")
+async def update_workflow(
+    request: Request,
+    workflow_id: str,
+    req: UpdateWorkflowRequest,
+) -> dict[str, Any]:
+    """Update an existing workflow's cron, prompt, or settings."""
+    await _require_auth(request)
+    _check_temporal()
+    result = await _update_wf(
+        workflow_id,
+        prompt=req.prompt,
+        cron=req.cron,
+        service_account=req.service_account,
+        timeout_minutes=req.timeout_minutes,
+        retries=req.retries,
+    )
+    if result.get("status") == "error":
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@router.delete("/{workflow_id}")
+async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
+    """Delete a workflow schedule."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _delete_wf(workflow_id)
+
+
+@router.post("/{workflow_id}/trigger")
+async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]:
+    """Trigger an immediate workflow run."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _trigger_wf(workflow_id)
+
+
+@router.post("/{workflow_id}/pause")
+async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
+    """Pause a workflow schedule."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _pause_wf(workflow_id)
+
+
+@router.post("/{workflow_id}/resume")
+async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
+    """Resume a paused workflow schedule."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _resume_wf(workflow_id)
+
+
+@router.get("/{workflow_id}/runs", response_model=list[WorkflowRunSummary])
+async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSummary]:
+    """List past runs for a workflow."""
+    await _require_auth(request)
+    _check_temporal()
+    _validate_name(workflow_id)
+    sid = _to_schedule_id(workflow_id)
+    safe_sid = sid.replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        client = await get_temporal_client()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
+    runs: list[WorkflowRunSummary] = []
+    async for wf in client.list_workflows(
+        query=f'TemporalScheduledById = "{safe_sid}"',
+    ):
+        runs.append(
+            WorkflowRunSummary(
+                run_id=wf.run_id or wf.id,
+                workflow_id=workflow_id,
+                status=str(wf.status),
+                start_time=str(wf.start_time),
+                close_time=(str(wf.close_time) if wf.close_time else None),
+            )
+        )
+    return runs

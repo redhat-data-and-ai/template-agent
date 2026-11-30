@@ -1,0 +1,108 @@
+"""Unit tests for the in-process Temporal Worker."""
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+import deep_agent.temporal.worker as worker_mod
+
+
+@pytest.fixture(autouse=True)
+def _reset_worker():
+    worker_mod._worker_task = None
+    yield
+    worker_mod._worker_task = None
+
+
+class TestStartWorker:
+    def test_disabled_when_no_host(self, monkeypatch):
+        monkeypatch.delenv("TEMPORAL_HOST", raising=False)
+        monkeypatch.delenv("TEMPORAL_ADDRESS", raising=False)
+        with patch.object(worker_mod, "asyncio") as mock_asyncio:
+            worker_mod.start_worker()
+            mock_asyncio.create_task.assert_not_called()
+
+    def test_creates_task_when_host_set(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        mock_task = MagicMock()
+        mock_task.done.return_value = False
+        with patch.object(worker_mod, "asyncio") as mock_asyncio:
+            mock_asyncio.create_task.return_value = mock_task
+            worker_mod.start_worker()
+            mock_asyncio.create_task.assert_called_once()
+
+    def test_does_not_duplicate(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        mock_task = MagicMock()
+        mock_task.done.return_value = False
+        worker_mod._worker_task = mock_task
+        with patch.object(worker_mod, "asyncio") as mock_asyncio:
+            worker_mod.start_worker()
+            mock_asyncio.create_task.assert_not_called()
+
+    def test_restarts_if_done(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        old_task = MagicMock()
+        old_task.done.return_value = True
+        worker_mod._worker_task = old_task
+        new_task = MagicMock()
+        new_task.done.return_value = False
+        with patch.object(worker_mod, "asyncio") as mock_asyncio:
+            mock_asyncio.create_task.return_value = new_task
+            worker_mod.start_worker()
+            mock_asyncio.create_task.assert_called_once()
+
+
+class TestStopWorker:
+    async def test_cancels_running_task(self):
+        async def fake_work():
+            await asyncio.sleep(3600)
+
+        task = asyncio.get_event_loop().create_task(fake_work())
+        worker_mod._worker_task = task
+
+        await worker_mod.stop_worker()
+        assert worker_mod._worker_task is None
+        assert task.cancelled()
+
+    async def test_noop_when_no_task(self):
+        await worker_mod.stop_worker()
+        assert worker_mod._worker_task is None
+
+    async def test_noop_when_task_done(self):
+        mock_task = MagicMock()
+        mock_task.done.return_value = True
+        worker_mod._worker_task = mock_task
+
+        await worker_mod.stop_worker()
+        assert worker_mod._worker_task is None
+
+
+class TestRunWorker:
+    async def test_gives_up_after_max_retries(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setattr(worker_mod, "_MAX_RETRIES", 2)
+        monkeypatch.setattr(worker_mod, "_INITIAL_BACKOFF_S", 0)
+
+        mock_client = AsyncMock(side_effect=ConnectionError("refused"))
+        with (
+            patch(
+                "deep_agent.temporal.worker.get_temporal_client",
+                mock_client,
+            ),
+            patch("deep_agent.temporal.worker.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await worker_mod._run_worker()
+
+        assert mock_client.await_count == 2
+
+    async def test_cancelled_error_exits_cleanly(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+
+        with patch(
+            "deep_agent.temporal.worker.get_temporal_client",
+            new_callable=AsyncMock,
+            side_effect=asyncio.CancelledError,
+        ):
+            await worker_mod._run_worker()

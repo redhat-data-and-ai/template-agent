@@ -37,3 +37,13 @@ CVE-2025-47273
 # 3.x.
 # Revisit when litellm allows filelock 4.x.
 CVE-2026-112940
+
+# CVE-2026-18140: aws-smithy-json DoS via deeply nested JSON (HIGH)
+# Fixed in aws-smithy-json 0.62.7, but the version is pinned by temporalio's
+# Rust core (temporalio-bridge). aws-smithy-json is a transitive dependency of
+# the Temporal SDK's gRPC transport — not used directly. The DoS requires an
+# attacker to send a crafted deeply nested JSON payload to the Temporal Worker,
+# which is not exposed to untrusted input (it only receives Temporal Server
+# task payloads over authenticated gRPC).
+# Revisit when temporalio releases a version that bundles aws-smithy-json >=0.62.7.
+CVE-2026-18140

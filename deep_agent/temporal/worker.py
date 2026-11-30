@@ -1,0 +1,116 @@
+"""In-process Temporal Worker — runs as background asyncio task inside the agent.
+
+Guarded by TEMPORAL_HOST env var. If not set, Worker does not start.
+Retries connection with exponential backoff on startup failures.
+Resets retry budget after a successful connection.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+
+import structlog
+from temporalio.worker import Worker
+
+from deep_agent.temporal.activities import (
+    get_agent_result,
+    poll_agent_status,
+    submit_agent_invoke,
+    update_thread_status,
+)
+from deep_agent.temporal.client import get_temporal_client
+from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.workflow import BlueprintWorkflow
+
+logger = structlog.get_logger()
+
+_worker_task: asyncio.Task | None = None
+
+_MAX_RETRIES = 10
+_INITIAL_BACKOFF_S = 5
+_TOKEN_REFRESH_INTERVAL_S = 240
+_GRACEFUL_SHUTDOWN_TIMEOUT_S = 30
+
+
+async def _run_worker() -> None:
+    """Worker main loop — retries connection then polls for tasks."""
+    backoff = _INITIAL_BACKOFF_S
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            client = await get_temporal_client()
+            worker = Worker(
+                client,
+                task_queue=temporal_config.task_queue,
+                workflows=[BlueprintWorkflow],
+                activities=[
+                    submit_agent_invoke,
+                    poll_agent_status,
+                    get_agent_result,
+                    update_thread_status,
+                ],
+                graceful_shutdown_timeout=timedelta(
+                    seconds=_GRACEFUL_SHUTDOWN_TIMEOUT_S
+                ),
+            )
+            logger.info(
+                "temporal_worker_started",
+                task_queue=temporal_config.task_queue,
+                namespace=temporal_config.namespace,
+                host=temporal_config.host,
+            )
+            async with worker:
+                attempt = 0
+                backoff = _INITIAL_BACKOFF_S
+                while True:
+                    await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
+                    await get_temporal_client()
+        except asyncio.CancelledError:
+            logger.info("temporal_worker_shutting_down")
+            return
+        except Exception:
+            logger.exception(
+                "temporal_worker_connect_failed",
+                attempt=attempt,
+                max_retries=_MAX_RETRIES,
+                retry_in=backoff,
+            )
+            if attempt >= _MAX_RETRIES:
+                logger.error("temporal_worker_gave_up")
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
+def start_worker() -> None:
+    """Start the Worker as a background asyncio task.
+
+    Safe to call from agent startup. Does nothing if TEMPORAL_HOST is not set.
+    """
+    global _worker_task
+
+    if not temporal_config.enabled:
+        logger.info("temporal_worker_disabled", reason="TEMPORAL_HOST not set")
+        return
+
+    if _worker_task is not None and not _worker_task.done():
+        logger.warning("temporal_worker_already_running")
+        return
+
+    _worker_task = asyncio.create_task(_run_worker())
+    logger.info("temporal_worker_task_created")
+
+
+async def stop_worker() -> None:
+    """Stop the Worker gracefully (for agent shutdown)."""
+    global _worker_task
+    if _worker_task is not None and not _worker_task.done():
+        _worker_task.cancel()
+        try:
+            await _worker_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("temporal_worker_stopped")
+    _worker_task = None
