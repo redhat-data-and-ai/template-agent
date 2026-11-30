@@ -12,6 +12,7 @@ reviews:
   base_branches:
     - main
     - deep-agent
+    - temporal-dev
     - rc-.*
   high_level_summary: false
   poem: false
