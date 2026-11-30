@@ -239,6 +239,7 @@ class TestBlueprintWorkflowRun:
         retry_policy = submit_calls[0][2].get("retry_policy")
         assert retry_policy is not None
         assert retry_policy.maximum_attempts == 1
+        assert retry_policy.maximum_attempts == 1
 
     async def test_no_steps_no_prompt(self):
         wf = BlueprintWorkflow()
