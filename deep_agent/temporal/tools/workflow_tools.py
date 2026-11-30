@@ -205,14 +205,21 @@ async def delete_workflow(name: str) -> dict[str, Any]:
 
 
 async def pause_workflow(name: str) -> dict[str, Any]:
-    """Pause a scheduled workflow without changing its note metadata."""
+    """Pause a scheduled workflow atomically, preserving its note metadata."""
     try:
         client = await get_temporal_client()
         schedule_id = _to_schedule_id(name)
         handle = client.get_schedule_handle(schedule_id)
-        desc = await handle.describe()
-        existing_note = desc.schedule.state.note if desc.schedule.state else ""
-        await handle.pause(note=existing_note or "Paused")
+
+        from temporalio.client import ScheduleUpdate
+
+        async def _pause_updater(input: Any) -> ScheduleUpdate:
+            schedule = input.description.schedule
+            if schedule.state:
+                schedule.state.paused = True
+            return ScheduleUpdate(schedule=schedule)
+
+        await handle.update(_pause_updater)
         return {
             "status": "success",
             "message": f"Workflow '{name}' paused.",
@@ -225,14 +232,21 @@ async def pause_workflow(name: str) -> dict[str, Any]:
 
 
 async def resume_workflow(name: str) -> dict[str, Any]:
-    """Resume a paused workflow without changing its note metadata."""
+    """Resume a paused workflow atomically, preserving its note metadata."""
     try:
         client = await get_temporal_client()
         schedule_id = _to_schedule_id(name)
         handle = client.get_schedule_handle(schedule_id)
-        desc = await handle.describe()
-        existing_note = desc.schedule.state.note if desc.schedule.state else ""
-        await handle.unpause(note=existing_note or "Resumed")
+
+        from temporalio.client import ScheduleUpdate
+
+        async def _resume_updater(input: Any) -> ScheduleUpdate:
+            schedule = input.description.schedule
+            if schedule.state:
+                schedule.state.paused = False
+            return ScheduleUpdate(schedule=schedule)
+
+        await handle.update(_resume_updater)
         return {
             "status": "success",
             "message": f"Workflow '{name}' resumed.",

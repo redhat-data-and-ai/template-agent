@@ -21,7 +21,7 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from deep_agent.aegra.auth_helpers import authenticated_user_id
 from deep_agent.temporal.client import get_temporal_client
@@ -91,8 +91,8 @@ class CreateWorkflowRequest(BaseModel):
     cron: str
     service_account: str = ""
     metadata: dict = {}
-    timeout_minutes: int = 30
-    retries: int = 3
+    timeout_minutes: int = Field(default=30, gt=0)
+    retries: int = Field(default=3, ge=1)
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -101,8 +101,8 @@ class UpdateWorkflowRequest(BaseModel):
     prompt: str | None = None
     cron: str | None = None
     service_account: str | None = None
-    timeout_minutes: int | None = None
-    retries: int | None = None
+    timeout_minutes: int | None = Field(default=None, gt=0)
+    retries: int | None = Field(default=None, ge=1)
 
 
 class WorkflowSummary(BaseModel):
@@ -184,8 +184,10 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     try:
         handle = client.get_schedule_handle(sid)
         desc = await handle.describe()
-    except Exception:
-        raise HTTPException(status_code=404, detail="Workflow not found")
+    except Exception as exc:
+        if "not found" in str(exc).lower():
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
 
     blueprint = _decode_blueprint(desc.schedule.action)
 

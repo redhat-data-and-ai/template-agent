@@ -106,6 +106,14 @@ class TestCreateWorkflow:
         )
         assert result["status"] == "success"
 
+        call_args = mock_client.create_schedule.call_args
+        schedule = call_args.kwargs.get("schedule", call_args[1].get("schedule"))
+        blueprint = (
+            schedule.action.args[0] if schedule.action.args else schedule.action.arg
+        )
+        assert blueprint["timeout_minutes"] == 60
+        assert blueprint["retries"] == 5
+
 
 class TestListWorkflows:
     async def test_returns_workflows(self, mock_client):
@@ -192,13 +200,10 @@ class TestDeleteWorkflow:
 class TestPauseWorkflow:
     async def test_success(self, mock_client):
         handle = AsyncMock()
-        desc = MagicMock()
-        desc.schedule.state.note = "weekly | cron"
-        handle.describe = AsyncMock(return_value=desc)
         mock_client.get_schedule_handle.return_value = handle
         result = await pause_workflow("weekly")
         assert result["status"] == "success"
-        handle.pause.assert_called_once()
+        handle.update.assert_called_once()
 
     async def test_error(self, mock_client):
         mock_client.get_schedule_handle.side_effect = Exception("fail")
@@ -209,13 +214,10 @@ class TestPauseWorkflow:
 class TestResumeWorkflow:
     async def test_success(self, mock_client):
         handle = AsyncMock()
-        desc = MagicMock()
-        desc.schedule.state.note = "weekly | cron"
-        handle.describe = AsyncMock(return_value=desc)
         mock_client.get_schedule_handle.return_value = handle
         result = await resume_workflow("weekly")
         assert result["status"] == "success"
-        handle.unpause.assert_called_once()
+        handle.update.assert_called_once()
 
 
 class TestTriggerWorkflow:
@@ -237,13 +239,38 @@ class TestTriggerWorkflow:
 class TestUpdateWorkflow:
     async def test_update_prompt(self, mock_client):
         handle = AsyncMock()
+
+        async def _capture_update(updater):
+            desc_input = MagicMock()
+            action = MagicMock()
+            action.args = [{"prompt": "old", "name": "weekly"}]
+            desc_input.description.schedule.action = action
+            desc_input.description.schedule.spec = MagicMock()
+            desc_input.description.schedule.state = MagicMock()
+            desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
+            return await updater(desc_input)
+
+        handle.update = _capture_update
         mock_client.get_schedule_handle.return_value = handle
         result = await update_workflow("weekly", prompt="new prompt")
         assert result["status"] == "success"
-        handle.update.assert_called_once()
 
     async def test_update_cron(self, mock_client):
         handle = AsyncMock()
+
+        async def _capture_update(updater):
+            desc_input = MagicMock()
+            action = MagicMock()
+            action.args = [{"prompt": "hello", "name": "weekly"}]
+            desc_input.description.schedule.action = action
+            desc_input.description.schedule.spec = MagicMock()
+            desc_input.description.schedule.state = MagicMock()
+            desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
+            result = await updater(desc_input)
+            assert result.schedule.state.note == "weekly | 0 10 * * MON"
+            return result
+
+        handle.update = _capture_update
         mock_client.get_schedule_handle.return_value = handle
         result = await update_workflow("weekly", cron="0 10 * * MON")
         assert result["status"] == "success"

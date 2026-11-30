@@ -85,15 +85,17 @@ class TestRunWorker:
         monkeypatch.setattr(worker_mod, "_MAX_RETRIES", 2)
         monkeypatch.setattr(worker_mod, "_INITIAL_BACKOFF_S", 0)
 
+        mock_client = AsyncMock(side_effect=ConnectionError("refused"))
         with (
             patch(
                 "deep_agent.temporal.worker.get_temporal_client",
-                new_callable=AsyncMock,
-                side_effect=ConnectionError("refused"),
+                mock_client,
             ),
             patch("deep_agent.temporal.worker.asyncio.sleep", new_callable=AsyncMock),
         ):
             await worker_mod._run_worker()
+
+        assert mock_client.await_count == 2
 
     async def test_cancelled_error_exits_cleanly(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")

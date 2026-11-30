@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import structlog
 from temporalio.client import Client
 
@@ -12,6 +14,7 @@ logger = structlog.get_logger()
 
 _client: Client | None = None
 _auth: TemporalAuthProvider | None = None
+_client_lock = asyncio.Lock()
 
 
 def get_auth_provider() -> TemporalAuthProvider:
@@ -27,33 +30,35 @@ async def get_temporal_client() -> Client:
 
     Refreshes rpc_metadata on every call so cached clients use current
     credentials. The refresh is cheap (returns cached token until near
-    expiry).
+    expiry). Serialized with asyncio.Lock to prevent duplicate connections.
     """
     global _client
-    if _client is not None:
-        _client.rpc_metadata = await get_auth_provider().temporal_metadata()
+    async with _client_lock:
+        if _client is not None:
+            _client.rpc_metadata = await get_auth_provider().temporal_metadata()
+            return _client
+
+        auth = get_auth_provider()
+        rpc_metadata = await auth.temporal_metadata()
+
+        _client = await Client.connect(
+            temporal_config.host,
+            namespace=temporal_config.namespace,
+            rpc_metadata=rpc_metadata,
+            tls=temporal_config.tls_enabled,
+        )
+        logger.info(
+            "temporal_client_connected",
+            host=temporal_config.host,
+            namespace=temporal_config.namespace,
+            auth_enabled=auth.enabled,
+            tls=temporal_config.tls_enabled,
+        )
         return _client
-
-    auth = get_auth_provider()
-    rpc_metadata = await auth.temporal_metadata()
-
-    _client = await Client.connect(
-        temporal_config.host,
-        namespace=temporal_config.namespace,
-        rpc_metadata=rpc_metadata,
-        tls=temporal_config.tls_enabled,
-    )
-    logger.info(
-        "temporal_client_connected",
-        host=temporal_config.host,
-        namespace=temporal_config.namespace,
-        auth_enabled=auth.enabled,
-        tls=temporal_config.tls_enabled,
-    )
-    return _client
 
 
 async def close_temporal_client() -> None:
     """Close the shared Temporal Client."""
     global _client
-    _client = None
+    async with _client_lock:
+        _client = None

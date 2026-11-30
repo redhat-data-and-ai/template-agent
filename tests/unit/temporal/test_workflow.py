@@ -189,17 +189,56 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         blueprint = {"name": "custom-timeout", "prompt": "hi", "timeout_minutes": 10}
 
-        result = await wf.run(blueprint)
+        calls: list = []
+
+        original = _mock_split_activities()
+
+        async def capture(activity_fn, arg, **kwargs):
+            calls.append((activity_fn, arg, kwargs))
+            return await original(activity_fn, arg, **kwargs)
+
+        with patch(
+            "deep_agent.temporal.workflow.workflow.execute_activity",
+            new_callable=AsyncMock,
+            side_effect=capture,
+        ):
+            result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
+        from deep_agent.temporal.activities import submit_agent_invoke
+
+        submit_calls = [c for c in calls if c[0] is submit_agent_invoke]
+        assert submit_calls
+        agent_call = submit_calls[0][1]
+        assert agent_call.timeout == 600
 
     async def test_retries_bounded_to_one(self):
         wf = BlueprintWorkflow()
         blueprint = {"name": "zero-retry", "prompt": "hi", "retries": 0}
 
-        result = await wf.run(blueprint)
+        calls: list = []
+
+        original = _mock_split_activities()
+
+        async def capture(activity_fn, arg, **kwargs):
+            calls.append((activity_fn, arg, kwargs))
+            return await original(activity_fn, arg, **kwargs)
+
+        with patch(
+            "deep_agent.temporal.workflow.workflow.execute_activity",
+            new_callable=AsyncMock,
+            side_effect=capture,
+        ):
+            result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
+        from deep_agent.temporal.activities import submit_agent_invoke
+
+        submit_calls = [c for c in calls if c[0] is submit_agent_invoke]
+        assert submit_calls
+        retry_policy = submit_calls[0][2].get("retry_policy")
+        assert retry_policy is not None
+        assert retry_policy.maximum_attempts == 1
 
     async def test_no_steps_no_prompt(self):
         wf = BlueprintWorkflow()

@@ -148,7 +148,8 @@ class TestPollAgentStatus:
 
         assert result.status == "success"
 
-    async def test_non_200_returns_running(self):
+    async def test_non_200_raises_application_error(self):
+        """Non-200 poll response raises ApplicationError for retry."""
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
         poll_resp = _make_response(429, {})
 
@@ -163,10 +164,29 @@ class TestPollAgentStatus:
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
-            result = await poll_agent_status(poll_input)
+            with pytest.raises(ApplicationError, match="429"):
+                await poll_agent_status(poll_input)
 
-        assert result.status == "running"
-        assert result.run_data == {"http_status": 429}
+    async def test_non_200_auth_error_non_retryable(self):
+        """401/403/404 poll responses are non-retryable."""
+        poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
+        poll_resp = _make_response(401, {})
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=poll_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch(
+            "deep_agent.temporal.activities.httpx.AsyncClient",
+            return_value=mock_client,
+        ):
+            from deep_agent.temporal.activities import poll_agent_status
+
+            with pytest.raises(ApplicationError) as exc_info:
+                await poll_agent_status(poll_input)
+
+            assert exc_info.value.non_retryable
 
     async def test_error_status(self):
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")

@@ -122,6 +122,7 @@ class BlueprintWorkflow:
             elif step_type == "approval":
                 self._state.current_step = step_id
                 self._state.waiting_for_approval = True
+                self._approval = None
                 try:
                     timeout_hours = step.get("timeout_hours", 24)
                     await workflow.wait_condition(
@@ -135,15 +136,16 @@ class BlueprintWorkflow:
                     return self._state
 
                 self._state.waiting_for_approval = False
-                decision = self._approval
+                decision: ApprovalDecision | None = self._approval  # noqa: E501
                 self._approval = None
                 self._state.approval = decision.model_dump() if decision else None
                 self._state.steps_completed.append(step_id)
 
-                if decision is not None and not decision.approved:
-                    self._state.current_step = "rejected"
-                    self._state.error = f"Rejected by {decision.reviewer}"
-                    return self._state
+                if decision is not None:
+                    if not decision.approved:
+                        self._state.current_step = "rejected"
+                        self._state.error = f"Rejected by {decision.reviewer}"
+                        return self._state
 
         self._state.current_step = "completed"
         return self._state
@@ -216,7 +218,9 @@ class BlueprintWorkflow:
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=retry,
         )
-        await self._update_status(submit.thread_id, "success")
+        await self._update_status(
+            submit.thread_id, "failed" if result.error else "success"
+        )
         result_response: StepResponse = result
         return result_response
 

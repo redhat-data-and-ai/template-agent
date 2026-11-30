@@ -9,6 +9,8 @@ Split activity pattern for granular retry and future HITL:
 
 from __future__ import annotations
 
+import os
+
 import httpx
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -133,8 +135,9 @@ async def poll_agent_status(poll_input: PollInput) -> PollResult:
     async with client:
         resp = await client.get(poll_url, headers=gw_headers)
         if resp.status_code != 200:
-            return PollResult(
-                status="running", run_data={"http_status": resp.status_code}
+            raise ApplicationError(
+                f"Poll failed with HTTP {resp.status_code}",
+                non_retryable=resp.status_code in (401, 403, 404),
             )
 
         run_data = resp.json()
@@ -190,7 +193,7 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
         timeout=10, verify=temporal_config.ssl_verify
     ) as client:
         resp = await client.patch(
-            f"http://localhost:5002/threads/{update.thread_id}",
+            f"http://localhost:{os.environ.get('AGENT_PORT', '5002')}/threads/{update.thread_id}",
             headers=headers,
             json={"metadata": {"workflow_status": update.workflow_status}},
         )

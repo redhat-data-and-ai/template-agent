@@ -2,11 +2,13 @@
 
 Guarded by TEMPORAL_HOST env var. If not set, Worker does not start.
 Retries connection with exponential backoff on startup failures.
+Resets retry budget after a successful connection.
 """
 
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import structlog
 from temporalio.worker import Worker
@@ -28,12 +30,15 @@ _worker_task: asyncio.Task | None = None
 _MAX_RETRIES = 10
 _INITIAL_BACKOFF_S = 5
 _TOKEN_REFRESH_INTERVAL_S = 240
+_GRACEFUL_SHUTDOWN_TIMEOUT_S = 30
 
 
 async def _run_worker() -> None:
     """Worker main loop — retries connection then polls for tasks."""
     backoff = _INITIAL_BACKOFF_S
-    for attempt in range(1, _MAX_RETRIES + 1):
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             client = await get_temporal_client()
             worker = Worker(
@@ -46,6 +51,9 @@ async def _run_worker() -> None:
                     get_agent_result,
                     update_thread_status,
                 ],
+                graceful_shutdown_timeout=timedelta(
+                    seconds=_GRACEFUL_SHUTDOWN_TIMEOUT_S
+                ),
             )
             logger.info(
                 "temporal_worker_started",
@@ -54,6 +62,8 @@ async def _run_worker() -> None:
                 host=temporal_config.host,
             )
             async with worker:
+                attempt = 0
+                backoff = _INITIAL_BACKOFF_S
                 while True:
                     await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
                     await get_temporal_client()
@@ -67,7 +77,7 @@ async def _run_worker() -> None:
                 max_retries=_MAX_RETRIES,
                 retry_in=backoff,
             )
-            if attempt == _MAX_RETRIES:
+            if attempt >= _MAX_RETRIES:
                 logger.error("temporal_worker_gave_up")
                 return
             await asyncio.sleep(backoff)
