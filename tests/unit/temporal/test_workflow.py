@@ -168,7 +168,7 @@ class TestBlueprintWorkflowRun:
             "deep_agent.temporal.workflow.workflow.execute_activity",
             new_callable=AsyncMock,
             return_value=StepResponse(step_id="agent", output="ok"),
-        ) as mock_exec:
+        ):
             result = await wf.run(blueprint)
 
         assert result.current_step == "completed"
