@@ -38,7 +38,7 @@ def _make_response(status_code=200, json_data=None):
 
 
 class TestSubmitAgentInvoke:
-    """Tests for the submit_agent_invoke split activity."""
+    """Tests for the submit_agent_invoke split activity (direct invoke)."""
 
     @pytest.fixture(autouse=True)
     def _patch_activity(self):
@@ -52,23 +52,23 @@ class TestSubmitAgentInvoke:
     def _patch_auth(self):
         with patch(
             "deep_agent.temporal.activities.get_auth_provider",
-            return_value=_mock_auth(enabled=False),
+            return_value=_mock_auth(enabled=True),
         ):
             yield
 
     async def test_success(self):
         call = AgentCall(agent="test-agent", message="hello", timeout=10)
-        dev_login_resp = _make_response(200, {})
-        invoke_resp = _make_response(200, {"thread_id": "t1", "run_id": "r1"})
+        thread_resp = _make_response(200, {"thread_id": "t1"})
+        run_resp = _make_response(200, {"run_id": "r1"})
 
         mock_client = AsyncMock()
-        mock_client.post = AsyncMock(side_effect=[dev_login_resp, invoke_resp])
+        mock_client.post = AsyncMock(side_effect=[thread_resp, run_resp])
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(mock_client, {"Content-Type": "application/json"}),
         ):
             from deep_agent.temporal.activities import submit_agent_invoke
 
@@ -80,17 +80,16 @@ class TestSubmitAgentInvoke:
 
     async def test_missing_thread_id_raises(self):
         call = AgentCall(agent="test-agent", message="hello", timeout=10)
-        dev_login_resp = _make_response(200, {})
-        invoke_resp = _make_response(200, {"some": "data"})
+        thread_resp = _make_response(200, {})
 
         mock_client = AsyncMock()
-        mock_client.post = AsyncMock(side_effect=[dev_login_resp, invoke_resp])
+        mock_client.post = AsyncMock(return_value=thread_resp)
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(mock_client, {"Content-Type": "application/json"}),
         ):
             from deep_agent.temporal.activities import submit_agent_invoke
 
@@ -99,28 +98,22 @@ class TestSubmitAgentInvoke:
 
 
 class TestPollAgentStatus:
-    """Tests for the poll_agent_status split activity."""
+    """Tests for the poll_agent_status split activity (direct invoke)."""
 
-    @pytest.fixture(autouse=True)
-    def _patch_auth(self):
-        with patch(
-            "deep_agent.temporal.activities.get_auth_provider",
-            return_value=_mock_auth(enabled=True),
-        ):
-            yield
+    def _mock_client_get(self, resp):
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        return mock_client
 
     async def test_running(self):
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
-        poll_resp = _make_response(200, {"status": "running"})
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=poll_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
+        client = self._mock_client_get(_make_response(200, {"status": "running"}))
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
@@ -131,16 +124,11 @@ class TestPollAgentStatus:
 
     async def test_success(self):
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
-        poll_resp = _make_response(200, {"status": "success"})
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=poll_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
+        client = self._mock_client_get(_make_response(200, {"status": "success"}))
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
@@ -149,18 +137,12 @@ class TestPollAgentStatus:
         assert result.status == "success"
 
     async def test_non_200_raises_application_error(self):
-        """Non-200 poll response raises ApplicationError for retry."""
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
-        poll_resp = _make_response(429, {})
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=poll_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
+        client = self._mock_client_get(_make_response(429, {}))
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
@@ -168,18 +150,12 @@ class TestPollAgentStatus:
                 await poll_agent_status(poll_input)
 
     async def test_non_200_auth_error_non_retryable(self):
-        """401/403/404 poll responses are non-retryable."""
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
-        poll_resp = _make_response(401, {})
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=poll_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
+        client = self._mock_client_get(_make_response(401, {}))
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
@@ -190,18 +166,13 @@ class TestPollAgentStatus:
 
     async def test_error_status(self):
         poll_input = PollInput(agent="test-agent", thread_id="t1", run_id="r1")
-        poll_resp = _make_response(
-            200, {"status": "error", "error_message": "LLM crash"}
+        client = self._mock_client_get(
+            _make_response(200, {"status": "error", "error_message": "LLM crash"})
         )
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=poll_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import poll_agent_status
 
@@ -211,31 +182,27 @@ class TestPollAgentStatus:
 
 
 class TestGetAgentResult:
-    """Tests for the get_agent_result split activity."""
+    """Tests for the get_agent_result split activity (direct invoke)."""
 
-    @pytest.fixture(autouse=True)
-    def _patch_auth(self):
-        with patch(
-            "deep_agent.temporal.activities.get_auth_provider",
-            return_value=_mock_auth(enabled=True),
-        ):
-            yield
+    def _mock_client_get(self, resp):
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        return mock_client
 
     async def test_success(self):
         result_input = ResultInput(agent="test-agent", thread_id="t1")
-        state_resp = _make_response(
-            200,
-            {"values": {"messages": [{"type": "ai", "content": "AI answer"}]}},
+        client = self._mock_client_get(
+            _make_response(
+                200,
+                {"values": {"messages": [{"type": "ai", "content": "AI answer"}]}},
+            )
         )
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=state_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import get_agent_result
 
@@ -247,19 +214,16 @@ class TestGetAgentResult:
 
     async def test_no_ai_messages(self):
         result_input = ResultInput(agent="test-agent", thread_id="t1")
-        state_resp = _make_response(
-            200,
-            {"values": {"messages": [{"type": "human", "content": "hello"}]}},
+        client = self._mock_client_get(
+            _make_response(
+                200,
+                {"values": {"messages": [{"type": "human", "content": "hello"}]}},
+            )
         )
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=state_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import get_agent_result
 
@@ -269,16 +233,11 @@ class TestGetAgentResult:
 
     async def test_state_fetch_failure(self):
         result_input = ResultInput(agent="test-agent", thread_id="t1")
-        state_resp = _make_response(500, {})
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=state_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
+        client = self._mock_client_get(_make_response(500, {}))
 
         with patch(
-            "deep_agent.temporal.activities.httpx.AsyncClient",
-            return_value=mock_client,
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(client, {}),
         ):
             from deep_agent.temporal.activities import get_agent_result
 

@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent via Gateway."""
+    """Input for invoking an agent (direct or via Gateway)."""
 
     agent: str
     org: str = "aurora"
@@ -38,9 +38,9 @@ class SubmitResult(BaseModel):
 class PollInput(BaseModel):
     """Input for polling agent run status."""
 
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
     run_id: str
 
@@ -55,9 +55,9 @@ class PollResult(BaseModel):
 class ResultInput(BaseModel):
     """Input for getting agent result."""
 
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
 
 
