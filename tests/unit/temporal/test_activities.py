@@ -345,3 +345,148 @@ class TestUpdateThreadStatus:
             await update_thread_status(update)
 
         self._activity.logger.warning.assert_called()
+
+
+class TestPatchThreadMetadata:
+    """Tests for _patch_thread_metadata helper."""
+
+    @pytest.fixture(autouse=True)
+    def _patch_activity(self):
+        self._activity = MagicMock()
+        self._activity.logger = MagicMock()
+        with patch("deep_agent.temporal.activities.activity", self._activity):
+            yield
+
+    async def test_successful_patch(self) -> None:
+        """PATCH 200 logs info."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.patch = AsyncMock(return_value=mock_resp)
+
+        with (
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=_mock_auth(),
+            ),
+            patch(
+                "deep_agent.temporal.activities.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+        ):
+            from deep_agent.temporal.activities import _patch_thread_metadata
+
+            await _patch_thread_metadata("t1", {"workflow_name": "test"})
+
+        self._activity.logger.info.assert_called()
+
+    async def test_patch_failure_logs_warning(self) -> None:
+        """PATCH non-200 logs warning."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 500
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.patch = AsyncMock(return_value=mock_resp)
+
+        with (
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=_mock_auth(),
+            ),
+            patch(
+                "deep_agent.temporal.activities.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+        ):
+            from deep_agent.temporal.activities import _patch_thread_metadata
+
+            await _patch_thread_metadata("t1", {"workflow_name": "test"})
+
+        self._activity.logger.warning.assert_called()
+
+    async def test_exception_caught_never_raises(self) -> None:
+        """Auth failure is caught — helper never raises."""
+        with patch(
+            "deep_agent.temporal.activities.get_auth_provider",
+            side_effect=RuntimeError("token refresh boom"),
+        ):
+            from deep_agent.temporal.activities import _patch_thread_metadata
+
+            # Should NOT raise
+            await _patch_thread_metadata("t1", {"workflow_name": "test"})
+
+        self._activity.logger.warning.assert_called()
+
+    async def test_agent_port_env_var(self) -> None:
+        """Uses AGENT_PORT env var in the PATCH URL."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.patch = AsyncMock(return_value=mock_resp)
+
+        with (
+            patch.dict("os.environ", {"AGENT_PORT": "9999"}),
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=_mock_auth(),
+            ),
+            patch(
+                "deep_agent.temporal.activities.httpx.AsyncClient",
+                return_value=mock_client,
+            ),
+        ):
+            from deep_agent.temporal.activities import _patch_thread_metadata
+
+            await _patch_thread_metadata("t1", {"workflow_name": "test"})
+
+        url = mock_client.patch.call_args[0][0]
+        assert ":9999/" in url
+
+    async def test_workflow_name_in_submit_metadata(self) -> None:
+        """submit_agent_invoke passes workflow_name in invoke metadata."""
+        call = AgentCall(agent="a", message="hi", workflow_name="weekly-report")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"thread_id": "t1", "run_id": "r1"}
+        mock_resp.raise_for_status = MagicMock()
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=mock_resp)
+
+        with (
+            patch(
+                "deep_agent.temporal.activities._build_gw_client_and_headers",
+                return_value=(
+                    mock_client,
+                    {"Content-Type": "application/json"},
+                    "http://gw",
+                ),
+            ),
+            patch(
+                "deep_agent.temporal.activities._patch_thread_metadata",
+                new_callable=AsyncMock,
+            ) as mock_patch,
+            patch(
+                "deep_agent.temporal.activities.activity",
+                self._activity,
+            ),
+        ):
+            from deep_agent.temporal.activities import submit_agent_invoke
+
+            result = await submit_agent_invoke(call)
+
+        assert result.thread_id == "t1"
+        # Verify _patch_thread_metadata was called with workflow_name
+        mock_patch.assert_called_once_with(
+            "t1",
+            {"source": "temporal_workflow", "workflow_name": "weekly-report"},
+        )
+        # Verify invoke body had workflow_name in metadata
+        post_body = mock_client.post.call_args[1]["json"]
+        assert post_body["metadata"]["workflow_name"] == "weekly-report"

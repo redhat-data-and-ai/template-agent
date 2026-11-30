@@ -14,6 +14,7 @@ class AgentCall(BaseModel):
     message: str
     timeout: int = 300
     service_account: str = ""
+    workflow_name: str = ""
 
 
 class StepResponse(BaseModel):
