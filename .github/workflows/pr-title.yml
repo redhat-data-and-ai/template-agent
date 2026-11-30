@@ -2,7 +2,7 @@ name: PR Title Lint
 
 on:
   pull_request:
-    branches: [main, deep-agent]
+    branches: [main, deep-agent, temporal-dev]
     types: [opened, edited, synchronize]
 
 permissions:
