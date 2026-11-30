@@ -179,11 +179,13 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     await _require_auth(request)
     _check_temporal()
     _validate_name(workflow_id)
-    client = await get_temporal_client()
     sid = _to_schedule_id(workflow_id)
     try:
+        client = await get_temporal_client()
         handle = client.get_schedule_handle(sid)
         desc = await handle.describe()
+    except HTTPException:
+        raise
     except Exception as exc:
         if "not found" in str(exc).lower():
             raise HTTPException(status_code=404, detail="Workflow not found")
@@ -272,9 +274,12 @@ async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSumma
     await _require_auth(request)
     _check_temporal()
     _validate_name(workflow_id)
-    client = await get_temporal_client()
     sid = _to_schedule_id(workflow_id)
     safe_sid = sid.replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        client = await get_temporal_client()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
     runs: list[WorkflowRunSummary] = []
     async for wf in client.list_workflows(
         query=f'TemporalScheduledById = "{safe_sid}"',

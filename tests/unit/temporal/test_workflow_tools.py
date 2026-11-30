@@ -205,6 +205,21 @@ class TestPauseWorkflow:
         assert result["status"] == "success"
         handle.update.assert_called_once()
 
+    async def test_callback_sets_paused(self, mock_client):
+        """Verify the updater callback actually sets paused=True."""
+        handle = AsyncMock()
+        mock_client.get_schedule_handle.return_value = handle
+
+        await pause_workflow("weekly")
+        updater = handle.update.call_args[0][0]
+
+        mock_input = MagicMock()
+        mock_input.description.schedule.state.paused = False
+        mock_input.description.schedule.state.note = "test | * * * * *"
+        result = await updater(mock_input)
+        assert result.schedule.state.paused is True
+        assert result.schedule.state.note == "test | * * * * *"
+
     async def test_error(self, mock_client):
         mock_client.get_schedule_handle.side_effect = Exception("fail")
         result = await pause_workflow("bad")
@@ -218,6 +233,21 @@ class TestResumeWorkflow:
         result = await resume_workflow("weekly")
         assert result["status"] == "success"
         handle.update.assert_called_once()
+
+    async def test_callback_sets_unpaused(self, mock_client):
+        """Verify the updater callback actually sets paused=False."""
+        handle = AsyncMock()
+        mock_client.get_schedule_handle.return_value = handle
+
+        await resume_workflow("weekly")
+        updater = handle.update.call_args[0][0]
+
+        mock_input = MagicMock()
+        mock_input.description.schedule.state.paused = True
+        mock_input.description.schedule.state.note = "test | * * * * *"
+        result = await updater(mock_input)
+        assert result.schedule.state.paused is False
+        assert result.schedule.state.note == "test | * * * * *"
 
 
 class TestTriggerWorkflow:

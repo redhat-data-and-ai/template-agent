@@ -160,13 +160,32 @@ class BlueprintWorkflow:
 
         Each activity has its own retry and short timeout. Poll uses
         workflow.sleep (deterministic replay safe) between attempts.
+        Catches terminal activity failures (e.g. non-retryable 401) and
+        records failed status on the thread before returning an error.
         """
+        self._last_thread_id = ""
+        try:
+            return await self._invoke_agent_inner(call, retry)
+        except Exception as exc:
+            if self._last_thread_id:
+                await self._update_status(self._last_thread_id, "failed")
+            return StepResponse(
+                step_id=call.agent,
+                output="",
+                error=f"Activity failed: {exc}",
+            )
+
+    async def _invoke_agent_inner(
+        self, call: AgentCall, retry: RetryPolicy
+    ) -> StepResponse:
+        """Execute the submit/poll/get activity chain."""
         submit = await workflow.execute_activity(
             submit_agent_invoke,
             call,
             start_to_close_timeout=timedelta(seconds=60),
             retry_policy=retry,
         )
+        self._last_thread_id = submit.thread_id
 
         poll_input = PollInput(
             agent=call.agent,
