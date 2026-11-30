@@ -22,6 +22,7 @@ _worker_task: asyncio.Task | None = None
 
 _MAX_RETRIES = 10
 _INITIAL_BACKOFF_S = 5
+_TOKEN_REFRESH_INTERVAL_S = 240
 
 
 async def _run_worker() -> None:
@@ -43,7 +44,9 @@ async def _run_worker() -> None:
                 host=temporal_config.host,
             )
             async with worker:
-                await asyncio.Future()
+                while True:
+                    await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
+                    await get_temporal_client()
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
             return

@@ -55,7 +55,7 @@ class BlueprintWorkflow:
         self._state.workflow_name = blueprint.get("name", "workflow")
 
         timeout_s = blueprint.get("timeout_minutes", 5) * 60
-        max_attempts = blueprint.get("retries", 3)
+        max_attempts = max(int(blueprint.get("retries", 3)), 1)
         retry = RetryPolicy(
             maximum_attempts=max_attempts,
             initial_interval=timedelta(seconds=5),
