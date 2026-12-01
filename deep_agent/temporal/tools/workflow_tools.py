@@ -348,30 +348,38 @@ async def pause_all_workflows() -> dict[str, Any]:
         from temporalio.client import ScheduleUpdate
 
         paused = 0
+        skipped = 0
         errors: list[str] = []
         async for sched in await client.list_schedules():
             if not sched.id.startswith(_SCHED_PREFIX):
                 continue
-            if sched.schedule.state and sched.schedule.state.paused:
-                continue
             try:
                 handle = client.get_schedule_handle(sched.id)
+                changed = False
 
                 async def _pause(inp: Any) -> ScheduleUpdate:
+                    nonlocal changed
                     s = inp.description.schedule
-                    if s.state:
+                    if s.state and not s.state.paused:
                         s.state.paused = True
+                        changed = True
                     return ScheduleUpdate(schedule=s)
 
                 await handle.update(_pause)
-                paused += 1
+                if changed:
+                    paused += 1
+                else:
+                    skipped += 1
             except Exception as exc:
                 errors.append(f"{sched.id}: {exc}")
 
-        logger.info("workflows_paused_all", count=paused, errors=len(errors))
+        logger.info(
+            "workflows_paused_all", count=paused, skipped=skipped, errors=len(errors)
+        )
         return {
             "status": "success",
             "paused": paused,
+            "skipped": skipped,
             "errors": errors,
             "message": f"Paused {paused} workflow(s).",
         }
@@ -387,30 +395,38 @@ async def resume_all_workflows() -> dict[str, Any]:
         from temporalio.client import ScheduleUpdate
 
         resumed = 0
+        skipped = 0
         errors: list[str] = []
         async for sched in await client.list_schedules():
             if not sched.id.startswith(_SCHED_PREFIX):
                 continue
-            if not (sched.schedule.state and sched.schedule.state.paused):
-                continue
             try:
                 handle = client.get_schedule_handle(sched.id)
+                changed = False
 
                 async def _resume(inp: Any) -> ScheduleUpdate:
+                    nonlocal changed
                     s = inp.description.schedule
-                    if s.state:
+                    if s.state and s.state.paused:
                         s.state.paused = False
+                        changed = True
                     return ScheduleUpdate(schedule=s)
 
                 await handle.update(_resume)
-                resumed += 1
+                if changed:
+                    resumed += 1
+                else:
+                    skipped += 1
             except Exception as exc:
                 errors.append(f"{sched.id}: {exc}")
 
-        logger.info("workflows_resumed_all", count=resumed, errors=len(errors))
+        logger.info(
+            "workflows_resumed_all", count=resumed, skipped=skipped, errors=len(errors)
+        )
         return {
             "status": "success",
             "resumed": resumed,
+            "skipped": skipped,
             "errors": errors,
             "message": f"Resumed {resumed} workflow(s).",
         }

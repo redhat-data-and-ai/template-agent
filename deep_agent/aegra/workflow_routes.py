@@ -198,7 +198,7 @@ async def resume_all(request: Request) -> dict[str, Any]:
     return await _resume_all_wf()
 
 
-@router.delete("/all")
+@router.post("/delete-all")
 async def delete_all(request: Request) -> dict[str, Any]:
     """Delete all workflow schedules. Used by AE on agent deletion."""
     await _require_auth(request)
