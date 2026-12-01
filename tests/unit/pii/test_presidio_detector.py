@@ -1,13 +1,31 @@
 """Unit tests for PresidioDetector — Presidio-backed PII detection engine."""
 
-import pytest
 from unittest.mock import patch
+
+import pytest
 
 pytest.importorskip("presidio_analyzer")
 
 from deep_agent.src.pii.config import ActionType, PIIRule
 from deep_agent.src.pii.detector import PIIMatch
-from deep_agent.src.pii.presidio_detector import PresidioDetector, _RULE_TO_ENTITY
+from deep_agent.src.pii.presidio_detector import _RULE_TO_ENTITY, PresidioDetector
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _presidio_test_dependencies():
+    """Reuse the loaded NLP model and validate email domains offline."""
+    import tldextract
+    from presidio_analyzer.nlp_engine import NlpEngineProvider
+
+    nlp_engine = NlpEngineProvider().create_engine()
+    offline_extract = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())
+
+    # Each AnalyzerEngine still creates its own recognizer registry.
+    with (
+        patch.object(NlpEngineProvider, "create_engine", return_value=nlp_engine),
+        patch.object(tldextract, "extract", offline_extract),
+    ):
+        yield
 
 
 def _rule(
