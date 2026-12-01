@@ -339,3 +339,111 @@ async def trigger_workflow(name: str) -> dict[str, Any]:
             "status": "error",
             "message": f"Could not trigger '{name}': {e}",
         }
+
+
+async def pause_all_workflows() -> dict[str, Any]:
+    """Pause all scheduled workflows in this agent's namespace."""
+    try:
+        client = await get_temporal_client()
+        from temporalio.client import ScheduleUpdate
+
+        paused = 0
+        errors: list[str] = []
+        async for sched in await client.list_schedules():
+            if not sched.id.startswith(_SCHED_PREFIX):
+                continue
+            if sched.schedule.state and sched.schedule.state.paused:
+                continue
+            try:
+                handle = client.get_schedule_handle(sched.id)
+
+                async def _pause(inp: Any) -> ScheduleUpdate:
+                    s = inp.description.schedule
+                    if s.state:
+                        s.state.paused = True
+                    return ScheduleUpdate(schedule=s)
+
+                await handle.update(_pause)
+                paused += 1
+            except Exception as exc:
+                errors.append(f"{sched.id}: {exc}")
+
+        logger.info("workflows_paused_all", count=paused, errors=len(errors))
+        return {
+            "status": "success",
+            "paused": paused,
+            "errors": errors,
+            "message": f"Paused {paused} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_pause_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def resume_all_workflows() -> dict[str, Any]:
+    """Resume all paused workflows in this agent's namespace."""
+    try:
+        client = await get_temporal_client()
+        from temporalio.client import ScheduleUpdate
+
+        resumed = 0
+        errors: list[str] = []
+        async for sched in await client.list_schedules():
+            if not sched.id.startswith(_SCHED_PREFIX):
+                continue
+            if not (sched.schedule.state and sched.schedule.state.paused):
+                continue
+            try:
+                handle = client.get_schedule_handle(sched.id)
+
+                async def _resume(inp: Any) -> ScheduleUpdate:
+                    s = inp.description.schedule
+                    if s.state:
+                        s.state.paused = False
+                    return ScheduleUpdate(schedule=s)
+
+                await handle.update(_resume)
+                resumed += 1
+            except Exception as exc:
+                errors.append(f"{sched.id}: {exc}")
+
+        logger.info("workflows_resumed_all", count=resumed, errors=len(errors))
+        return {
+            "status": "success",
+            "resumed": resumed,
+            "errors": errors,
+            "message": f"Resumed {resumed} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_resume_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def delete_all_workflows() -> dict[str, Any]:
+    """Delete all scheduled workflows in this agent's namespace."""
+    try:
+        client = await get_temporal_client()
+        deleted = 0
+        errors: list[str] = []
+        schedule_ids: list[str] = []
+        async for sched in await client.list_schedules():
+            if sched.id.startswith(_SCHED_PREFIX):
+                schedule_ids.append(sched.id)
+
+        for sid in schedule_ids:
+            try:
+                await client.get_schedule_handle(sid).delete()
+                deleted += 1
+            except Exception as exc:
+                errors.append(f"{sid}: {exc}")
+
+        logger.info("workflows_deleted_all", count=deleted, errors=len(errors))
+        return {
+            "status": "success",
+            "deleted": deleted,
+            "errors": errors,
+            "message": f"Deleted {deleted} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_delete_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
