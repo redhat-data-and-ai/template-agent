@@ -405,7 +405,9 @@ class TestPatchThreadMetadata:
 
             await _patch_thread_metadata("t1", {"workflow_name": "test"})
 
-        self._activity.logger.warning.assert_called()
+        mock_client.patch.assert_awaited_once()
+        warn_msg = str(self._activity.logger.warning.call_args)
+        assert "500" in warn_msg or "status" in warn_msg.lower()
 
     async def test_exception_caught_never_raises(self) -> None:
         """Auth failure is caught — helper never raises."""
@@ -483,7 +485,7 @@ class TestPatchThreadMetadata:
 
         assert result.thread_id == "t1"
         # Verify _patch_thread_metadata was called with workflow_name
-        mock_patch.assert_called_once_with(
+        mock_patch.assert_awaited_once_with(
             "t1",
             {"source": "temporal_workflow", "workflow_name": "weekly-report"},
         )
