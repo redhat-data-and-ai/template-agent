@@ -65,6 +65,14 @@ def _decode_blueprint(action: Any) -> dict[str, Any]:
     return {}
 
 
+_OVERLAP_POLICIES = {
+    "skip": "SKIP",
+    "allow": "ALLOW_ALL",
+    "cancel": "CANCEL_OTHER",
+    "terminate": "TERMINATE_OTHER",
+}
+
+
 async def create_workflow(
     name: str,
     prompt: str,
@@ -73,18 +81,13 @@ async def create_workflow(
     metadata: dict[str, Any] | None = None,
     timeout_minutes: int = 30,
     retries: int = 3,
+    description: str = "",
+    timezone: str = "UTC",
+    overlap_policy: str = "skip",
+    paused: bool = False,
+    notification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create a scheduled workflow that runs the agent on a cron schedule.
-
-    Args:
-        name: Unique workflow name (e.g., 'weekly-sales-report')
-        prompt: The message to send to the agent on each run
-        cron: Cron expression (e.g., '0 9 * * MON' = every Monday 9 AM)
-        service_account: Optional service account name for headless auth
-        metadata: Optional key-value pairs passed to the Worker at runtime
-        timeout_minutes: Max execution time in minutes (default 30)
-        retries: Max retry attempts (default 3)
-    """
+    """Create a scheduled workflow that runs the agent on a cron schedule."""
     try:
         client = await get_temporal_client()
         from temporalio.client import (
@@ -96,30 +99,50 @@ async def create_workflow(
             ScheduleState,
         )
 
+        policy_name = _OVERLAP_POLICIES.get(overlap_policy, "SKIP")
+        temporal_overlap = getattr(
+            ScheduleOverlapPolicy, policy_name, ScheduleOverlapPolicy.SKIP
+        )
+
+        blueprint: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "prompt": prompt,
+            "service_account": service_account,
+            "agent": _AGENT_NAME,
+            "org": _AGENT_ORG,
+            "environment": _AGENT_ENV,
+            "timeout_minutes": timeout_minutes,
+            "retries": retries,
+            "schedule": {
+                "cron": cron,
+                "timezone": timezone,
+                "overlap_policy": overlap_policy,
+            },
+            "metadata": metadata or {},
+        }
+        if notification:
+            blueprint["notification"] = notification
+
         schedule_id = _to_schedule_id(name)
         await client.create_schedule(
             id=schedule_id,
             schedule=Schedule(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
-                    arg={
-                        "name": name,
-                        "prompt": prompt,
-                        "service_account": service_account,
-                        "gateway_url": _GATEWAY_URL,
-                        "agent": _AGENT_NAME,
-                        "org": _AGENT_ORG,
-                        "environment": _AGENT_ENV,
-                        "metadata": metadata or {},
-                        "timeout_minutes": timeout_minutes,
-                        "retries": retries,
-                    },
+                    arg=blueprint,
                     id=(f"wf-{name}-{{{{.ScheduledTime.Format `20060102-150405`}}}}"),
                     task_queue=temporal_config.task_queue,
                 ),
-                spec=ScheduleSpec(cron_expressions=[cron]),
-                policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
-                state=ScheduleState(note=f"{name} | {cron}"),
+                spec=ScheduleSpec(
+                    cron_expressions=[cron],
+                    time_zone_name=timezone if timezone != "UTC" else None,
+                ),
+                policy=SchedulePolicy(overlap=temporal_overlap),
+                state=ScheduleState(
+                    note=f"{name} | {cron}",
+                    paused=paused,
+                ),
             ),
         )
         logger.info("workflow_created", name=name, cron=cron)

@@ -83,16 +83,39 @@ def _validate_name(name: str) -> None:
         )
 
 
+class ScheduleConfig(BaseModel):
+    """Schedule configuration for a workflow."""
+
+    cron: str
+    timezone: str = "UTC"
+    overlap_policy: str = "skip"
+    paused: bool = False
+
+
+class NotificationConfig(BaseModel):
+    """Notification settings for workflow events."""
+
+    on_success: bool = False
+    on_failure: bool = True
+    on_timeout: bool = True
+    channels: list[str] = Field(default_factory=list)
+    email_recipients: str = ""
+    slack_webhook: str = ""
+
+
 class CreateWorkflowRequest(BaseModel):
     """Request body for creating a new workflow schedule."""
 
     name: str
     prompt: str
-    cron: str
+    cron: str = ""
+    description: str = ""
     service_account: str = ""
-    metadata: dict = {}
+    metadata: dict = Field(default_factory=dict)
     timeout_minutes: int = Field(default=30, gt=0)
     retries: int = Field(default=3, ge=1)
+    schedule: ScheduleConfig | None = None
+    notification: NotificationConfig | None = None
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -100,9 +123,12 @@ class UpdateWorkflowRequest(BaseModel):
 
     prompt: str | None = None
     cron: str | None = None
+    description: str | None = None
     service_account: str | None = None
     timeout_minutes: int | None = Field(default=None, gt=0)
     retries: int | None = Field(default=None, ge=1)
+    schedule: ScheduleConfig | None = None
+    notification: NotificationConfig | None = None
 
 
 class WorkflowSummary(BaseModel):
@@ -134,14 +160,30 @@ async def create_workflow(
     await _require_auth(request)
     _check_temporal()
     _validate_name(req.name)
+
+    cron = req.cron
+    timezone = "UTC"
+    overlap_policy = "skip"
+    paused = False
+    if req.schedule:
+        cron = req.schedule.cron or cron
+        timezone = req.schedule.timezone
+        overlap_policy = req.schedule.overlap_policy
+        paused = req.schedule.paused
+
     result = await _create_wf(
         req.name,
         req.prompt,
-        req.cron,
+        cron,
         req.service_account,
         req.metadata,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
+        description=req.description,
+        timezone=timezone,
+        overlap_policy=overlap_policy,
+        paused=paused,
+        notification=req.notification.model_dump() if req.notification else None,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -199,6 +241,8 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     if cron_exprs:
         cron = cron_exprs[0]
 
+    schedule_config = blueprint.get("schedule", {})
+
     return {
         "id": sid,
         "name": workflow_id,
@@ -209,6 +253,13 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
         "paused": (desc.schedule.state.paused if desc.schedule.state else False),
+        "schedule": {
+            "cron": cron,
+            "timezone": schedule_config.get("timezone", "UTC"),
+            "overlap_policy": schedule_config.get("overlap_policy", "skip"),
+        },
+        "notification": blueprint.get("notification"),
+        "metadata": blueprint.get("metadata", {}),
         "num_actions": desc.info.num_actions,
         "next_action_times": [str(t) for t in (desc.info.next_action_times or [])],
     }
