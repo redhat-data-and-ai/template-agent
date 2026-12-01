@@ -49,19 +49,22 @@ class TestCreateWorkflowValidation:
             schedule=ScheduleConfig(cron="0 9 * * MON"),
         )
 
+        mock_create = AsyncMock(return_value={"status": "success", "id": "sched-test"})
+
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
             patch(
                 "deep_agent.aegra.workflow_routes._create_wf",
-                new_callable=AsyncMock,
-                return_value={"status": "success", "id": "sched-test"},
+                mock_create,
             ),
         ):
             cfg.enabled = True
             result = await create_workflow(request, req)
 
         assert result["status"] == "success"
+        mock_create.assert_awaited_once()
+        assert mock_create.call_args[0][2] == "0 9 * * MON"
 
     @pytest.mark.asyncio
     async def test_rejects_invalid_overlap_policy(self):
