@@ -31,22 +31,28 @@ async def _ensure_namespace(client: Client, namespace: str) -> None:
     if namespace in _namespace_ensured:
         return
     try:
+        from google.protobuf.duration_pb2 import Duration
         from temporalio.api.workflowservice.v1 import RegisterNamespaceRequest
 
+        retention = Duration(seconds=7 * 24 * 3600)
         await client.workflow_service.register_namespace(
-            RegisterNamespaceRequest(namespace=namespace),
+            RegisterNamespaceRequest(
+                namespace=namespace,
+                workflow_execution_retention_period=retention,
+            ),
         )
         logger.info("temporal_namespace_created", namespace=namespace)
+        _namespace_ensured.add(namespace)
     except Exception as exc:
         if "already registered" in str(exc).lower():
             logger.info("temporal_namespace_exists", namespace=namespace)
+            _namespace_ensured.add(namespace)
         else:
             logger.warning(
                 "temporal_namespace_create_skipped",
                 namespace=namespace,
                 error=str(exc),
             )
-    _namespace_ensured.add(namespace)
 
 
 async def get_temporal_client() -> Client:
