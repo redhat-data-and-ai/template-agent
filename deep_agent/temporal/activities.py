@@ -12,6 +12,8 @@ so the agent can forward them to downstream services (MCP, SSO).
 
 from __future__ import annotations
 
+import os
+
 import httpx
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -188,13 +190,13 @@ async def auto_approve_interrupt(inp: AutoApproveInput) -> AutoApproveResult:
     - Detects MCP auth interrupts (skips — can't auto-approve browser login)
     - Tracks new run_id after resume (each resume creates a new run)
     """
-    client, gw_headers, gw = await _build_gw_client_and_headers(30)
-    base = _agent_base_url(gw, "preprod", "aurora", "local-agent")
+    client, headers = await _build_agent_client_and_headers(30)
+    agent_url = temporal_config.agent_base_url
 
     async with client:
         state_resp = await client.get(
-            f"{base}/threads/{inp.thread_id}/state",
-            headers=gw_headers,
+            f"{agent_url}/threads/{inp.thread_id}/state",
+            headers=headers,
         )
         if state_resp.status_code != 200:
             raise ApplicationError(
@@ -222,10 +224,10 @@ async def auto_approve_interrupt(inp: AutoApproveInput) -> AutoApproveResult:
         if num_actions == 0:
             raise ApplicationError("Interrupted but no actions found in state")
 
-        resume_body = build_resume_body(num_actions)
+        resume_body = build_resume_body(interrupts)
         resume_resp = await client.post(
-            f"{base}/threads/{inp.thread_id}/runs",
-            headers=gw_headers,
+            f"{agent_url}/threads/{inp.thread_id}/runs",
+            headers=headers,
             json=resume_body,
         )
         resume_resp.raise_for_status()

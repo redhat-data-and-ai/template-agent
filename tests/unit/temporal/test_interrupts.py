@@ -101,18 +101,49 @@ class TestCountActions:
 
 
 class TestBuildResumeBody:
-    def test_single_decision(self):
-        body = build_resume_body(1)
+    def test_single_interrupt(self):
+        interrupts = [
+            {"id": "int-1", "value": {"action_requests": [{"tool": "search"}]}},
+        ]
+        body = build_resume_body(interrupts)
         assert body["assistant_id"] == "agent"
-        decisions = body["command"]["resume"]["decisions"]
-        assert len(decisions) == 1
-        assert decisions[0]["type"] == "approve"
+        resume = body["command"]["resume"]
+        assert "int-1" in resume
+        assert len(resume["int-1"]["decisions"]) == 1
+        assert resume["int-1"]["decisions"][0]["type"] == "approve"
 
-    def test_multiple_decisions(self):
-        body = build_resume_body(3)
-        decisions = body["command"]["resume"]["decisions"]
-        assert len(decisions) == 3
-        assert all(d["type"] == "approve" for d in decisions)
+    def test_multiple_actions_per_interrupt(self):
+        interrupts = [
+            {
+                "id": "int-1",
+                "value": {
+                    "action_requests": [
+                        {"tool": "a"},
+                        {"tool": "b"},
+                        {"tool": "c"},
+                    ]
+                },
+            },
+        ]
+        body = build_resume_body(interrupts)
+        assert len(body["command"]["resume"]["int-1"]["decisions"]) == 3
+
+    def test_multiple_interrupts(self):
+        interrupts = [
+            {"id": "int-1", "value": {"action_requests": [{"tool": "a"}]}},
+            {"id": "int-2", "value": {"action_requests": [{"tool": "b"}]}},
+        ]
+        body = build_resume_body(interrupts)
+        resume = body["command"]["resume"]
+        assert "int-1" in resume
+        assert "int-2" in resume
+
+    def test_skips_interrupt_without_id(self):
+        interrupts = [
+            {"value": {"action_requests": [{"tool": "a"}]}},
+        ]
+        body = build_resume_body(interrupts)
+        assert body["command"]["resume"] == {}
 
 
 class TestParseInterruptsFromState:

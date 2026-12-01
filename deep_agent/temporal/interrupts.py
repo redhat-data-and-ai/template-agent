@@ -46,20 +46,34 @@ def count_actions(interrupts: list[Any]) -> int:
     return count
 
 
-def build_resume_body(action_count: int) -> dict[str, Any]:
-    """Build a resume command that approves all pending tool actions."""
+def build_resume_body(interrupts: list[Any]) -> dict[str, Any]:
+    """Build a resume command keyed by interrupt ID with approve decisions."""
+    responses: dict[str, Any] = {}
+    for interrupt in interrupts:
+        interrupt_id = interrupt.get("id") if isinstance(interrupt, dict) else None
+        if not interrupt_id:
+            continue
+        value = _interrupt_value(interrupt)
+        actions = value.get("action_requests") if isinstance(value, dict) else None
+        num = len(actions) if isinstance(actions, list) else 1
+        responses[interrupt_id] = {
+            "decisions": [{"type": "approve"} for _ in range(num)],
+        }
     return {
         "assistant_id": "agent",
-        "command": {
-            "resume": {"decisions": [{"type": "approve"}] * action_count},
-        },
+        "command": {"resume": responses},
     }
 
 
 def parse_interrupts_from_state(state: dict[str, Any]) -> list[Any]:
-    """Extract interrupt values from thread state."""
-    interrupts: list[Any] = []
+    """Extract interrupt dicts from thread state (tasks or __interrupt__)."""
+    interrupts = state.get("__interrupt__") or state.get("values", {}).get(
+        "__interrupt__"
+    )
+    if isinstance(interrupts, list):
+        return interrupts
+    result: list[Any] = []
     for task in state.get("tasks", []):
         for intr in task.get("interrupts", []):
-            interrupts.append(intr)
-    return interrupts
+            result.append(intr)
+    return result
