@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from deep_agent.temporal.tools.workflow_tools import (
-    _list_schedule_names,
+    _list_schedule_ids,
     delete_all_workflows,
     pause_all_workflows,
     resume_all_workflows,
@@ -33,9 +33,9 @@ def _make_client(schedules: list):
     return mock_client
 
 
-class TestListScheduleNames:
+class TestListScheduleIds:
     @pytest.mark.asyncio
-    async def test_returns_sched_prefixed_names(self):
+    async def test_returns_sched_prefixed_ids(self):
         s1 = _make_sched("sched-wf1")
         s2 = _make_sched("sched-wf2")
         s3 = _make_sched("other-wf")
@@ -45,9 +45,9 @@ class TestListScheduleNames:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            names = await _list_schedule_names()
+            ids = await _list_schedule_ids()
 
-        assert names == ["wf1", "wf2"]
+        assert ids == ["sched-wf1", "sched-wf2"]
 
     @pytest.mark.asyncio
     async def test_empty_namespace(self):
@@ -57,7 +57,7 @@ class TestListScheduleNames:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            names = await _list_schedule_names()
+            names = await _list_schedule_ids()
 
         assert names == []
 
@@ -67,9 +67,9 @@ class TestPauseAll:
     async def test_pauses_all_workflows(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.pause_workflow",
@@ -82,16 +82,16 @@ class TestPauseAll:
         assert result["status"] == "success"
         assert result["paused"] == 2
         assert mock_pause.await_count == 2
-        mock_pause.assert_any_await("wf1")
-        mock_pause.assert_any_await("wf2")
+        mock_pause.assert_any_await("sched-wf1")
+        mock_pause.assert_any_await("sched-wf2")
 
     @pytest.mark.asyncio
     async def test_collects_errors(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.pause_workflow",
@@ -110,7 +110,7 @@ class TestPauseAll:
     @pytest.mark.asyncio
     async def test_empty_namespace(self):
         with patch(
-            "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+            "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
             new_callable=AsyncMock,
             return_value=[],
         ):
@@ -121,7 +121,7 @@ class TestPauseAll:
     @pytest.mark.asyncio
     async def test_temporal_connection_failure(self):
         with patch(
-            "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+            "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
@@ -135,9 +135,9 @@ class TestResumeAll:
     async def test_resumes_all_workflows(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.resume_workflow",
@@ -155,9 +155,9 @@ class TestResumeAll:
     async def test_collects_errors(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.resume_workflow",
@@ -176,7 +176,7 @@ class TestResumeAll:
     @pytest.mark.asyncio
     async def test_temporal_connection_failure(self):
         with patch(
-            "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+            "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
@@ -190,9 +190,9 @@ class TestDeleteAll:
     async def test_deletes_all_workflows(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.delete_workflow",
@@ -210,9 +210,9 @@ class TestDeleteAll:
     async def test_failure_first_continues_to_second(self):
         with (
             patch(
-                "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+                "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
                 new_callable=AsyncMock,
-                return_value=["wf1", "wf2"],
+                return_value=["sched-wf1", "sched-wf2"],
             ),
             patch(
                 "deep_agent.temporal.tools.workflow_tools.delete_workflow",
@@ -232,7 +232,7 @@ class TestDeleteAll:
     @pytest.mark.asyncio
     async def test_empty_namespace(self):
         with patch(
-            "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+            "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
             new_callable=AsyncMock,
             return_value=[],
         ):
@@ -243,7 +243,7 @@ class TestDeleteAll:
     @pytest.mark.asyncio
     async def test_temporal_connection_failure(self):
         with patch(
-            "deep_agent.temporal.tools.workflow_tools._list_schedule_names",
+            "deep_agent.temporal.tools.workflow_tools._list_schedule_ids",
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
