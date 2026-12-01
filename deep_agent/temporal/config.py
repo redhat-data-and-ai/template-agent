@@ -55,9 +55,9 @@ class TemporalConfig:
     def max_workflows_per_user(self) -> int:
         """Max workflow schedules a single user can create. 0 = unlimited."""
         try:
-            value = int(os.environ.get("MAX_WORKFLOWS_PER_USER", "10"))
+            value = int(os.environ.get("MAX_WORKFLOWS_PER_USER", "2"))
         except ValueError:
-            return 10
+            return 2
         return max(value, 0)
 
 
