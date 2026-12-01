@@ -288,13 +288,19 @@ async def update_workflow(
     """Update an existing workflow's cron, prompt, or settings."""
     await _require_auth(request)
     _check_temporal()
+    cron = req.cron
+    if req.schedule and req.schedule.cron:
+        cron = req.schedule.cron
+
     result = await _update_wf(
         workflow_id,
         prompt=req.prompt,
-        cron=req.cron,
+        cron=cron,
         service_account=req.service_account,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
+        description=req.description,
+        notification=req.notification.model_dump() if req.notification else None,
     )
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result["message"])

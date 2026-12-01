@@ -98,10 +98,14 @@ async def create_workflow(
             ScheduleState,
         )
 
-        policy_name = _OVERLAP_POLICIES.get(overlap_policy, "SKIP")
-        temporal_overlap = getattr(
-            ScheduleOverlapPolicy, policy_name, ScheduleOverlapPolicy.SKIP
-        )
+        if overlap_policy not in _OVERLAP_POLICIES:
+            return {
+                "status": "error",
+                "message": f"Invalid overlap_policy '{overlap_policy}'. "
+                f"Must be one of: {', '.join(sorted(_OVERLAP_POLICIES))}",
+            }
+        policy_name = _OVERLAP_POLICIES[overlap_policy]
+        temporal_overlap = getattr(ScheduleOverlapPolicy, policy_name)
 
         blueprint: dict[str, Any] = {
             "name": name,
@@ -287,6 +291,8 @@ async def update_workflow(
     service_account: str | None = None,
     timeout_minutes: int | None = None,
     retries: int | None = None,
+    description: str | None = None,
+    notification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update an existing scheduled workflow's cron, prompt, or settings."""
     try:
@@ -319,6 +325,12 @@ async def update_workflow(
                 changed = True
             if retries is not None:
                 blueprint["retries"] = retries
+                changed = True
+            if description is not None:
+                blueprint["description"] = description
+                changed = True
+            if notification is not None:
+                blueprint["notification"] = notification
                 changed = True
 
             if changed and isinstance(action, ScheduleActionStartWorkflow):
