@@ -341,45 +341,33 @@ async def trigger_workflow(name: str) -> dict[str, Any]:
         }
 
 
+async def _list_schedule_names() -> list[str]:
+    """List all sched-prefixed workflow names in this namespace."""
+    client = await get_temporal_client()
+    names: list[str] = []
+    async for sched in await client.list_schedules():
+        if sched.id.startswith(_SCHED_PREFIX):
+            names.append(sched.id.removeprefix(_SCHED_PREFIX))
+    return names
+
+
 async def pause_all_workflows() -> dict[str, Any]:
-    """Pause all scheduled workflows in this agent's namespace."""
+    """Pause all scheduled workflows using the single-workflow pause API."""
     try:
-        client = await get_temporal_client()
-        from temporalio.client import ScheduleUpdate
-
+        names = await _list_schedule_names()
         paused = 0
-        skipped = 0
         errors: list[str] = []
-        async for sched in await client.list_schedules():
-            if not sched.id.startswith(_SCHED_PREFIX):
-                continue
-            try:
-                handle = client.get_schedule_handle(sched.id)
-                changed = False
+        for name in names:
+            result = await pause_workflow(name)
+            if result["status"] == "success":
+                paused += 1
+            else:
+                errors.append(f"{name}: {result['message']}")
 
-                async def _pause(inp: Any) -> ScheduleUpdate:
-                    nonlocal changed
-                    s = inp.description.schedule
-                    if s.state and not s.state.paused:
-                        s.state.paused = True
-                        changed = True
-                    return ScheduleUpdate(schedule=s)
-
-                await handle.update(_pause)
-                if changed:
-                    paused += 1
-                else:
-                    skipped += 1
-            except Exception as exc:
-                errors.append(f"{sched.id}: {exc}")
-
-        logger.info(
-            "workflows_paused_all", count=paused, skipped=skipped, errors=len(errors)
-        )
+        logger.info("workflows_paused_all", count=paused, errors=len(errors))
         return {
             "status": "success",
             "paused": paused,
-            "skipped": skipped,
             "errors": errors,
             "message": f"Paused {paused} workflow(s).",
         }
@@ -389,44 +377,22 @@ async def pause_all_workflows() -> dict[str, Any]:
 
 
 async def resume_all_workflows() -> dict[str, Any]:
-    """Resume all paused workflows in this agent's namespace."""
+    """Resume all paused workflows using the single-workflow resume API."""
     try:
-        client = await get_temporal_client()
-        from temporalio.client import ScheduleUpdate
-
+        names = await _list_schedule_names()
         resumed = 0
-        skipped = 0
         errors: list[str] = []
-        async for sched in await client.list_schedules():
-            if not sched.id.startswith(_SCHED_PREFIX):
-                continue
-            try:
-                handle = client.get_schedule_handle(sched.id)
-                changed = False
+        for name in names:
+            result = await resume_workflow(name)
+            if result["status"] == "success":
+                resumed += 1
+            else:
+                errors.append(f"{name}: {result['message']}")
 
-                async def _resume(inp: Any) -> ScheduleUpdate:
-                    nonlocal changed
-                    s = inp.description.schedule
-                    if s.state and s.state.paused:
-                        s.state.paused = False
-                        changed = True
-                    return ScheduleUpdate(schedule=s)
-
-                await handle.update(_resume)
-                if changed:
-                    resumed += 1
-                else:
-                    skipped += 1
-            except Exception as exc:
-                errors.append(f"{sched.id}: {exc}")
-
-        logger.info(
-            "workflows_resumed_all", count=resumed, skipped=skipped, errors=len(errors)
-        )
+        logger.info("workflows_resumed_all", count=resumed, errors=len(errors))
         return {
             "status": "success",
             "resumed": resumed,
-            "skipped": skipped,
             "errors": errors,
             "message": f"Resumed {resumed} workflow(s).",
         }
@@ -436,22 +402,17 @@ async def resume_all_workflows() -> dict[str, Any]:
 
 
 async def delete_all_workflows() -> dict[str, Any]:
-    """Delete all scheduled workflows in this agent's namespace."""
+    """Delete all scheduled workflows using the single-workflow delete API."""
     try:
-        client = await get_temporal_client()
+        names = await _list_schedule_names()
         deleted = 0
         errors: list[str] = []
-        schedule_ids: list[str] = []
-        async for sched in await client.list_schedules():
-            if sched.id.startswith(_SCHED_PREFIX):
-                schedule_ids.append(sched.id)
-
-        for sid in schedule_ids:
-            try:
-                await client.get_schedule_handle(sid).delete()
+        for name in names:
+            result = await delete_workflow(name)
+            if result["status"] == "success":
                 deleted += 1
-            except Exception as exc:
-                errors.append(f"{sid}: {exc}")
+            else:
+                errors.append(f"{name}: {result['message']}")
 
         logger.info("workflows_deleted_all", count=deleted, errors=len(errors))
         return {
