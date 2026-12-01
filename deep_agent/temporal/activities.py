@@ -17,8 +17,16 @@ from temporalio.exceptions import ApplicationError
 
 from deep_agent.temporal.client import get_auth_provider
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.interrupts import (
+    build_resume_body,
+    count_actions,
+    find_mcp_auth,
+    parse_interrupts_from_state,
+)
 from deep_agent.temporal.models import (
     AgentCall,
+    AutoApproveInput,
+    AutoApproveResult,
     PollInput,
     PollResult,
     ResultInput,
@@ -179,6 +187,78 @@ async def get_agent_result(result_input: ResultInput) -> StepResponse:
         step_id=result_input.agent,
         output=output or "Agent completed",
         raw=state_resp.json(),
+    )
+
+
+_MAX_AUTO_APPROVALS = int(os.environ.get("MAX_AUTO_APPROVALS", "100"))
+
+
+@activity.defn
+async def auto_approve_interrupt(inp: AutoApproveInput) -> AutoApproveResult:
+    """Auto-approve a HITL interrupt by reading state and sending resume.
+
+    Addresses AE's gaps:
+    - Uses action_requests for precise decision counting (not tool_calls)
+    - Detects MCP auth interrupts (skips — can't auto-approve browser login)
+    - Tracks new run_id after resume (each resume creates a new run)
+    """
+    client, gw_headers, gw = await _build_gw_client_and_headers(30)
+    base = _agent_base_url(gw, "preprod", "aurora", "local-agent")
+
+    async with client:
+        state_resp = await client.get(
+            f"{base}/threads/{inp.thread_id}/state",
+            headers=gw_headers,
+        )
+        if state_resp.status_code != 200:
+            raise ApplicationError(
+                f"Failed to get thread state (HTTP {state_resp.status_code})",
+                non_retryable=state_resp.status_code in (401, 403, 404),
+            )
+
+        state = state_resp.json()
+        interrupts = parse_interrupts_from_state(state)
+
+        mcp_auth = find_mcp_auth(interrupts)
+        if mcp_auth:
+            mcp_name = mcp_auth.get("mcp_name", "unknown")
+            activity.logger.warning(
+                "MCP auth interrupt detected — cannot auto-approve",
+                extra={"thread_id": inp.thread_id, "mcp_name": mcp_name},
+            )
+            return AutoApproveResult(
+                new_run_id=inp.run_id,
+                actions_approved=0,
+                is_mcp_auth=True,
+            )
+
+        num_actions = count_actions(interrupts)
+        if num_actions == 0:
+            raise ApplicationError("Interrupted but no actions found in state")
+
+        resume_body = build_resume_body(num_actions)
+        resume_resp = await client.post(
+            f"{base}/threads/{inp.thread_id}/runs",
+            headers=gw_headers,
+            json=resume_body,
+        )
+        resume_resp.raise_for_status()
+        resume_data = resume_resp.json()
+
+    new_run_id = resume_data.get("run_id", inp.run_id)
+
+    activity.logger.info(
+        "Auto-approved interrupt",
+        extra={
+            "thread_id": inp.thread_id,
+            "actions": num_actions,
+            "new_run_id": new_run_id,
+        },
+    )
+
+    return AutoApproveResult(
+        new_run_id=new_run_id,
+        actions_approved=num_actions,
     )
 
 

@@ -15,6 +15,7 @@ from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
+        auto_approve_interrupt,
         get_agent_result,
         poll_agent_status,
         submit_agent_invoke,
@@ -23,6 +24,7 @@ with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
+        AutoApproveInput,
         PollInput,
         ResultInput,
         StatusUpdateInput,
@@ -196,6 +198,8 @@ class BlueprintWorkflow:
         )
 
         max_polls = call.timeout // 5
+        approvals_sent = 0
+        max_approvals = 100
         for _ in range(max_polls):
             poll = await workflow.execute_activity(
                 poll_agent_status,
@@ -206,6 +210,37 @@ class BlueprintWorkflow:
 
             if poll.status in ("success", "completed"):
                 break
+
+            if poll.status == "interrupted":
+                if approvals_sent >= max_approvals:
+                    await self._update_status(submit.thread_id, "failed")
+                    return StepResponse(
+                        step_id=call.agent,
+                        output="",
+                        error=f"Max auto-approvals reached ({max_approvals})",
+                    )
+
+                approve_result = await workflow.execute_activity(
+                    auto_approve_interrupt,
+                    AutoApproveInput(
+                        thread_id=poll_input.thread_id,
+                        run_id=poll_input.run_id,
+                    ),
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=retry,
+                )
+
+                if approve_result.is_mcp_auth:
+                    await self._update_status(submit.thread_id, "failed")
+                    return StepResponse(
+                        step_id=call.agent,
+                        output="",
+                        error="MCP authentication required — cannot auto-approve browser login",
+                    )
+
+                poll_input.run_id = approve_result.new_run_id
+                approvals_sent += approve_result.actions_approved
+                continue
 
             if poll.status in ("error", "failed"):
                 error_msg = "Agent failed"

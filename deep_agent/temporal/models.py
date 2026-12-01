@@ -67,6 +67,21 @@ class StatusUpdateInput(BaseModel):
     workflow_status: str
 
 
+class AutoApproveInput(BaseModel):
+    """Input for auto-approving a HITL interrupt on the agent."""
+
+    thread_id: str
+    run_id: str
+
+
+class AutoApproveResult(BaseModel):
+    """Result from auto-approve — may produce a new run_id."""
+
+    new_run_id: str
+    actions_approved: int
+    is_mcp_auth: bool = False
+
+
 class ApprovalDecision(BaseModel):
     """Human approval decision sent via Temporal Signal."""
 
