@@ -285,6 +285,11 @@ class TestUpdateThreadStatus:
         ):
             await update_thread_status(update)
 
+        mock_client.patch.assert_awaited_once()
+        call_kwargs = mock_client.patch.call_args
+        assert "t-1" in str(call_kwargs)
+        assert "success" in str(call_kwargs)
+
     @pytest.mark.asyncio
     async def test_does_not_raise_on_error(self):
         mock_auth = AsyncMock()
