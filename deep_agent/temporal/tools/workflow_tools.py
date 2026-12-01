@@ -96,7 +96,8 @@ async def count_user_workflows(user_id: str) -> int:
     async for sched in await client.list_schedules():
         if not sched.id.startswith(_SCHED_PREFIX):
             continue
-        note = sched.schedule.state.note if sched.schedule.state else ""
+        state = getattr(getattr(sched, "schedule", None), "state", None)
+        note = getattr(state, "note", "") or ""
         parsed = _parse_note(note)
         if parsed.get("created_by") == user_id:
             count += 1
