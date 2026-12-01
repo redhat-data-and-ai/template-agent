@@ -81,6 +81,19 @@ class TestSubmitAgentInvoke:
         assert result.thread_id == "t-123"
         assert result.run_id == "r-456"
 
+        # Verify POST arguments — thread creation has metadata
+        thread_call = mock_client.post.call_args_list[0]
+        thread_body = thread_call[1]["json"]
+        assert thread_body["metadata"]["workflow_name"] == "wf-1"
+        assert thread_body["metadata"]["source"] == "temporal_workflow"
+
+        # Verify run creation has assistant_id and input.messages
+        run_call = mock_client.post.call_args_list[1]
+        run_body = run_call[1]["json"]
+        assert run_body["assistant_id"] == "agent"
+        assert run_body["input"]["messages"][0]["content"] == "hello"
+        assert run_body["input"]["messages"][0]["role"] == "human"
+
     @pytest.mark.asyncio
     async def test_raises_on_missing_thread_id(self):
         mock_auth = AsyncMock()
