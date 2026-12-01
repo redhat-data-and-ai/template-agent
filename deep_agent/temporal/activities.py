@@ -86,22 +86,16 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
             f"{agent_url}/threads/{thread_id}/runs",
             headers=headers,
             json={
-                "input": [
-                    {
-                        "content": call.message,
-                        "type": "human",
-                        "additional_kwargs": {},
-                    }
-                ],
+                "assistant_id": "agent",
+                "input": {
+                    "messages": [
+                        {"role": "human", "content": call.message},
+                    ],
+                },
                 "config": {
                     "configurable": {
                         "user_id": sa_username,
                     },
-                },
-                "metadata": {
-                    "auto_approve": True,
-                    "consent_accepted": True,
-                    "max_approvals": 250,
                 },
             },
         )
