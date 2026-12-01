@@ -83,6 +83,9 @@ def _validate_name(name: str) -> None:
         )
 
 
+_VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
+
+
 class ScheduleConfig(BaseModel):
     """Schedule configuration for a workflow."""
 
@@ -170,6 +173,17 @@ async def create_workflow(
         timezone = req.schedule.timezone
         overlap_policy = req.schedule.overlap_policy
         paused = req.schedule.paused
+
+    if not cron:
+        raise HTTPException(
+            status_code=400,
+            detail="Cron expression is required (either top-level or in schedule).",
+        )
+    if overlap_policy not in _VALID_OVERLAP_POLICIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
+        )
 
     result = await _create_wf(
         req.name,

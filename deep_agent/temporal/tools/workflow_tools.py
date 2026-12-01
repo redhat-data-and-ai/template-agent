@@ -17,7 +17,6 @@ from deep_agent.temporal.config import temporal_config
 
 logger = structlog.get_logger()
 
-_GATEWAY_URL = os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
 _AGENT_NAME = os.environ.get(
     "AIF_AGENT_NAME",
     os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
