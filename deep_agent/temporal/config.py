@@ -29,11 +29,6 @@ class TemporalConfig:
         return bool(self.host)
 
     @property
-    def gateway_url(self) -> str:
-        """Gateway HTTP endpoint for agent invocation."""
-        return os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
-
-    @property
     def sa_username(self) -> str:
         """Service account username for headless invocation."""
         return os.environ.get(
@@ -50,6 +45,16 @@ class TemporalConfig:
     def tls_enabled(self) -> bool:
         """Whether to use TLS for Temporal gRPC. Defaults to False for dev server."""
         return os.environ.get("TEMPORAL_TLS", "false").lower() in ("true", "1")
+
+    @property
+    def agent_port(self) -> str:
+        """Agent HTTP port for direct invocation."""
+        return os.environ.get("AGENT_PORT", "5002")
+
+    @property
+    def agent_base_url(self) -> str:
+        """Agent HTTP base URL for direct invocation (same pod)."""
+        return f"http://localhost:{self.agent_port}"
 
 
 temporal_config = TemporalConfig()
