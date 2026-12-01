@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent (direct or via Gateway)."""
+    """Input for invoking an agent directly (same pod)."""
 
     agent: str
     org: str = "aurora"

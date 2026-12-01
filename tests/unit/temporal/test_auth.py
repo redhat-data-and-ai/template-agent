@@ -75,10 +75,10 @@ class TestTemporalAuthEnabled:
         assert auth.temporal_auth_enabled is False
 
 
-class TestGwHeaders:
+class TestAgentHeaders:
     async def test_returns_default_when_disabled(self, _no_auth_env):
         auth = TemporalAuthProvider()
-        headers = await auth.gw_headers()
+        headers = await auth.agent_headers()
         assert headers == {"Content-Type": "application/json"}
         assert "Authorization" not in headers
 
@@ -99,7 +99,7 @@ class TestGwHeaders:
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
 
-            headers = await auth.gw_headers()
+            headers = await auth.agent_headers()
 
         assert headers["Authorization"] == "Bearer tok123"
         assert headers["X-User-Refresh-Token"] == "ref456"
@@ -111,7 +111,7 @@ class TestGwHeaders:
         auth._gw_refresh = "cached-ref"
         auth._gw_expires_at = time.time() + 300
 
-        headers = await auth.gw_headers()
+        headers = await auth.agent_headers()
         assert headers["Authorization"] == "Bearer cached-tok"
 
     async def test_refreshes_expired_token(self, _auth_env):
@@ -133,7 +133,7 @@ class TestGwHeaders:
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
 
-            headers = await auth.gw_headers()
+            headers = await auth.agent_headers()
 
         assert headers["Authorization"] == "Bearer new-tok"
 

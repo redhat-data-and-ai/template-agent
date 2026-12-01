@@ -27,7 +27,7 @@ class TestBuildAgentClientAndHeaders:
     @pytest.mark.asyncio
     async def test_returns_client_and_headers(self):
         mock_auth = AsyncMock()
-        mock_auth.gw_headers = AsyncMock(
+        mock_auth.agent_headers = AsyncMock(
             return_value={"Authorization": "Bearer test-token"}
         )
         with patch(
@@ -46,7 +46,7 @@ class TestSubmitAgentInvoke:
     @pytest.mark.asyncio
     async def test_creates_thread_and_run(self):
         mock_auth = AsyncMock()
-        mock_auth.gw_headers = AsyncMock(return_value={})
+        mock_auth.agent_headers = AsyncMock(return_value={})
 
         thread_resp = httpx.Response(
             200,
@@ -84,7 +84,7 @@ class TestSubmitAgentInvoke:
     @pytest.mark.asyncio
     async def test_raises_on_missing_thread_id(self):
         mock_auth = AsyncMock()
-        mock_auth.gw_headers = AsyncMock(return_value={})
+        mock_auth.agent_headers = AsyncMock(return_value={})
 
         thread_resp = httpx.Response(
             200,
@@ -272,7 +272,7 @@ class TestUpdateThreadStatus:
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         mock_auth = AsyncMock()
-        mock_auth.gw_headers = AsyncMock(return_value={})
+        mock_auth.agent_headers = AsyncMock(return_value={})
 
         update = StatusUpdateInput(thread_id="t-1", workflow_status="success")
 
@@ -293,7 +293,7 @@ class TestUpdateThreadStatus:
     @pytest.mark.asyncio
     async def test_does_not_raise_on_error(self):
         mock_auth = AsyncMock()
-        mock_auth.gw_headers = AsyncMock(side_effect=Exception("auth failed"))
+        mock_auth.agent_headers = AsyncMock(side_effect=Exception("auth failed"))
 
         update = StatusUpdateInput(thread_id="t-1", workflow_status="failed")
 

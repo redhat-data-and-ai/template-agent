@@ -18,7 +18,7 @@ class TemporalAuthProvider:
     """Single auth wrapper for all Temporal connections.
 
     - temporal_metadata(): JWT for Temporal Server gRPC
-    - gw_headers(): Bearer + Refresh for Gateway HTTP
+    - agent_headers(): Bearer + Refresh for agent HTTP calls
     """
 
     def __init__(self) -> None:
@@ -62,12 +62,14 @@ class TemporalAuthProvider:
 
     @property
     def enabled(self) -> bool:
-        """True when GW auth credentials are configured."""
+        """True when auth credentials are configured."""
         return bool(self._token_url and self._gw_client_id)
 
-    async def gw_headers(self) -> dict[str, str]:
-        """Bearer + Refresh headers for Gateway HTTP calls.
+    async def agent_headers(self) -> dict[str, str]:
+        """Bearer + Refresh headers for agent HTTP calls.
 
+        Acquires SA token from Keycloak. The agent uses these for
+        downstream SSO passthrough (MCP auth, external APIs).
         Refreshes token if within 60s of expiry. Thread-safe.
         """
         if not self.enabled:

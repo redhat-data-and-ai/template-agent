@@ -25,7 +25,7 @@ def _make_activity_info(heartbeat_details=None):
 def _mock_auth(enabled=False):
     auth = AsyncMock()
     auth.enabled = enabled
-    auth.gw_headers = AsyncMock(return_value={"Content-Type": "application/json"})
+    auth.agent_headers = AsyncMock(return_value={"Content-Type": "application/json"})
     return auth
 
 

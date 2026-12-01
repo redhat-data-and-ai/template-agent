@@ -1,7 +1,7 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke AIF agent via GW -> AE (split or monolithic)
+  - agent: invoke AIF agent directly (split activities)
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
