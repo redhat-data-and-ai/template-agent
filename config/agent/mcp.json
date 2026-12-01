@@ -1,39 +1,109 @@
 {
     "mcpServers": {
-        "temporal-mcp": {
-            "url": "http://host.containers.internal:5003/mcp",
+        "template-mcp-server": {
+            "url": "http://localhost:5001/mcp",
+            // "url": "http://host.containers.internal:5001/mcp",
             "transport": "streamable_http",
             "enabled": true,
-            "auth": false,
-            "ssl_verify": false,
-            "timeout": 30,
-            "tool_prefix": "temporal"
-        },
-        "atlan-mcp-cc": {
-            "url": "https://mcp.atlan.com/mcp",
-            "transport": "streamable_http",
-            "enabled": false,
-            "auth": true,
-            "auth_mode": "oauth",
-            "ssl_verify": true,
-            "timeout": 30,
-            "tool_prefix": "atlan",
-            "oauth": {
-                "grant_type": "client_credentials",
-                "token_endpoint": "https://redhat.atlan.com/auth/realms/default/protocol/openid-connect/token",
-                "client_id": "oauth-client-480a3e93-335e-451f-b8b3-5c21579b4049",
-                "client_secret_env": "MCP_ATLAN_MCP_CC_CLIENT_SECRET"
-            }
-        },
-        "dataverse-mcp-server": {
-            "url": "https://mcp-dataverse.apps.int.spoke.preprod.us-west-2.aws.paas.redhat.com/mcp/",
-            "transport": "streamable_http",
-            "enabled": false,
             "auth": true,
             "auth_mode": "sso",
             "ssl_verify": false,
             "timeout": 30,
-            "tool_prefix": "dva"
+            "tool_prefix": "template"
+        },
+        "template-mcp-server-dcr": {
+            "url": "http://localhost:5001/mcp",
+            // "url": "http://host.containers.internal:5001/mcp",
+            "transport": "streamable_http",
+            "enabled": false,
+            "auth": true,
+            "auth_mode": "dcr",
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "template-dcr",
+            "oauth": {
+                "authorization_endpoint": "http://localhost:5001/auth/authorize",
+                // "authorization_endpoint": "http://host.containers.internal:5001/auth/authorize",
+                "token_endpoint": "http://localhost:5001/auth/token",
+                // "token_endpoint": "http://host.containers.internal:5001/auth/token",
+                "registration_endpoint": "http://localhost:5001/auth/register",
+                // "registration_endpoint": "http://host.containers.internal:5001/auth/register",
+                "scopes": ["email", "openid", "profile", "session:role-any"]
+            }
+        },
+        // --- Static-credential auth modes -------------------------------
+        // All three resolve their secret from the environment variable named
+        // by "auth_env_var", which the platform populates from Vault at
+        // deploy time. None of them fall back to the user's SSO token.
+
+        // Bearer token: sends "Authorization: Bearer <token>".
+        "template-mcp-server-bearer": {
+            "url": "http://localhost:5001/mcp",
+            "transport": "streamable_http",
+            "enabled": false,
+            "auth": true,
+            "auth_mode": "bearer",
+            "auth_env_var": "template_mcp_bearer_token",
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "template-bearer"
+        },
+
+        // Basic token: sends "Authorization: Basic <token>". The value is
+        // used verbatim, so it must already be base64-encoded.
+        "template-mcp-server-basic": {
+            "url": "http://localhost:5001/mcp",
+            "transport": "streamable_http",
+            "enabled": false,
+            "auth": true,
+            "auth_mode": "basic",
+            "auth_env_var": "template_mcp_basic_token",
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "template-basic"
+        },
+
+        // API key in a custom header: the raw key is sent under
+        // "api_key_name" instead of the Authorization header.
+        "template-mcp-server-api-key": {
+            "url": "http://localhost:5001/mcp",
+            "transport": "streamable_http",
+            "enabled": false,
+            "auth": true,
+            "auth_mode": "api_key",
+            "auth_env_var": "template_mcp_api_key",
+            "api_key_name": "X-API-Key",
+            "api_key_location": "header",
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "template-api-key"
+        },
+
+        // API key in a query parameter: appended to the URL as
+        // "?apikey=<key>", replacing any existing value for that name.
+        // api_key_location accepts "header" (default) or "query".
+        //
+        // SECURITY: a query-placed key is part of the URL. The agent redacts
+        // it from its own logs, but the MCP server's access logs, any proxy
+        // or load balancer in between, and Referer headers will still record
+        // it. RFC 6750 section 2.3 deprecates query-param credentials for
+        // this reason — prefer "header" unless the server requires otherwise.
+        //
+        // The log filter only masks LogRecords. If an HTTP error surfaces as
+        // tool output rather than a log line, the URL — and the key in it —
+        // can reach the model and the end user.
+        "template-mcp-server-api-key-query": {
+            "url": "http://localhost:5001/mcp",
+            "transport": "streamable_http",
+            "enabled": false,
+            "auth": true,
+            "auth_mode": "api_key",
+            "auth_env_var": "template_mcp_api_key",
+            "api_key_name": "apikey",
+            "api_key_location": "query",
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "template-api-key-query"
         }
     }
 }

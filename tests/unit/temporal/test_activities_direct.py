@@ -302,3 +302,141 @@ class TestUpdateThreadStatus:
             return_value=mock_auth,
         ):
             await update_thread_status(update)
+
+
+class TestAutoApproveInterrupt:
+    @pytest.mark.asyncio
+    async def test_approves_tool_interrupt(self):
+        from deep_agent.temporal.activities import auto_approve_interrupt
+        from deep_agent.temporal.models import AutoApproveInput
+
+        state_resp = httpx.Response(
+            200,
+            json={
+                "tasks": [
+                    {
+                        "interrupts": [
+                            {
+                                "id": "int-1",
+                                "value": {"action_requests": [{"tool": "search"}]},
+                            }
+                        ]
+                    }
+                ]
+            },
+            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
+        )
+        resume_resp = httpx.Response(
+            200,
+            json={"run_id": "new-run-123"},
+            request=httpx.Request("POST", "http://localhost:5002/threads/t/runs"),
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=state_resp)
+        mock_client.post = AsyncMock(return_value=resume_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch(
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(mock_client, {}),
+        ):
+            result = await auto_approve_interrupt(
+                AutoApproveInput(thread_id="t", run_id="r")
+            )
+
+        assert result.new_run_id == "new-run-123"
+        assert result.actions_approved == 1
+        assert result.is_mcp_auth is False
+
+    @pytest.mark.asyncio
+    async def test_detects_mcp_auth(self):
+        from deep_agent.temporal.activities import auto_approve_interrupt
+        from deep_agent.temporal.models import AutoApproveInput
+
+        state_resp = httpx.Response(
+            200,
+            json={
+                "tasks": [
+                    {
+                        "interrupts": [
+                            {
+                                "id": "int-1",
+                                "value": {
+                                    "type": "mcp_auth_required",
+                                    "mcp_name": "jira",
+                                },
+                            }
+                        ]
+                    }
+                ]
+            },
+            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=state_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch(
+            "deep_agent.temporal.activities._build_agent_client_and_headers",
+            return_value=(mock_client, {}),
+        ):
+            result = await auto_approve_interrupt(
+                AutoApproveInput(thread_id="t", run_id="r")
+            )
+
+        assert result.is_mcp_auth is True
+        assert result.actions_approved == 0
+
+    @pytest.mark.asyncio
+    async def test_raises_on_state_fetch_failure(self):
+        from deep_agent.temporal.activities import auto_approve_interrupt
+        from deep_agent.temporal.models import AutoApproveInput
+
+        state_resp = httpx.Response(
+            500,
+            json={},
+            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=state_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "deep_agent.temporal.activities._build_agent_client_and_headers",
+                return_value=(mock_client, {}),
+            ),
+            pytest.raises(ApplicationError, match="500"),
+        ):
+            await auto_approve_interrupt(AutoApproveInput(thread_id="t", run_id="r"))
+
+    @pytest.mark.asyncio
+    async def test_raises_when_no_actions(self):
+        from deep_agent.temporal.activities import auto_approve_interrupt
+        from deep_agent.temporal.models import AutoApproveInput
+
+        state_resp = httpx.Response(
+            200,
+            json={"tasks": [{"interrupts": []}]},
+            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=state_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "deep_agent.temporal.activities._build_agent_client_and_headers",
+                return_value=(mock_client, {}),
+            ),
+            pytest.raises(ApplicationError, match="no actions"),
+        ):
+            await auto_approve_interrupt(AutoApproveInput(thread_id="t", run_id="r"))
