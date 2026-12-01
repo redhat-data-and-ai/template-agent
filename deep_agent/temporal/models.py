@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent via Gateway."""
+    """Input for invoking an agent (direct or via Gateway)."""
 
     agent: str
     org: str = "aurora"
@@ -14,6 +14,7 @@ class AgentCall(BaseModel):
     message: str
     timeout: int = 300
     service_account: str = ""
+    workflow_name: str = ""
 
 
 class StepResponse(BaseModel):
@@ -37,9 +38,9 @@ class SubmitResult(BaseModel):
 class PollInput(BaseModel):
     """Input for polling agent run status."""
 
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
     run_id: str
 
@@ -54,9 +55,9 @@ class PollResult(BaseModel):
 class ResultInput(BaseModel):
     """Input for getting agent result."""
 
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
 
 
@@ -65,6 +66,21 @@ class StatusUpdateInput(BaseModel):
 
     thread_id: str
     workflow_status: str
+
+
+class AutoApproveInput(BaseModel):
+    """Input for auto-approving a HITL interrupt on the agent."""
+
+    thread_id: str
+    run_id: str
+
+
+class AutoApproveResult(BaseModel):
+    """Result from auto-approve — may produce a new run_id."""
+
+    new_run_id: str
+    actions_approved: int
+    is_mcp_auth: bool = False
 
 
 class ApprovalDecision(BaseModel):

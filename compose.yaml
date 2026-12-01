@@ -102,6 +102,7 @@ services:
       - "host.containers.internal:host-gateway"
     ports:
       - "5002:5002"
+      - "5003:5003"
     env_file:
       - .env
     environment:

@@ -17,7 +17,6 @@ from deep_agent.temporal.config import temporal_config
 
 logger = structlog.get_logger()
 
-_GATEWAY_URL = os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
 _AGENT_NAME = os.environ.get(
     "AIF_AGENT_NAME",
     os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
@@ -106,7 +105,6 @@ async def create_workflow(
                         "name": name,
                         "prompt": prompt,
                         "service_account": service_account,
-                        "gateway_url": _GATEWAY_URL,
                         "agent": _AGENT_NAME,
                         "org": _AGENT_ORG,
                         "environment": _AGENT_ENV,
