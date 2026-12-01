@@ -13,9 +13,11 @@ def _reset_singletons():
     """Reset module-level singletons between tests."""
     client_mod._client = None
     client_mod._auth = None
+    client_mod._namespace_ensured.clear()
     yield
     client_mod._client = None
     client_mod._auth = None
+    client_mod._namespace_ensured.clear()
 
 
 class TestGetAuthProvider:
@@ -83,6 +85,46 @@ class TestGetTemporalClient:
             result = await client_mod.get_temporal_client()
 
         assert result.rpc_metadata == new_meta
+
+
+class TestEnsureNamespace:
+    async def test_creates_namespace(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock()
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        mock_client.workflow_service.register_namespace.assert_awaited_once()
+        assert "test-ns" in client_mod._namespace_ensured
+
+    async def test_skips_if_already_ensured(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock()
+        client_mod._namespace_ensured.add("test-ns")
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        mock_client.workflow_service.register_namespace.assert_not_awaited()
+
+    async def test_handles_already_registered(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception("Namespace already registered")
+        )
+
+        await client_mod._ensure_namespace(mock_client, "existing-ns")
+
+        assert "existing-ns" in client_mod._namespace_ensured
+
+    async def test_handles_permission_error(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception("permission denied")
+        )
+
+        await client_mod._ensure_namespace(mock_client, "denied-ns")
+
+        assert "denied-ns" in client_mod._namespace_ensured
 
 
 class TestCloseTemporalClient:

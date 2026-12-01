@@ -35,14 +35,37 @@ class TemporalConfig:
         return os.environ.get("TEMPORAL_HOST", os.environ.get("TEMPORAL_ADDRESS", ""))
 
     @property
+    def agent_name(self) -> str:
+        """Agent name from deployment config."""
+        return os.environ.get(
+            "AIF_AGENT_NAME",
+            os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
+        )
+
+    @property
+    def agent_org(self) -> str:
+        """Agent org from deployment config."""
+        return os.environ.get(
+            "AIF_AGENT_ORG",
+            os.environ.get("DEPLOYED_AGENT_ORG", "aurora"),
+        )
+
+    @property
     def namespace(self) -> str:
-        """Temporal namespace for this agent's workflows."""
-        return os.environ.get("TEMPORAL_NAMESPACE", "default")
+        """Temporal namespace scoped to this agent.
+
+        Defaults to ``{org}-{agent}`` (e.g. ``aurora-local-agent``).
+        Override with ``TEMPORAL_NAMESPACE`` for custom naming.
+        """
+        explicit = os.environ.get("TEMPORAL_NAMESPACE", "")
+        if explicit:
+            return explicit
+        return f"{self.agent_org}-{self.agent_name}"
 
     @property
     def task_queue(self) -> str:
-        """Task queue the Worker polls."""
-        return os.environ.get("TEMPORAL_TASK_QUEUE", "aif-workflows")
+        """Task queue the Worker polls, scoped to this agent's namespace."""
+        return os.environ.get("TEMPORAL_TASK_QUEUE", self.namespace)
 
     @property
     def enabled(self) -> bool:
