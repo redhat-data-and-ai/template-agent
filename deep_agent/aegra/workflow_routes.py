@@ -184,7 +184,7 @@ async def list_workflows_route(
 
 @router.post("/pause-all")
 async def pause_all(request: Request) -> dict[str, Any]:
-    """Pause all workflow schedules. Used by AE on agent undeploy."""
+    """Pause all workflow schedules (agent undeploy lifecycle)."""
     await _require_auth(request)
     _check_temporal()
     return await _pause_all_wf()
@@ -192,7 +192,7 @@ async def pause_all(request: Request) -> dict[str, Any]:
 
 @router.post("/resume-all")
 async def resume_all(request: Request) -> dict[str, Any]:
-    """Resume all paused workflow schedules. Used by AE on agent redeploy."""
+    """Resume all paused workflow schedules (agent redeploy lifecycle)."""
     await _require_auth(request)
     _check_temporal()
     return await _resume_all_wf()
@@ -200,7 +200,7 @@ async def resume_all(request: Request) -> dict[str, Any]:
 
 @router.post("/delete-all")
 async def delete_all(request: Request) -> dict[str, Any]:
-    """Delete all workflow schedules. Used by AE on agent deletion."""
+    """Delete all workflow schedules (agent deletion lifecycle)."""
     await _require_auth(request)
     _check_temporal()
     return await _delete_all_wf()
