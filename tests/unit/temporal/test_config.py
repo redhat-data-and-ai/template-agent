@@ -130,6 +130,19 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.task_queue == "--local-agent-tq"
 
+    def test_task_queue_no_collision_hyphenated_names(self):
+        env1 = {"DEPLOYED_AGENT_ORG": "aurora", "DEPLOYED_AGENT_NAME": "hr-bot"}
+        env2 = {"DEPLOYED_AGENT_ORG": "aurora-hr", "DEPLOYED_AGENT_NAME": "bot"}
+        with patch.dict(os.environ, env1, clear=False):
+            os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            q1 = TemporalConfig().task_queue
+        with patch.dict(os.environ, env2, clear=False):
+            os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            q2 = TemporalConfig().task_queue
+        assert q1 == "aurora--hr-bot-tq"
+        assert q2 == "aurora-hr--bot-tq"
+        assert q1 != q2
+
     def test_agent_name_from_env(self):
         with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "my-agent"}, clear=False):
             cfg = TemporalConfig()
