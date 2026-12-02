@@ -1,4 +1,4 @@
-"""Unified auth provider for Temporal gRPC (JWT) and Gateway HTTP (Bearer + Refresh)."""
+"""Unified auth provider for Temporal gRPC (JWT) and agent HTTP (Bearer + Refresh)."""
 
 from __future__ import annotations
 
@@ -23,37 +23,22 @@ class TemporalAuthProvider:
 
     def __init__(self) -> None:
         """Load auth settings from environment variables."""
-        self._token_url = os.environ.get(
-            "AIF_AUTH_TOKEN_URL",
-            os.environ.get("AIF_TOKEN_URL", ""),
-        )
-        self._gw_client_id = os.environ.get(
-            "AIF_AUTH_GW_CLIENT_ID",
-            os.environ.get("AIF_CLIENT_ID", ""),
-        )
-        self._gw_client_secret = os.environ.get(
-            "AIF_AUTH_GW_CLIENT_SECRET",
-            os.environ.get("AIF_CLIENT_SECRET", ""),
-        )
-        self._gw_username = os.environ.get(
-            "AIF_AUTH_GW_USERNAME",
-            os.environ.get("AIF_USERNAME", ""),
-        )
-        self._gw_password = os.environ.get(
-            "AIF_AUTH_GW_PASSWORD",
-            os.environ.get("AIF_PASSWORD", ""),
-        )
-        self._gw_scope = os.environ.get(
-            "AIF_AUTH_GW_SCOPE", "openid email profile session:role-any"
+        self._token_url = os.environ.get("AIF_AUTH_TOKEN_URL", "")
+        self._client_id = os.environ.get("AIF_AUTH_CLIENT_ID", "")
+        self._client_secret = os.environ.get("AIF_AUTH_CLIENT_SECRET", "")
+        self._username = os.environ.get("AIF_AUTH_USERNAME", "")
+        self._password = os.environ.get("AIF_AUTH_PASSWORD", "")
+        self._scope = os.environ.get(
+            "AIF_AUTH_SCOPE", "openid email profile session:role-any"
         )
         self._temporal_client_id = os.environ.get("AIF_AUTH_TEMPORAL_CLIENT_ID", "")
         self._temporal_client_secret = os.environ.get(
             "AIF_AUTH_TEMPORAL_CLIENT_SECRET", ""
         )
 
-        self._gw_token: str = ""
-        self._gw_refresh: str = ""
-        self._gw_expires_at: float = 0
+        self._agent_token: str = ""
+        self._agent_refresh: str = ""
+        self._agent_expires_at: float = 0
 
         self._temporal_token: str = ""
         self._temporal_expires_at: float = 0
@@ -63,7 +48,7 @@ class TemporalAuthProvider:
     @property
     def enabled(self) -> bool:
         """True when auth credentials are configured."""
-        return bool(self._token_url and self._gw_client_id)
+        return bool(self._token_url and self._client_id)
 
     async def agent_headers(self) -> dict[str, str]:
         """Bearer + Refresh headers for agent HTTP calls.
@@ -76,15 +61,15 @@ class TemporalAuthProvider:
             return {"Content-Type": "application/json"}
 
         async with self._lock:
-            if time.time() > self._gw_expires_at - 60:
+            if time.time() > self._agent_expires_at - 60:
                 await self._password_grant()
 
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self._gw_token}",
+            "Authorization": f"Bearer {self._agent_token}",
         }
-        if self._gw_refresh:
-            headers["X-User-Refresh-Token"] = self._gw_refresh
+        if self._agent_refresh:
+            headers["X-User-Refresh-Token"] = self._agent_refresh
         return headers
 
     @property
@@ -92,13 +77,13 @@ class TemporalAuthProvider:
         """True when Temporal Server auth is configured with dedicated credentials.
 
         Requires AIF_AUTH_TEMPORAL_CLIENT_ID and AIF_AUTH_TEMPORAL_CLIENT_SECRET
-        to be set to values DIFFERENT from the GW credentials.
+        to be set to values DIFFERENT from the agent credentials.
         """
         if not self._temporal_client_id or not self._temporal_client_secret:
             return False
         if (
-            self._temporal_client_id == self._gw_client_id
-            and self._temporal_client_secret == self._gw_client_secret
+            self._temporal_client_id == self._client_id
+            and self._temporal_client_secret == self._client_secret
         ):
             return False
         return True
@@ -117,28 +102,28 @@ class TemporalAuthProvider:
         return {"authorization": f"Bearer {self._temporal_token}"}
 
     async def _password_grant(self) -> None:
-        logger.info("temporal_gw_token_acquiring", token_url=self._token_url)
+        logger.info("agent_token_acquiring", token_url=self._token_url)
         ssl_verify = temporal_config.ssl_verify
         async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
             resp = await client.post(
                 self._token_url,
                 data={
                     "grant_type": "password",
-                    "client_id": self._gw_client_id,
-                    "client_secret": self._gw_client_secret,
-                    "username": self._gw_username,
-                    "password": self._gw_password,
-                    "scope": self._gw_scope,
+                    "client_id": self._client_id,
+                    "client_secret": self._client_secret,
+                    "username": self._username,
+                    "password": self._password,
+                    "scope": self._scope,
                 },
             )
             resp.raise_for_status()
             data = resp.json()
 
-        self._gw_token = data["access_token"]
-        self._gw_refresh = data.get("refresh_token", "")
-        self._gw_expires_at = time.time() + data.get("expires_in", 300)
+        self._agent_token = data["access_token"]
+        self._agent_refresh = data.get("refresh_token", "")
+        self._agent_expires_at = time.time() + data.get("expires_in", 300)
         logger.info(
-            "temporal_gw_token_acquired",
+            "agent_token_acquired",
             expires_in=data.get("expires_in", 300),
         )
 

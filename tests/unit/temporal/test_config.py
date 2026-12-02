@@ -71,17 +71,16 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.agent_base_url == "http://localhost:6000"
 
-    def test_sa_username_from_aif_username(self):
-        with patch.dict(os.environ, {"AIF_USERNAME": "my-sa"}, clear=False):
+    def test_sa_username_from_env(self):
+        with patch.dict(os.environ, {"AIF_AUTH_USERNAME": "my-sa"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.sa_username == "my-sa"
 
-    def test_sa_username_fallback(self):
+    def test_sa_username_default_empty(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_USERNAME", None)
-            os.environ.pop("AIF_AUTH_GW_USERNAME", None)
+            os.environ.pop("AIF_AUTH_USERNAME", None)
             cfg = TemporalConfig()
-            assert cfg.sa_username == "dataverse-agent-sa"
+            assert cfg.sa_username == ""
 
     def test_ssl_verify_default_true(self):
         with patch.dict(os.environ, {}, clear=False):

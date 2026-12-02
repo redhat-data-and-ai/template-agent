@@ -52,10 +52,7 @@ class TemporalConfig:
     @property
     def sa_username(self) -> str:
         """Service account username for headless invocation."""
-        return os.environ.get(
-            "AIF_USERNAME",
-            os.environ.get("AIF_AUTH_GW_USERNAME", "dataverse-agent-sa"),
-        )
+        return os.environ.get("AIF_AUTH_USERNAME", "")
 
     @property
     def ssl_verify(self) -> bool:

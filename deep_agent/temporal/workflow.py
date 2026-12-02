@@ -74,7 +74,7 @@ class BlueprintWorkflow:
         if "steps" not in blueprint and "prompt" in blueprint:
             call = AgentCall(
                 agent=blueprint.get("agent", "local-agent"),
-                org=blueprint.get("org", "aurora"),
+                org=blueprint.get("org", ""),
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
                 timeout=timeout_s,
