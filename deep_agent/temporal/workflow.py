@@ -1,7 +1,7 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke AIF agent via GW -> AE (split or monolithic)
+  - agent: invoke AIF agent directly (split activities)
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
@@ -74,7 +74,7 @@ class BlueprintWorkflow:
         if "steps" not in blueprint and "prompt" in blueprint:
             call = AgentCall(
                 agent=blueprint.get("agent", "local-agent"),
-                org=blueprint.get("org", "aurora"),
+                org=blueprint.get("org", ""),
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
                 timeout=timeout_s,
