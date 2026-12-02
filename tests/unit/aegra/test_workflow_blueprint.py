@@ -31,9 +31,15 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes.memory_user_id",
+                new_callable=AsyncMock,
+                return_value="test-user",
+            ),
             pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
+            cfg.max_workflows_per_user = 0
             await create_workflow(request, req)
 
         assert exc.value.status_code == 400
@@ -55,11 +61,17 @@ class TestCreateWorkflowValidation:
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
             patch(
+                "deep_agent.aegra.workflow_routes.memory_user_id",
+                new_callable=AsyncMock,
+                return_value="test-user",
+            ),
+            patch(
                 "deep_agent.aegra.workflow_routes._create_wf",
                 mock_create,
             ),
         ):
             cfg.enabled = True
+            cfg.max_workflows_per_user = 0
             result = await create_workflow(request, req)
 
         assert result["status"] == "success"
@@ -79,9 +91,15 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes.memory_user_id",
+                new_callable=AsyncMock,
+                return_value="test-user",
+            ),
             pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
+            cfg.max_workflows_per_user = 0
             await create_workflow(request, req)
 
         assert exc.value.status_code == 400
@@ -119,11 +137,17 @@ class TestCreateWorkflowValidation:
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
             patch(
+                "deep_agent.aegra.workflow_routes.memory_user_id",
+                new_callable=AsyncMock,
+                return_value="test-user",
+            ),
+            patch(
                 "deep_agent.aegra.workflow_routes._create_wf",
                 side_effect=capture_create,
             ),
         ):
             cfg.enabled = True
+            cfg.max_workflows_per_user = 0
             await create_workflow(request, req)
 
         assert captured_kwargs["description"] == "A test workflow"
