@@ -23,15 +23,19 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from deep_agent.aegra.auth_helpers import authenticated_user_id
+from deep_agent.aegra.auth_helpers import authenticated_user_id, memory_user_id
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _to_schedule_id,
+    count_user_workflows,
 )
 from deep_agent.temporal.tools.workflow_tools import (
     create_workflow as _create_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    delete_all_workflows as _delete_all_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
     delete_workflow as _delete_wf,
@@ -40,7 +44,13 @@ from deep_agent.temporal.tools.workflow_tools import (
     list_workflows as _list_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
+    pause_all_workflows as _pause_all_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
     pause_workflow as _pause_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    resume_all_workflows as _resume_all_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
     resume_workflow as _resume_wf,
@@ -83,16 +93,42 @@ def _validate_name(name: str) -> None:
         )
 
 
+_VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
+
+
+class ScheduleConfig(BaseModel):
+    """Schedule configuration for a workflow."""
+
+    cron: str
+    timezone: str = "UTC"
+    overlap_policy: str = "skip"
+    paused: bool = False
+
+
+class NotificationConfig(BaseModel):
+    """Notification settings for workflow events."""
+
+    on_success: bool = False
+    on_failure: bool = True
+    on_timeout: bool = True
+    channels: list[str] = Field(default_factory=list)
+    email_recipients: str = ""
+    slack_webhook: str = ""
+
+
 class CreateWorkflowRequest(BaseModel):
     """Request body for creating a new workflow schedule."""
 
     name: str
     prompt: str
-    cron: str
+    cron: str = ""
+    description: str = ""
     service_account: str = ""
-    metadata: dict = {}
+    metadata: dict = Field(default_factory=dict)
     timeout_minutes: int = Field(default=30, gt=0)
     retries: int = Field(default=3, ge=1)
+    schedule: ScheduleConfig | None = None
+    notification: NotificationConfig | None = None
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -100,9 +136,12 @@ class UpdateWorkflowRequest(BaseModel):
 
     prompt: str | None = None
     cron: str | None = None
+    description: str | None = None
     service_account: str | None = None
     timeout_minutes: int | None = Field(default=None, gt=0)
     retries: int | None = Field(default=None, ge=1)
+    schedule: ScheduleConfig | None = None
+    notification: NotificationConfig | None = None
 
 
 class WorkflowSummary(BaseModel):
@@ -114,6 +153,7 @@ class WorkflowSummary(BaseModel):
     cron: str | None = None
     next_run: str | None = None
     last_run: str | None = None
+    created_by: str | None = None
 
 
 class WorkflowRunSummary(BaseModel):
@@ -126,6 +166,22 @@ class WorkflowRunSummary(BaseModel):
     close_time: str | None = None
 
 
+@router.get("/quota")
+async def get_quota(request: Request) -> dict[str, Any]:
+    """Return the current user's workflow usage and limit."""
+    await _require_auth(request)
+    _check_temporal()
+    username = await memory_user_id(request)
+    limit = temporal_config.max_workflows_per_user
+    used = await count_user_workflows(username)
+    return {
+        "used": used,
+        "limit": limit,
+        "remaining": max(0, limit - used) if limit > 0 else -1,
+        "can_create": limit == 0 or used < limit,
+    }
+
+
 @router.post("", response_model=dict)
 async def create_workflow(
     request: Request, req: CreateWorkflowRequest
@@ -134,14 +190,53 @@ async def create_workflow(
     await _require_auth(request)
     _check_temporal()
     _validate_name(req.name)
+
+    username = await memory_user_id(request)
+
+    limit = temporal_config.max_workflows_per_user
+    if limit > 0:
+        used = await count_user_workflows(username)
+        if used >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Workflow limit reached ({used}/{limit}). Delete an existing workflow to create a new one.",
+            )
+
+    cron = req.cron
+    timezone = "UTC"
+    overlap_policy = "skip"
+    paused = False
+    if req.schedule:
+        cron = req.schedule.cron or cron
+        timezone = req.schedule.timezone
+        overlap_policy = req.schedule.overlap_policy
+        paused = req.schedule.paused
+
+    if not cron:
+        raise HTTPException(
+            status_code=400,
+            detail="Cron expression is required (either top-level or in schedule).",
+        )
+    if overlap_policy not in _VALID_OVERLAP_POLICIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
+        )
+
     result = await _create_wf(
         req.name,
         req.prompt,
-        req.cron,
+        cron,
         req.service_account,
         req.metadata,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
+        description=req.description,
+        timezone=timezone,
+        overlap_policy=overlap_policy,
+        paused=paused,
+        notification=req.notification.model_dump() if req.notification else None,
+        created_by=username,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -168,9 +263,34 @@ async def list_workflows_route(
             cron=w.get("cron"),
             next_run=w.get("next_run"),
             last_run=w.get("last_run"),
+            created_by=w.get("created_by"),
         )
         for w in workflows
     ]
+
+
+@router.post("/pause-all")
+async def pause_all(request: Request) -> dict[str, Any]:
+    """Pause all workflow schedules (agent undeploy lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _pause_all_wf()
+
+
+@router.post("/resume-all")
+async def resume_all(request: Request) -> dict[str, Any]:
+    """Resume all paused workflow schedules (agent redeploy lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _resume_all_wf()
+
+
+@router.post("/delete-all")
+async def delete_all(request: Request) -> dict[str, Any]:
+    """Delete all workflow schedules (agent deletion lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _delete_all_wf()
 
 
 @router.get("/{workflow_id}")
@@ -199,6 +319,8 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     if cron_exprs:
         cron = cron_exprs[0]
 
+    schedule_config = blueprint.get("schedule", {})
+
     return {
         "id": sid,
         "name": workflow_id,
@@ -209,6 +331,13 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
         "paused": (desc.schedule.state.paused if desc.schedule.state else False),
+        "schedule": {
+            "cron": cron,
+            "timezone": schedule_config.get("timezone", "UTC"),
+            "overlap_policy": schedule_config.get("overlap_policy", "skip"),
+        },
+        "notification": blueprint.get("notification"),
+        "metadata": blueprint.get("metadata", {}),
         "num_actions": desc.info.num_actions,
         "next_action_times": [str(t) for t in (desc.info.next_action_times or [])],
     }
@@ -223,13 +352,19 @@ async def update_workflow(
     """Update an existing workflow's cron, prompt, or settings."""
     await _require_auth(request)
     _check_temporal()
+    cron = req.cron
+    if req.schedule and req.schedule.cron:
+        cron = req.schedule.cron
+
     result = await _update_wf(
         workflow_id,
         prompt=req.prompt,
-        cron=req.cron,
+        cron=cron,
         service_account=req.service_account,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
+        description=req.description,
+        notification=req.notification.model_dump() if req.notification else None,
     )
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result["message"])

@@ -71,6 +71,37 @@ def _agent_base_url(gw: str, environment: str, org: str, agent: str) -> str:
     return f"{gw}/api/engine/v1/agents/{environment}/{org}/{agent}"
 
 
+async def _patch_thread_metadata(thread_id: str, metadata: dict[str, str]) -> None:
+    """PATCH thread metadata on the local agent. Best-effort, never raises."""
+    agent_port = os.environ.get("AGENT_PORT", "5002")
+    try:
+        auth = get_auth_provider()
+        headers = await auth.gw_headers()
+        headers["Content-Type"] = "application/json"
+        async with httpx.AsyncClient(
+            timeout=5, verify=temporal_config.ssl_verify
+        ) as client:
+            resp = await client.patch(
+                f"http://localhost:{agent_port}/threads/{thread_id}",
+                headers=headers,
+                json={"metadata": metadata},
+            )
+        if resp.status_code == 200:
+            activity.logger.info(
+                "Thread metadata patched",
+                extra={"thread_id": thread_id, **metadata},
+            )
+        else:
+            activity.logger.warning(
+                "Thread metadata patch failed",
+                extra={"thread_id": thread_id, "status": resp.status_code},
+            )
+    except Exception:
+        activity.logger.warning(
+            "Thread metadata patch error", extra={"thread_id": thread_id}
+        )
+
+
 # ---------------------------------------------------------------------------
 # Split activities — submit / poll / get_result / update_status
 # ---------------------------------------------------------------------------
@@ -103,6 +134,11 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
                 "metadata": {
                     "user_identity": sa_username,
                     "source": "temporal_workflow",
+                    **(
+                        {"workflow_name": call.workflow_name}
+                        if call.workflow_name
+                        else {}
+                    ),
                 },
             },
         )
@@ -120,6 +156,12 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
         "Invoke submitted",
         extra={"thread_id": thread_id, "run_id": run_id},
     )
+
+    if call.workflow_name:
+        await _patch_thread_metadata(
+            thread_id,
+            {"source": "temporal_workflow", "workflow_name": call.workflow_name},
+        )
 
     return SubmitResult(thread_id=thread_id, run_id=run_id, invoke_data=invoke_data)
 
