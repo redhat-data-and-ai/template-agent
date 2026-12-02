@@ -339,3 +339,88 @@ async def trigger_workflow(name: str) -> dict[str, Any]:
             "status": "error",
             "message": f"Could not trigger '{name}': {e}",
         }
+
+
+async def _list_schedule_ids() -> list[str]:
+    """List all sched-prefixed schedule IDs in this namespace."""
+    client = await get_temporal_client()
+    ids: list[str] = []
+    async for sched in await client.list_schedules():
+        if sched.id.startswith(_SCHED_PREFIX):
+            ids.append(sched.id)
+    return ids
+
+
+async def pause_all_workflows() -> dict[str, Any]:
+    """Pause all scheduled workflows using the single-workflow pause API."""
+    try:
+        schedule_ids = await _list_schedule_ids()
+        paused = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await pause_workflow(sid)
+            if result["status"] == "success":
+                paused += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_paused_all", count=paused, errors=len(errors))
+        return {
+            "status": "success",
+            "paused": paused,
+            "errors": errors,
+            "message": f"Paused {paused} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_pause_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def resume_all_workflows() -> dict[str, Any]:
+    """Resume all paused workflows using the single-workflow resume API."""
+    try:
+        schedule_ids = await _list_schedule_ids()
+        resumed = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await resume_workflow(sid)
+            if result["status"] == "success":
+                resumed += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_resumed_all", count=resumed, errors=len(errors))
+        return {
+            "status": "success",
+            "resumed": resumed,
+            "errors": errors,
+            "message": f"Resumed {resumed} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_resume_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def delete_all_workflows() -> dict[str, Any]:
+    """Delete all scheduled workflows using the single-workflow delete API."""
+    try:
+        schedule_ids = await _list_schedule_ids()
+        deleted = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await delete_workflow(sid)
+            if result["status"] == "success":
+                deleted += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_deleted_all", count=deleted, errors=len(errors))
+        return {
+            "status": "success",
+            "deleted": deleted,
+            "errors": errors,
+            "message": f"Deleted {deleted} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_delete_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}

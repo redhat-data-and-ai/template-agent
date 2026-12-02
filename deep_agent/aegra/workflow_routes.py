@@ -34,13 +34,22 @@ from deep_agent.temporal.tools.workflow_tools import (
     create_workflow as _create_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
+    delete_all_workflows as _delete_all_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
     delete_workflow as _delete_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
     list_workflows as _list_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
+    pause_all_workflows as _pause_all_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
     pause_workflow as _pause_wf,
+)
+from deep_agent.temporal.tools.workflow_tools import (
+    resume_all_workflows as _resume_all_wf,
 )
 from deep_agent.temporal.tools.workflow_tools import (
     resume_workflow as _resume_wf,
@@ -171,6 +180,30 @@ async def list_workflows_route(
         )
         for w in workflows
     ]
+
+
+@router.post("/pause-all")
+async def pause_all(request: Request) -> dict[str, Any]:
+    """Pause all workflow schedules (agent undeploy lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _pause_all_wf()
+
+
+@router.post("/resume-all")
+async def resume_all(request: Request) -> dict[str, Any]:
+    """Resume all paused workflow schedules (agent redeploy lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _resume_all_wf()
+
+
+@router.post("/delete-all")
+async def delete_all(request: Request) -> dict[str, Any]:
+    """Delete all workflow schedules (agent deletion lifecycle)."""
+    await _require_auth(request)
+    _check_temporal()
+    return await _delete_all_wf()
 
 
 @router.get("/{workflow_id}")
