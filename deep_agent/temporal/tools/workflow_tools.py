@@ -72,6 +72,38 @@ _OVERLAP_POLICIES = {
 }
 
 
+def _parse_note(note: str) -> dict[str, str]:
+    """Parse schedule note ``name | cron | created_by`` into a dict."""
+    parts = note.split(" | ")
+    result: dict[str, str] = {}
+    if len(parts) >= 1:
+        result["name"] = parts[0]
+    if len(parts) >= 2:
+        result["cron"] = parts[1]
+    if len(parts) >= 3:
+        result["created_by"] = parts[2]
+    return result
+
+
+async def count_user_workflows(user_id: str) -> int:
+    """Count how many workflow schedules a user owns.
+
+    Raises on Temporal errors so the caller fails closed (denies creation)
+    rather than silently allowing unlimited workflows.
+    """
+    client = await get_temporal_client()
+    count = 0
+    async for sched in await client.list_schedules():
+        if not sched.id.startswith(_SCHED_PREFIX):
+            continue
+        state = getattr(getattr(sched, "schedule", None), "state", None)
+        note = getattr(state, "note", "") or ""
+        parsed = _parse_note(note)
+        if parsed.get("created_by") == user_id:
+            count += 1
+    return count
+
+
 async def create_workflow(
     name: str,
     prompt: str,
@@ -85,6 +117,7 @@ async def create_workflow(
     overlap_policy: str = "skip",
     paused: bool = False,
     notification: dict[str, Any] | None = None,
+    created_by: str = "",
 ) -> dict[str, Any]:
     """Create a scheduled workflow that runs the agent on a cron schedule."""
     try:
@@ -143,12 +176,14 @@ async def create_workflow(
                 ),
                 policy=SchedulePolicy(overlap=temporal_overlap),
                 state=ScheduleState(
-                    note=f"{name} | {cron}",
+                    note=f"{name} | {cron} | {created_by}"
+                    if created_by
+                    else f"{name} | {cron}",
                     paused=paused,
                 ),
             ),
         )
-        logger.info("workflow_created", name=name, cron=cron)
+        logger.info("workflow_created", name=name, cron=cron, created_by=created_by)
         return {
             "status": "success",
             "id": schedule_id,
@@ -187,6 +222,7 @@ async def list_workflows() -> dict[str, Any]:
             )
             if cron_exprs:
                 cron = cron_exprs[0]
+            parsed_note = _parse_note(note)
             workflows.append(
                 {
                     "name": sched.id.removeprefix(_SCHED_PREFIX),
@@ -195,6 +231,7 @@ async def list_workflows() -> dict[str, Any]:
                     "cron": cron,
                     "next_run": (str(next_runs[0]) if next_runs else "not scheduled"),
                     "last_run": (str(recent[-1].started_at) if recent else "never"),
+                    "created_by": parsed_note.get("created_by"),
                 }
             )
         return {
@@ -340,7 +377,13 @@ async def update_workflow(
                 schedule.spec = ScheduleSpec(cron_expressions=[cron])
                 wf_name = name.removeprefix(_SCHED_PREFIX)
                 if schedule.state:
-                    schedule.state.note = f"{wf_name} | {cron}"
+                    existing = _parse_note(schedule.state.note or "")
+                    owner = existing.get("created_by", "")
+                    schedule.state.note = (
+                        f"{wf_name} | {cron} | {owner}"
+                        if owner
+                        else f"{wf_name} | {cron}"
+                    )
 
             return ScheduleUpdate(schedule=schedule)
 
