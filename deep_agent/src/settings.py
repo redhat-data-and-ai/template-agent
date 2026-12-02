@@ -292,6 +292,15 @@ class Settings(BaseSettings):
         "Falls back to AGENT_PUBLIC_BASE_URL if not set.",
     )
 
+    # ── Scheduled runs (service accounts) ─────────────────────────────
+    SCHEDULE_VAULT_PATH: str = Field(default=".vault")
+    SCHEDULE_VAULT_TOKEN: Optional[str] = Field(default=None)
+    SA_CREDENTIAL_ENCRYPTION_KEY: Optional[str] = Field(
+        default=None,
+        description="Fernet key for SA credentials. Keep separate from MCP keys.",
+    )
+    SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS: Optional[str] = Field(default=None)
+
     # ── Derived ───────────────────────────────────────────────────────
 
     @property

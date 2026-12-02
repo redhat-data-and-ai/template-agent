@@ -1,0 +1,99 @@
+"""Identity for scheduled runs: owner owns the thread, service account runs it.
+
+- broker:       registers SAs, issues SA tokens
+- authorizer:   checks who may schedule and with which SA
+
+``identity`` is built lazily, so importing this package needs no env vars.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from functools import cached_property
+
+import structlog
+
+from deep_agent.temporal.identity.authorizer import CallerResolver, ScheduleAuthorizer
+from deep_agent.temporal.identity.broker import (
+    CredentialBroker,
+    SlidingWindowRateLimiter,
+)
+from deep_agent.temporal.identity.cipher import CredentialCipher
+from deep_agent.temporal.identity.constants import (
+    SA_REGISTRATION_MAX_ATTEMPTS,
+    SA_REGISTRATION_WINDOW_SECONDS,
+    TOKEN_REFRESH_SKEW_SECONDS,
+)
+from deep_agent.temporal.identity.settings import IdentitySettings
+from deep_agent.temporal.identity.sso import SSOClient
+from deep_agent.temporal.identity.vault import LocalVault
+from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
+
+
+def _decode_claims(token: str) -> dict:
+    from deep_agent.aegra.auth import _decode_token
+
+    return _decode_token(token)
+
+
+logger = structlog.get_logger()
+
+
+class IdentityContainer:
+    """Builds each component once, on first use."""
+
+    @cached_property
+    def settings(self) -> IdentitySettings:
+        """Settings from the template config."""
+        return IdentitySettings.load()
+
+    @cached_property
+    def broker(self) -> CredentialBroker:
+        """Credential broker."""
+        from deep_agent.temporal.config import temporal_config
+
+        s = self.settings
+        return CredentialBroker(
+            store=LocalVault(s.vault_path, s.vault_token, s.namespace),
+            cipher=CredentialCipher(s.encryption_key, s.encryption_key_previous),
+            sso=SSOClient(
+                s.sso_token_url,
+                s.sso_client_id,
+                s.sso_client_secret,
+                verify_ssl=temporal_config.ssl_verify,
+            ),
+            verifier=ServiceAccountVerifier(),
+            claims_decoder=_decode_claims,
+            rate_limiter=SlidingWindowRateLimiter(
+                SA_REGISTRATION_MAX_ATTEMPTS, SA_REGISTRATION_WINDOW_SECONDS
+            ),
+            refresh_skew_seconds=TOKEN_REFRESH_SKEW_SECONDS,
+        )
+
+    async def reencrypt_on_startup(self) -> None:
+        """After a key rotation, move this agent's SA files to the new key.
+
+        Runs only when the previous key is set. Never raises: startup goes on,
+        and any file missed here is re-encrypted on its next fresh login.
+        """
+        s = self.settings
+        if not s.encryption_key_previous:
+            return
+        if not s.encryption_key:
+            logger.error("sa_ciphertext_rotation_skipped", reason="no current key")
+            return
+        try:
+            count = await asyncio.to_thread(self.broker.reencrypt_all)
+            logger.info("sa_ciphertext_rotated", count=count)
+        except Exception:
+            logger.exception("sa_ciphertext_rotation_failed")
+
+    @cached_property
+    def authorizer(self) -> ScheduleAuthorizer:
+        """Schedule and SA authorizer."""
+        return ScheduleAuthorizer(self.broker, CallerResolver())
+
+
+identity = IdentityContainer()
+
+__all__ = ["IdentityContainer", "identity"]
