@@ -16,7 +16,7 @@ class TestAgentCall:
 
     def test_defaults(self):
         call = AgentCall(agent="a", message="m")
-        assert call.org == "aurora"
+        assert call.org == ""
         assert call.environment == "preprod"
         assert call.timeout == 300
 
