@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
+
+
+def _slugify(value: str) -> str:
+    """Convert a string to a DNS-safe slug (lowercase, alphanumeric + hyphens)."""
+    slug = re.sub(r"[^a-z0-9-]", "-", value.lower())
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    return slug
 
 
 class TemporalConfig:
@@ -41,8 +49,18 @@ class TemporalConfig:
 
     @property
     def task_queue(self) -> str:
-        """Task queue the Worker polls."""
-        return os.environ.get("TEMPORAL_TASK_QUEUE", "durable-workflows")
+        """Task queue the Worker polls. Defaults to {org}--{agent}-tq for isolation.
+
+        Uses '--' between org and agent to avoid collisions when names contain
+        hyphens (e.g., aurora/hr-bot → aurora--hr-bot-tq vs aurora-hr/bot →
+        aurora-hr--bot-tq).
+        """
+        explicit = os.environ.get("TEMPORAL_TASK_QUEUE")
+        if explicit:
+            return explicit
+        org = _slugify(self.agent_org)
+        name = _slugify(self.agent_name)
+        return f"{org}--{name}-tq"
 
     @property
     def enabled(self) -> bool:
