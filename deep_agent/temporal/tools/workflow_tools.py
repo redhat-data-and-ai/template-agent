@@ -7,7 +7,6 @@ All tools share the same Temporal Client singleton.
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
 
 import structlog
@@ -16,15 +15,6 @@ from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 
 logger = structlog.get_logger()
-
-_AGENT_NAME = os.environ.get(
-    "AIF_AGENT_NAME",
-    os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
-)
-_AGENT_ORG = os.environ.get(
-    "AIF_AGENT_ORG", os.environ.get("DEPLOYED_AGENT_ORG", "aurora")
-)
-_AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
 
 _SCHED_PREFIX = "sched-"
 
@@ -145,9 +135,9 @@ async def create_workflow(
             "description": description,
             "prompt": prompt,
             "service_account": service_account,
-            "agent": _AGENT_NAME,
-            "org": _AGENT_ORG,
-            "environment": _AGENT_ENV,
+            "agent": temporal_config.agent_name,
+            "org": temporal_config.agent_org,
+            "environment": temporal_config.agent_env,
             "timeout_minutes": timeout_minutes,
             "retries": retries,
             "schedule": {

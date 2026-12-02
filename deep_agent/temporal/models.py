@@ -9,7 +9,7 @@ class AgentCall(BaseModel):
     """Input for invoking an agent directly (same pod)."""
 
     agent: str
-    org: str = "aurora"
+    org: str = ""
     environment: str = "preprod"
     message: str
     timeout: int = 300

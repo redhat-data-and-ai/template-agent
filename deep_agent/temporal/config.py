@@ -9,6 +9,27 @@ class TemporalConfig:
     """Read Temporal settings from env vars. Worker is disabled when TEMPORAL_HOST is not set."""
 
     @property
+    def agent_name(self) -> str:
+        """Agent name from deployment metadata."""
+        return os.environ.get(
+            "AIF_AGENT_NAME",
+            os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
+        )
+
+    @property
+    def agent_org(self) -> str:
+        """Agent organization from deployment metadata."""
+        return os.environ.get(
+            "AIF_AGENT_ORG",
+            os.environ.get("DEPLOYED_AGENT_ORG", ""),
+        )
+
+    @property
+    def agent_env(self) -> str:
+        """Agent environment from deployment metadata."""
+        return os.environ.get("AIF_AGENT_ENV", "preprod")
+
+    @property
     def host(self) -> str:
         """Temporal Server gRPC endpoint."""
         return os.environ.get("TEMPORAL_HOST", os.environ.get("TEMPORAL_ADDRESS", ""))
