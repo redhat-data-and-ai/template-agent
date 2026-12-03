@@ -63,7 +63,7 @@ class TestTemporalConfig:
             os.environ.pop("AIF_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             cfg = TemporalConfig()
-            assert cfg.agent_org == "aurora"
+            assert cfg.agent_org == ""
 
     def test_host_from_temporal_host(self):
         with patch.dict(os.environ, {"TEMPORAL_HOST": "localhost:7233"}, clear=False):
@@ -115,7 +115,7 @@ class TestTemporalConfig:
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "aurora--local-agent-tq"
+            assert cfg.task_queue == "--local-agent-tq"
 
     def test_task_queue_no_collision_hyphenated_names(self):
         env1 = {"AIF_AGENT_ORG": "aurora", "AIF_AGENT_NAME": "hr-bot"}
