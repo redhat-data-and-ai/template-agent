@@ -16,17 +16,12 @@ from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
-        get_agent_result,
-        poll_agent_status,
         run_agent_headless,
-        submit_agent_invoke,
         update_thread_status,
     )
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
-        PollInput,
-        ResultInput,
         StatusUpdateInput,
         StepResponse,
         WorkflowState,
@@ -39,9 +34,6 @@ DEFAULT_RETRY = RetryPolicy(
     maximum_interval=timedelta(minutes=1),
 )
 
-# Patch marker for the headless-runner path. Workflows started before it keep
-# replaying the legacy submit/poll/get activity chain.
-HEADLESS_RUNNER_PATCH = "headless-runner-v1"
 # Headroom beyond the agent timeout for cancel + bookkeeping.
 _HEADLESS_TIMEOUT_BUFFER_S = 120
 _HEADLESS_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
@@ -193,16 +185,14 @@ class BlueprintWorkflow:
         return self._state
 
     async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
-        """Submit -> poll -> get result using three separate activities.
+        """Run one agent step and record its status on the thread.
 
-        Each activity has its own retry and short timeout. Poll uses
-        workflow.sleep (deterministic replay safe) between attempts.
         Catches terminal activity failures (e.g. non-retryable 401) and
         records failed status on the thread before returning an error.
         """
         self._last_thread_id = ""
         try:
-            return await self._invoke_agent_inner(call, retry)
+            return await self._invoke_agent_headless(call, retry)
         except Exception as exc:
             if not self._last_thread_id:
                 self._last_thread_id = _thread_id_from_failure(exc)
@@ -213,14 +203,6 @@ class BlueprintWorkflow:
                 output="",
                 error=f"Activity failed: {exc}",
             )
-
-    async def _invoke_agent_inner(
-        self, call: AgentCall, retry: RetryPolicy
-    ) -> StepResponse:
-        """Run the agent step (headless runner, or legacy chain on replay)."""
-        if workflow.patched(HEADLESS_RUNNER_PATCH):
-            return await self._invoke_agent_headless(call, retry)
-        return await self._invoke_agent_legacy(call, retry)
 
     async def _invoke_agent_headless(
         self, call: AgentCall, retry: RetryPolicy
@@ -245,79 +227,6 @@ class BlueprintWorkflow:
         if thread_id:
             await self._update_status(thread_id, "failed" if resp.error else "success")
         return resp
-
-    async def _invoke_agent_legacy(
-        self, call: AgentCall, retry: RetryPolicy
-    ) -> StepResponse:
-        """Execute the submit/poll/get activity chain (pre-patch workflows)."""
-        submit = await workflow.execute_activity(
-            submit_agent_invoke,
-            call,
-            start_to_close_timeout=timedelta(seconds=60),
-            retry_policy=retry,
-        )
-        self._last_thread_id = submit.thread_id
-
-        poll_input = PollInput(
-            agent=call.agent,
-            org=call.org,
-            environment=call.environment,
-            thread_id=submit.thread_id,
-            run_id=submit.run_id,
-        )
-
-        max_polls = call.timeout // 5
-        for _ in range(max_polls):
-            poll = await workflow.execute_activity(
-                poll_agent_status,
-                poll_input,
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=retry,
-            )
-
-            if poll.status in ("success", "completed"):
-                break
-
-            if poll.status in ("error", "failed"):
-                error_msg = "Agent failed"
-                if poll.run_data:
-                    error_msg = poll.run_data.get(
-                        "error_message", f"Failed: {poll.status}"
-                    )
-                await self._update_status(submit.thread_id, "failed")
-                return StepResponse(
-                    step_id=call.agent,
-                    output="",
-                    error=error_msg,
-                    raw=poll.run_data,
-                )
-
-            await workflow.sleep(timedelta(seconds=5))
-        else:
-            await self._update_status(submit.thread_id, "failed")
-            return StepResponse(
-                step_id=call.agent,
-                output="",
-                error=f"Polling timed out after {max_polls} attempts",
-            )
-
-        result_input = ResultInput(
-            agent=call.agent,
-            org=call.org,
-            environment=call.environment,
-            thread_id=submit.thread_id,
-        )
-        result = await workflow.execute_activity(
-            get_agent_result,
-            result_input,
-            start_to_close_timeout=timedelta(seconds=30),
-            retry_policy=retry,
-        )
-        await self._update_status(
-            submit.thread_id, "failed" if result.error else "success"
-        )
-        result_response: StepResponse = result
-        return result_response
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""
