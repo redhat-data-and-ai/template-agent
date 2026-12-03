@@ -9,6 +9,27 @@ class TemporalConfig:
     """Read Temporal settings from env vars. Worker is disabled when TEMPORAL_HOST is not set."""
 
     @property
+    def agent_name(self) -> str:
+        """Agent name from deployment metadata."""
+        return os.environ.get(
+            "AIF_AGENT_NAME",
+            os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
+        )
+
+    @property
+    def agent_org(self) -> str:
+        """Agent organization from deployment metadata."""
+        return os.environ.get(
+            "AIF_AGENT_ORG",
+            os.environ.get("DEPLOYED_AGENT_ORG", ""),
+        )
+
+    @property
+    def agent_env(self) -> str:
+        """Agent environment from deployment metadata."""
+        return os.environ.get("AIF_AGENT_ENV", "preprod")
+
+    @property
     def host(self) -> str:
         """Temporal Server gRPC endpoint."""
         return os.environ.get("TEMPORAL_HOST", os.environ.get("TEMPORAL_ADDRESS", ""))
@@ -29,17 +50,9 @@ class TemporalConfig:
         return bool(self.host)
 
     @property
-    def gateway_url(self) -> str:
-        """Gateway HTTP endpoint for agent invocation."""
-        return os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
-
-    @property
     def sa_username(self) -> str:
         """Service account username for headless invocation."""
-        return os.environ.get(
-            "AIF_USERNAME",
-            os.environ.get("AIF_AUTH_GW_USERNAME", "dataverse-agent-sa"),
-        )
+        return os.environ.get("AIF_AUTH_USERNAME", "")
 
     @property
     def ssl_verify(self) -> bool:
@@ -59,6 +72,16 @@ class TemporalConfig:
         except ValueError:
             return 2
         return max(value, 0)
+
+    @property
+    def agent_port(self) -> str:
+        """Agent HTTP port for direct invocation."""
+        return os.environ.get("AGENT_PORT", "5002")
+
+    @property
+    def agent_base_url(self) -> str:
+        """Agent HTTP base URL for direct invocation (same pod)."""
+        return f"http://localhost:{self.agent_port}"
 
 
 temporal_config = TemporalConfig()
