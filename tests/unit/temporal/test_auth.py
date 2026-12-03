@@ -244,4 +244,29 @@ class TestClientCredentialsGrant:
         data = call_args[1]["data"]
         assert data["grant_type"] == "client_credentials"
         assert data["client_id"] == "temporal-client"
+        assert "username" not in data
         assert auth._temporal_token == "jwt"
+
+    async def test_password_grant_includes_credentials(self, _auth_env, monkeypatch):
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_GRANT_TYPE", "password")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_USERNAME", "sa-user")
+        monkeypatch.setenv("AIF_AUTH_TEMPORAL_PASSWORD", "sa-pass")
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"access_token": "jwt", "expires_in": 300}
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_cls.return_value = mock_client
+
+            await auth._temporal_token_grant()
+
+        data = mock_client.post.call_args[1]["data"]
+        assert data["grant_type"] == "password"
+        assert data["username"] == "sa-user"
+        assert data["password"] == "sa-pass"
+        assert "scope" in data
