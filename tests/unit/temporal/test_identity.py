@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 
+from deep_agent.src.ldap.service import ServiceAccountCheck
 from deep_agent.temporal.identity.broker import (
     CredentialBroker,
     SlidingWindowRateLimiter,
@@ -30,6 +31,7 @@ from deep_agent.temporal.identity.errors import (
     PersonalAccountRejected,
     RateLimited,
     SALoginFailed,
+    SchedulingDisabled,
     ServiceAccountExists,
     ServiceAccountForbidden,
     TestConnectionFailed,
@@ -52,8 +54,10 @@ SA_CLAIMS = {
 }
 
 
-def _verifier(ldap: bool | None = None) -> ServiceAccountVerifier:
-    """Verifier whose LDAP lookup returns ``ldap`` (None = LDAP cannot answer)."""
+def _verifier(
+    ldap: ServiceAccountCheck = ServiceAccountCheck.UNAVAILABLE,
+) -> ServiceAccountVerifier:
+    """Verifier with a fixed LDAP verdict (default: LDAP down → token decides)."""
     return ServiceAccountVerifier(ldap_lookup=AsyncMock(return_value=ldap))
 
 
@@ -180,15 +184,16 @@ class TestCredentialCipher:
 
 class TestServiceAccountVerifier:
     HUMAN = {"preferred_username": "alice", "sn": "Doe", "family_name": "Doe"}
+    SA_TOKEN = {"preferred_username": "bot", "sn": "service account"}
 
-    async def test_ldap_says_service_account(self):
-        lookup = AsyncMock(return_value=True)
+    async def test_ldap_yes_passes(self):
+        lookup = AsyncMock(return_value=ServiceAccountCheck.YES)
         await ServiceAccountVerifier(lookup).verify(self.HUMAN)  # token ignored
         lookup.assert_awaited_once_with("alice")
 
-    async def test_ldap_says_human_is_final(self):
+    async def test_ldap_no_is_final(self):
         with pytest.raises(PersonalAccountRejected):
-            await _verifier(ldap=False).verify(SA_CLAIMS)  # token not consulted
+            await _verifier(ServiceAccountCheck.NO).verify(self.SA_TOKEN)
 
     @pytest.mark.parametrize(
         "claims",
@@ -198,8 +203,8 @@ class TestServiceAccountVerifier:
             {"preferred_username": "bot", "sn": "  SERVICE ACCOUNT "},
         ],
     )
-    async def test_ldap_unavailable_falls_back_to_token(self, claims):
-        await _verifier(ldap=None).verify(claims)
+    async def test_ldap_down_falls_back_to_token(self, claims):
+        await _verifier(ServiceAccountCheck.UNAVAILABLE).verify(claims)
 
     @pytest.mark.parametrize(
         "claims",
@@ -209,15 +214,14 @@ class TestServiceAccountVerifier:
             {"preferred_username": "alice", "sn": "service account team"},
         ],
     )
-    async def test_ldap_unavailable_and_token_not_sa_rejected(self, claims):
+    async def test_ldap_down_and_token_not_sa_rejected(self, claims):
         with pytest.raises(PersonalAccountRejected):
-            await _verifier(ldap=None).verify(claims)
+            await _verifier(ServiceAccountCheck.UNAVAILABLE).verify(claims)
 
-    async def test_no_username_skips_ldap(self):
-        lookup = AsyncMock(return_value=True)
-        with pytest.raises(PersonalAccountRejected):
-            await ServiceAccountVerifier(lookup).verify({"sn": "Doe"})
-        lookup.assert_not_awaited()
+    async def test_not_configured_refuses_even_with_sa_token(self):
+        with pytest.raises(SchedulingDisabled, match="not configured") as exc:
+            await _verifier(ServiceAccountCheck.NOT_CONFIGURED).verify(self.SA_TOKEN)
+        assert exc.value.status_code == 503
 
 
 # ── Register / rotate / remove ─────────────────────────────────────────────

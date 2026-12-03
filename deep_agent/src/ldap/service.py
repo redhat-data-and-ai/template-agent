@@ -12,6 +12,7 @@ import asyncio
 import re
 import threading
 import time
+from enum import Enum
 from typing import Any
 
 from deep_agent.src.ldap.config import ldap_settings
@@ -402,28 +403,42 @@ def _sa_markers() -> tuple[str, str, str]:
     )
 
 
-def _is_service_account_sync(uid: str) -> bool | None:
+class ServiceAccountCheck(str, Enum):
+    """Result of an LDAP service-account lookup."""
+
+    YES = "yes"  # entry has the configured service-account marker
+    NO = "no"  # entry without the marker, or no entry for the uid
+    UNAVAILABLE = "unavailable"  # bind or search failed (after one retry)
+    NOT_CONFIGURED = "not_configured"  # no ldaps URL, search base or markers
+
+
+def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
     """Look up ``uid`` and report whether LDAP marks it as a service account.
 
     A service account has ``LDAP_SA_OBJECT_CLASS`` or ``LDAP_SA_ATTRIBUTE`` set
-    to ``LDAP_SA_ATTRIBUTE_VALUE``. Returns ``None`` when LDAP cannot answer:
-    no markers configured, not configured, bind or search failed after a
-    retry, or no entry for ``uid``.
+    to ``LDAP_SA_ATTRIBUTE_VALUE``. Only a bind or search failure is
+    ``UNAVAILABLE``; a missing entry is ``NO``.
     """
     global _ldap_conn, _bind_failed
 
     object_class, attribute, attribute_value = _sa_markers()
     use_attribute = bool(attribute and attribute_value)
     search_base = ldap_settings.get_user_search_base()
-    if not uid or not search_base or not (object_class or use_attribute):
-        return None
+    if (
+        not ldap_settings.LDAP_URL.startswith("ldaps://")
+        or not search_base
+        or not (object_class or use_attribute)
+    ):
+        return ServiceAccountCheck.NOT_CONFIGURED
+    if not uid:
+        return ServiceAccountCheck.NO
     attributes = ["objectClass"] + ([attribute] if use_attribute else [])
 
     with _ldap_lock:
         for attempt in range(2):
             conn = _ensure_bound(last_attempt=attempt == 1)
             if conn is None:
-                return None
+                return ServiceAccountCheck.UNAVAILABLE  # bind failed
             try:
                 from ldap3 import SUBTREE
 
@@ -434,13 +449,13 @@ def _is_service_account_sync(uid: str) -> bool | None:
                     attributes=attributes,
                 )
                 if not found or not conn.entries:
-                    return None
+                    return ServiceAccountCheck.NO  # LDAP answered: no such entry
                 entry = conn.entries[0]
                 if object_class and object_class in _attr_values(entry, "objectClass"):
-                    return True
-                return use_attribute and attribute_value in _attr_values(
-                    entry, attribute
-                )
+                    return ServiceAccountCheck.YES
+                if use_attribute and attribute_value in _attr_values(entry, attribute):
+                    return ServiceAccountCheck.YES
+                return ServiceAccountCheck.NO
             except Exception as exc:
                 try:
                     conn.unbind()
@@ -457,12 +472,12 @@ def _is_service_account_sync(uid: str) -> bool | None:
                 logger.error(
                     "ldap_sa_lookup_failed: %s (after 2 attempts)", type(exc).__name__
                 )
-                return None
-    return None  # pragma: no cover - the loop always returns
+                return ServiceAccountCheck.UNAVAILABLE  # search failed
+    return ServiceAccountCheck.UNAVAILABLE  # pragma: no cover - the loop always returns
 
 
-async def is_service_account(uid: str) -> bool | None:
-    """True/False if LDAP knows ``uid``; ``None`` if LDAP cannot answer."""
+async def is_service_account(uid: str) -> ServiceAccountCheck:
+    """LDAP verdict for ``uid`` (see :class:`ServiceAccountCheck`)."""
     return await asyncio.to_thread(_is_service_account_sync, uid)
 
 

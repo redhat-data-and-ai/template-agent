@@ -20,7 +20,7 @@ TOKEN_REFRESH_SKEW_SECONDS = 60
 SSO_HTTP_TIMEOUT_SECONDS = 15
 LOOPBACK_HTTP_TIMEOUT_SECONDS = 30
 
-# ── Service-account check (token fallback when LDAP cannot answer) ───────────
+# ── Service-account check (token fallback only when LDAP is down) ───────────
 SA_TOKEN_SURNAME = "service account"
 SA_SURNAME_CLAIMS = ("sn", "family_name")
 
