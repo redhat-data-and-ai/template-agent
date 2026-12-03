@@ -1296,3 +1296,57 @@ class TestSecretsNotInRepr:
         for secret in ("client-s3cret", "vt-s3cret", "key-s3cret", "old-s3cret"):
             assert secret not in text
         assert "agent" in text  # non-secret fields still shown
+
+
+class TestInvalidSettingsDisableSchedulingOnly:
+    def _bad_backend(self):
+        app = MagicMock(
+            SCHEDULE_VAULT_BACKEND="s3",
+            SCHEDULE_VAULT_PATH=".vault",
+            SCHEDULE_VAULT_TOKEN="",
+            SA_CREDENTIAL_ENCRYPTION_KEY="",
+            SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS="",
+            DEPLOYED_AGENT_NAME="sales-agent",
+            DEPLOYED_AGENT_ORG="",
+            AGENT_PORT=5002,
+        )
+        return patch("deep_agent.src.settings.settings", app)
+
+    def test_settings_raise_scheduling_disabled_503(self):
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        with self._bad_backend(), pytest.raises(SchedulingDisabled) as exc:
+            IdentityContainer().settings
+        assert exc.value.status_code == 503
+        assert "SCHEDULE_VAULT_BACKEND" in str(exc.value)
+
+    async def test_startup_reencrypt_logs_and_continues(self):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        with (
+            self._bad_backend(),
+            patch("deep_agent.temporal.identity.logger") as log,
+        ):
+            await IdentityContainer().reencrypt_on_startup()  # must not raise
+        log.error.assert_called_once()
+        assert "SCHEDULE_VAULT_BACKEND" in log.error.call_args.kwargs["reason"]
+
+    async def test_lifespan_continues_with_invalid_backend(self):
+        from deep_agent.aegra import http_app
+        from deep_agent.temporal.identity import IdentityContainer
+
+        start = MagicMock()
+        with (
+            self._bad_backend(),
+            patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
+            patch.object(http_app, "_verify_custom_thread_delete"),
+            patch("deep_agent.temporal.identity.identity", IdentityContainer()),
+            patch("deep_agent.temporal.worker.start_worker", start),
+            patch("deep_agent.temporal.worker.stop_worker", AsyncMock()),
+        ):
+            async with http_app._lifespan(MagicMock()):
+                pass
+        start.assert_called_once()  # agent (and chat) still come up

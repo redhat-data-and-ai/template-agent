@@ -25,6 +25,7 @@ from deep_agent.temporal.identity.constants import (
     TOKEN_REFRESH_SKEW_SECONDS,
     VAULT_BACKEND_HASHICORP,
 )
+from deep_agent.temporal.identity.errors import SchedulingDisabled
 from deep_agent.temporal.identity.hashicorp_vault import HashiCorpVaultStore
 from deep_agent.temporal.identity.settings import IdentitySettings
 from deep_agent.temporal.identity.sso import SSOClient
@@ -46,8 +47,15 @@ class IdentityContainer:
 
     @cached_property
     def settings(self) -> IdentitySettings:
-        """Settings from the template config."""
-        return IdentitySettings.load()
+        """Settings from the template config.
+
+        Invalid scheduling settings disable scheduling (503) instead of
+        crashing; nothing is cached until they load, so a fix takes effect.
+        """
+        try:
+            return IdentitySettings.load()
+        except ValueError as exc:
+            raise SchedulingDisabled(f"Scheduled runs are disabled: {exc}") from None
 
     @cached_property
     def broker(self) -> CredentialBroker:
@@ -85,15 +93,17 @@ class IdentityContainer:
         Runs only when the previous key is set. Never raises: startup goes on,
         and any file missed here is re-encrypted on its next fresh login.
         """
-        s = self.settings
-        if not s.encryption_key_previous:
-            return
-        if not s.encryption_key:
-            logger.error("sa_ciphertext_rotation_skipped", reason="no current key")
-            return
         try:
+            s = self.settings
+            if not s.encryption_key_previous:
+                return
+            if not s.encryption_key:
+                logger.error("sa_ciphertext_rotation_skipped", reason="no current key")
+                return
             count = await asyncio.to_thread(self.broker.reencrypt_all)
             logger.info("sa_ciphertext_rotated", count=count)
+        except SchedulingDisabled as exc:
+            logger.error("scheduling_disabled", reason=str(exc))  # agent keeps starting
         except Exception:
             logger.exception("sa_ciphertext_rotation_failed")
 
