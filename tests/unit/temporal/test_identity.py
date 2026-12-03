@@ -877,6 +877,77 @@ class TestSSOClient:
             await sso.login(CREDS)
         assert posted == ["https://sso/realms/x/protocol/openid-connect/token"]
 
+    async def test_discovery_retried_after_failure(self):
+        import httpx
+
+        state = {"discovery_up": False, "posted": []}
+
+        def handler(request):
+            if request.method == "GET":
+                if not state["discovery_up"]:
+                    return httpx.Response(503)
+                return httpx.Response(
+                    200, json={"token_endpoint": "https://idp.example.com/token"}
+                )
+            state["posted"].append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://idp.example.com", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)  # discovery down → fallback, not cached
+            state["discovery_up"] = True
+            await sso.login(CREDS)
+            await sso.login(CREDS)
+        assert state["posted"] == [
+            "https://idp.example.com/protocol/openid-connect/token",
+            "https://idp.example.com/token",
+            "https://idp.example.com/token",
+        ]
+
+    @pytest.mark.parametrize(
+        ("discovered", "override"),
+        [("http://idp.example.com/token", ""), ("", "http://idp.example.com/token")],
+    )
+    async def test_https_issuer_rejects_http_endpoint(self, discovered, override):
+        import httpx
+
+        posted = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"token_endpoint": discovered})
+            posted.append(request)
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://idp.example.com", token_url=override
+        )
+        with patcher, pytest.raises(SALoginFailed, match="HTTPS"):
+            await sso.login(CREDS)
+        assert posted == []  # credentials never sent
+
+    async def test_http_issuer_allowed_for_local_dev(self):
+        import httpx
+
+        posted = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"token_endpoint": "http://localhost:8080/token"}
+                )
+            posted.append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="http://localhost:8080", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)
+        assert posted == ["http://localhost:8080/token"]
+
     async def test_override_skips_discovery(self):
         import httpx
 

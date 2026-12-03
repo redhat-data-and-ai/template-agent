@@ -3,11 +3,17 @@
 The token endpoint comes from, in order: an explicit ``SSO_TOKEN_URL``; OIDC
 discovery (``<issuer>/.well-known/openid-configuration``); the Keycloak path
 as a last resort. Works with any OIDC provider. TLS is always verified.
+
+Only a successful discovery is cached; after a failure the fallback is used
+for that call and discovery is tried again on the next one. With an HTTPS
+issuer the endpoint must be HTTPS too, so credentials are never sent in
+plain text. Plain HTTP works only when the issuer itself is HTTP (local dev).
 """
 
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -24,6 +30,8 @@ from deep_agent.temporal.identity.errors import SALoginFailed
 
 logger = structlog.get_logger()
 
+_HTTPS = "https"
+
 
 class SSOClient:
     """OIDC token endpoint client. Raises :class:`SALoginFailed` on failure."""
@@ -38,7 +46,7 @@ class SSOClient:
     ) -> None:
         """Issuer and client credentials; ``token_url`` skips discovery."""
         self._issuer = issuer_url.rstrip("/")
-        self._token_url = token_url
+        self._token_url = token_url  # explicit override, or a discovered endpoint
         self._client_id = client_id
         self._client_secret = client_secret
 
@@ -60,13 +68,24 @@ class SSOClient:
         )
 
     async def token_endpoint(self) -> str:
-        """Resolve the token endpoint once and cache it."""
+        """Resolve the token endpoint; cache it only if discovery succeeded."""
         if self._token_url:
-            return self._token_url
+            return self._require_secure(self._token_url)
         if not self._issuer:
             raise SALoginFailed("SSO_ISSUER_URL / SSO_CLIENT_ID not configured")
-        self._token_url = await self._discover() or f"{self._issuer}{SSO_TOKEN_PATH}"
+        discovered = await self._discover()
+        if not discovered:
+            return self._require_secure(f"{self._issuer}{SSO_TOKEN_PATH}")
+        self._token_url = self._require_secure(discovered)
         return self._token_url
+
+    def _require_secure(self, endpoint: str) -> str:
+        """Reject a plain HTTP endpoint when the issuer uses HTTPS."""
+        issuer_https = urlsplit(self._issuer).scheme == _HTTPS
+        if issuer_https and urlsplit(endpoint).scheme != _HTTPS:
+            logger.error("sso_token_endpoint_insecure")
+            raise SALoginFailed("SSO token endpoint must use HTTPS")
+        return endpoint
 
     async def _discover(self) -> str:
         """``token_endpoint`` from OIDC discovery, or "" if unavailable."""
