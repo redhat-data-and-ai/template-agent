@@ -56,7 +56,12 @@ class FakeClient:
 
 @pytest.fixture()
 def env():
+    from aegra_api.main import agent_protocol_exception_handler
+    from fastapi import HTTPException
+
     app = FastAPI()
+    # Same error handler the real Aegra app uses, so error bodies match prod.
+    app.add_exception_handler(HTTPException, agent_protocol_exception_handler)
     app.include_router(invoke_routes.router)
     repo = MagicMock()
     repo.get_consent_status = AsyncMock(return_value=SimpleNamespace(action="approved"))
@@ -111,7 +116,9 @@ class TestConsent:
         env.repo.get_consent_status.return_value = None
         r = env.client.post("/invoke", json={"message": "hi"})
         assert r.status_code == 403
-        assert r.json()["detail"]["error"] == "consent_required"
+        body = r.json()
+        assert body["details"] == {"error": "consent_required"}
+        assert "consent_accepted" in body["message"]
 
     def test_revoked_consent_403(self, env):
         env.repo.get_consent_status.return_value = SimpleNamespace(action="revoked")

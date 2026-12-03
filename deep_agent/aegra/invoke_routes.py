@@ -105,14 +105,15 @@ async def _ensure_consent(user_id: str, consent_accepted: bool) -> None:
     except Exception as exc:
         logger.error("headless_consent_check_failed", exc_info=True)
         raise HTTPException(503, "Unable to verify agent consent") from exc
-    raise HTTPException(
+    # Aegra's error handler needs a string message; it reads the
+    # machine-readable code from ``details``.
+    denied = HTTPException(
         403,
-        {
-            "error": "consent_required",
-            "message": "This agent requires usage consent. "
-            "Send consent_accepted: true to acknowledge.",
-        },
+        "This agent requires usage consent. "
+        "Send consent_accepted: true to acknowledge.",
     )
+    denied.details = {"error": "consent_required"}
+    raise denied
 
 
 def _http_error(exc: LoopbackError) -> HTTPException:
