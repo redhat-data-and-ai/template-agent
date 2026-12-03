@@ -201,7 +201,7 @@ class CredentialBroker:
     async def _test_and_verify(
         self, sa_name: str, ciphertext: str, caller: Owner
     ) -> None:
-        """Login, realm check, then SA email check."""
+        """Login, realm check, then service account check."""
         credentials = self._cipher.decrypt(ciphertext).credentials
         try:
             bundle = await self._sso.login(credentials)
