@@ -694,3 +694,316 @@ class TestRolePolicy:
             pytest.raises(ValueError, match="unknown role"),
         ):
             IdentityContainer().check_config()
+
+
+# ── Coverage: SSO client ─────────────────────────────────────────────────────
+
+
+class TestSSOClient:
+    @staticmethod
+    def _client(handler, **kwargs):
+        import httpx
+
+        from deep_agent.temporal.identity.sso import SSOClient
+
+        real = httpx.AsyncClient
+        transport = httpx.MockTransport(handler)
+        patcher = patch(
+            "deep_agent.temporal.identity.sso.httpx.AsyncClient",
+            side_effect=lambda **_: real(transport=transport),
+        )
+        return SSOClient(
+            kwargs.get("url", "https://sso/token"),
+            kwargs.get("client_id", "agent"),
+            kwargs.get("secret", "s"),
+        ), patcher
+
+    async def test_login_posts_password_grant(self):
+        import httpx
+
+        seen = {}
+
+        def handler(request):
+            seen["form"] = dict(httpx.QueryParams(request.content.decode()))
+            return httpx.Response(
+                200, json={"access_token": "at", "refresh_token": "rt"}
+            )
+
+        sso, patcher = self._client(handler)
+        with patcher:
+            bundle = await sso.login(CREDS)
+        assert bundle.access_token == "at"
+        assert seen["form"]["grant_type"] == "password"
+        assert seen["form"]["username"] == "team+bot"
+        assert seen["form"]["client_id"] == "agent"
+        assert seen["form"]["client_secret"] == "s"
+
+    async def test_refresh_grant(self):
+        import httpx
+
+        def handler(request):
+            assert b"grant_type=refresh_token" in request.content
+            return httpx.Response(200, json={"access_token": "new"})
+
+        sso, patcher = self._client(handler)
+        with patcher:
+            assert (await sso.refresh("rt")).access_token == "new"
+
+    async def test_no_client_secret_is_not_sent(self):
+        import httpx
+
+        def handler(request):
+            assert b"client_secret" not in request.content
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(handler, secret="")
+        with patcher:
+            await sso.login(CREDS)
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            {"status_code": 401, "text": "bad password s3cret"},
+            {"status_code": 200, "text": "not json"},
+            {"status_code": 200, "json": {"token_type": "bearer"}},
+        ],
+    )
+    async def test_failures_raise_without_leaking_body(self, response):
+        import httpx
+
+        sso, patcher = self._client(lambda _r: httpx.Response(**response))
+        with patcher, pytest.raises(SALoginFailed) as exc:
+            await sso.login(CREDS)
+        assert "s3cret" not in str(exc.value)
+
+    async def test_not_configured(self):
+        from deep_agent.temporal.identity.sso import SSOClient
+
+        with pytest.raises(SALoginFailed, match="not configured"):
+            await SSOClient("", "").login(CREDS)
+
+
+# ── Coverage: entities, cipher, vault, broker, container, authorizer ─────────
+
+
+class TestEntities:
+    def test_owner_from_and_to_claims(self):
+        claims = {
+            "sub": "s",
+            "email": "a@x.org",
+            "preferred_username": "a",
+            "name": "A",
+        }
+        owner = Owner.from_claims({**claims, "extra": 1})
+        assert owner.as_claims() == claims
+
+    def test_owner_fallbacks(self):
+        assert Owner(sub="s").ldap_uid == "s"
+        assert Owner(sub="s", preferred_username="p").email_local_part == "p"
+        assert Owner(sub="s", email="jdoe@x.org").email_local_part == "jdoe"
+
+    def test_token_bundle_from_sso_response(self):
+        bundle = TokenBundle.from_sso_response(
+            {
+                "access_token": "a",
+                "refresh_token": "r",
+                "expires_in": 100,
+                "refresh_expires_in": 1000,
+            },
+            default_ttl=300,
+        )
+        assert not bundle.expires_within(10)
+        assert bundle.can_refresh(60)
+
+    def test_cannot_refresh_without_token_or_when_expiring(self):
+        now = time.time()
+        assert not TokenBundle("a", "", now + 300).can_refresh(60)
+        assert not TokenBundle(
+            "a", "r", now + 300, refresh_expires_at=now + 30
+        ).can_refresh(60)
+
+
+class TestCoverageEdges:
+    def test_cipher_requires_key(self):
+        with pytest.raises(RuntimeError):
+            CredentialCipher("")
+
+    def test_cipher_rejects_malformed_payload(self):
+        key = Fernet.generate_key()
+        ciphertext = Fernet(key).encrypt(b"not json").decode()
+        with pytest.raises(CredentialDecryptionFailed, match="Malformed"):
+            CredentialCipher(key.decode()).decrypt(ciphertext)
+
+    def test_vault_initialize_requires_token(self, tmp_path):
+        with pytest.raises(ValueError):
+            LocalVault.initialize(tmp_path, "")
+
+    def test_vault_delete_missing_and_empty_users(self, vault):
+        assert vault.delete("alice", "ghost") is False
+        assert vault.users() == []
+
+    def test_rate_limit_window_expires(self):
+        limiter = SlidingWindowRateLimiter(max_attempts=1, window_seconds=10)
+        with patch(
+            "deep_agent.temporal.identity.broker.time.monotonic", side_effect=[0, 11]
+        ):
+            limiter.check("alice")
+            limiter.check("alice")  # first attempt aged out
+
+    async def test_expired_token_without_refresh_token_logs_in_again(
+        self, broker, cipher, sso
+    ):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        sso.login.reset_mock()
+        sso.login.return_value = _bundle(ttl=10, refresh="")
+        await broker.get_token(ALICE, "team-bot")
+        await broker.get_token(ALICE, "team-bot")
+        assert sso.login.await_count == 2
+        sso.refresh.assert_not_awaited()
+
+
+class TestContainerWiring:
+    def test_builds_broker_and_authorizer(self, tmp_path):
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
+        from deep_agent.temporal.identity.settings import IdentitySettings
+
+        container = IdentityContainer()
+        container.__dict__["settings"] = IdentitySettings(
+            sso_token_url="https://sso/token",
+            sso_client_id="agent",
+            sso_client_secret="",
+            vault_path=tmp_path,
+            vault_token=VAULT_TOKEN,
+            encryption_key=Fernet.generate_key().decode(),
+            encryption_key_previous="",
+            namespace=NAMESPACE,
+            agent_port=5002,
+        )
+        assert isinstance(container.broker, CredentialBroker)
+        assert isinstance(container.authorizer, ScheduleAuthorizer)
+
+    def test_decode_claims_uses_auth(self):
+        from deep_agent.temporal.identity import _decode_claims
+
+        with patch("deep_agent.aegra.auth._decode_token", return_value={"sub": "x"}):
+            assert _decode_claims("tok") == {"sub": "x"}
+
+
+class TestCallerResolver:
+    @staticmethod
+    def _request(header=None):
+        request = MagicMock()
+        request.headers = {"authorization": header} if header else {}
+        return request
+
+    async def test_auth_disabled_returns_dev_user(self):
+        from deep_agent.temporal.identity.authorizer import CallerResolver
+
+        with patch("deep_agent.aegra.auth.ENABLE_AUTH", False):
+            caller = await CallerResolver().resolve(self._request())
+        assert caller.ldap_role is None
+        assert caller.is_developer
+
+    async def test_missing_bearer_is_401(self):
+        from deep_agent.temporal.identity.authorizer import (
+            CallerResolver,
+            InvalidCredentials,
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            pytest.raises(InvalidCredentials),
+        ):
+            await CallerResolver().resolve(self._request())
+
+    async def test_invalid_token_is_401(self):
+        import jwt
+
+        from deep_agent.temporal.identity.authorizer import (
+            CallerResolver,
+            InvalidCredentials,
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch(
+                "deep_agent.aegra.auth._decode_token",
+                side_effect=jwt.ExpiredSignatureError(),
+            ),
+            pytest.raises(InvalidCredentials),
+        ):
+            await CallerResolver().resolve(self._request("Bearer bad"))
+
+    async def test_valid_token_builds_owner_from_claims(self):
+        from deep_agent.temporal.identity.authorizer import CallerResolver
+
+        claims = {"sub": "alice-sub", "preferred_username": "alice"}
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch("deep_agent.aegra.auth._decode_token", return_value=claims),
+            patch(
+                "deep_agent.aegra.auth._resolve_ldap_role",
+                AsyncMock(return_value="builders"),
+            ),
+        ):
+            caller = await CallerResolver().resolve(self._request("Bearer ok"))
+        assert caller.owner == Owner.from_claims(claims)
+        assert caller.ldap_role == "builders"
+
+
+class TestStartupHooks:
+    def test_settings_property_loads_once(self):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        with patch(
+            "deep_agent.temporal.identity.IdentitySettings.load", return_value="loaded"
+        ) as load:
+            container = IdentityContainer()
+            assert container.settings == "loaded"
+            assert container.settings == "loaded"
+        load.assert_called_once()
+
+    async def test_lifespan_checks_config_then_reencrypts_then_starts_worker(self):
+        from deep_agent.aegra import http_app
+
+        calls: list[str] = []
+        container = MagicMock()
+        container.check_config = MagicMock(side_effect=lambda: calls.append("check"))
+        container.reencrypt_on_startup = AsyncMock(
+            side_effect=lambda: calls.append("reencrypt")
+        )
+        with (
+            patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
+            patch.object(http_app, "_verify_custom_thread_delete"),
+            patch("deep_agent.temporal.identity.identity", container),
+            patch(
+                "deep_agent.temporal.worker.start_worker",
+                side_effect=lambda: calls.append("worker"),
+            ),
+            patch("deep_agent.temporal.worker.stop_worker", AsyncMock()),
+        ):
+            async with http_app._lifespan(MagicMock()):
+                pass
+        assert calls == ["check", "reencrypt", "worker"]
+
+    async def test_lifespan_stops_on_bad_role_config(self):
+        from deep_agent.aegra import http_app
+
+        container = MagicMock()
+        container.check_config = MagicMock(side_effect=ValueError("unknown role"))
+        start = MagicMock()
+        with (
+            patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
+            patch.object(http_app, "_verify_custom_thread_delete"),
+            patch("deep_agent.temporal.identity.identity", container),
+            patch("deep_agent.temporal.worker.start_worker", start),
+            pytest.raises(ValueError, match="unknown role"),
+        ):
+            async with http_app._lifespan(MagicMock()):
+                pass
+        start.assert_not_called()

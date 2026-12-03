@@ -1253,3 +1253,19 @@ class TestUserSearchBase:
 
         s = LdapSettings(LDAP_URL="ldaps://x.y", LDAP_USER_SEARCH_BASE="ou=people")
         assert s.get_user_search_base() == "ou=people"
+
+
+class TestServiceAccountLookupEdges:
+    def test_missing_attribute_and_scalar_value(self):
+        from types import SimpleNamespace
+
+        entry = SimpleNamespace(objectClass="exampleServiceAccount")  # single value
+        assert svc._attr_values(entry, "exampleAccountType") == []
+        assert svc._attr_values(entry, "objectClass") == ["exampleserviceaccount"]
+
+    def test_unbind_failure_during_retry_is_ignored(self):
+        conn = MagicMock()
+        conn.search.side_effect = RuntimeError("socket closed")
+        conn.unbind.side_effect = RuntimeError("already closed")
+        with _sa_ldap(conn):
+            assert svc._is_service_account_sync("svc-bot") is None

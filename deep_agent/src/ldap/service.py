@@ -458,7 +458,7 @@ def _is_service_account_sync(uid: str) -> bool | None:
                     "ldap_sa_lookup_failed: %s (after 2 attempts)", type(exc).__name__
                 )
                 return None
-    return None
+    return None  # pragma: no cover - the loop always returns
 
 
 async def is_service_account(uid: str) -> bool | None:
