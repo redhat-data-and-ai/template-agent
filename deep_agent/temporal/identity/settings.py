@@ -70,7 +70,7 @@ class IdentitySettings:
                 mount=app.SCHEDULE_VAULT_KV_MOUNT.strip().strip("/"),
                 prefix=(
                     app.SCHEDULE_VAULT_PATH_PREFIX.strip().strip("/")
-                    or "/".join((*namespace.path_parts, "sa"))
+                    or "/".join((*namespace.storage_parts, "sa"))
                 ),
                 token=app.SCHEDULE_VAULT_TOKEN or "",
                 k8s_role=app.SCHEDULE_VAULT_K8S_ROLE.strip(),

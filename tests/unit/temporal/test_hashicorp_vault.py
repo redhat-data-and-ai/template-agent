@@ -12,6 +12,7 @@ from deep_agent.temporal.identity.entities import ServiceAccountRecord
 from deep_agent.temporal.identity.errors import (
     InvalidServiceAccountName,
     InvalidVaultUser,
+    StoredRecordInvalid,
     VaultAccessDenied,
 )
 from deep_agent.temporal.identity.hashicorp_vault import (
@@ -49,7 +50,10 @@ class FakeVault:
                 return httpx.Response(404)
             return httpx.Response(200, json={"data": {"data": self.kv[key]}})
         if kind == "data" and request.method == "POST":
-            self.kv[key] = json.loads(request.content)["data"]
+            body = json.loads(request.content)
+            if body.get("options", {}).get("cas") == 0 and key in self.kv:
+                return httpx.Response(400, json={"errors": ["check-and-set mismatch"]})
+            self.kv[key] = body["data"]
             return httpx.Response(200, json={"data": {"version": 1}})
         if kind == "metadata" and request.method == "DELETE":
             self.kv.pop(key, None)
@@ -224,3 +228,37 @@ class TestAuth:
             addr="https://v", mount="secret", prefix=PREFIX, token="s3cret"
         )
         assert "s3cret" not in repr(config)
+
+
+class TestReviewFixes:
+    def test_create_only_if_absent(self):
+        fake = FakeVault()
+        store = _store(fake)
+        assert store.create("alice", ServiceAccountRecord("team-bot", "a")) is True
+        assert store.create("alice", ServiceAccountRecord("team-bot", "b")) is False
+        assert fake.kv[f"{PREFIX}/alice/team-bot"]["ciphertext"] == "a"
+
+    def test_malformed_read_is_503(self):
+        fake = FakeVault()
+        store = _store(fake)
+        fake.kv[f"{PREFIX}/alice/team-bot"] = {"wrong": "shape"}
+        with pytest.raises(StoredRecordInvalid):
+            store.read("alice", "team-bot")
+        assert store.records("alice") == []  # skipped when listing
+
+    def test_malformed_list_is_503(self):
+        store = _store(FakeVault())
+        store._http = httpx.Client(
+            base_url="https://v",
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"data": {}})
+            ),
+        )
+        with pytest.raises(StoredRecordInvalid):
+            store.users()
+
+    def test_delete_of_corrupted_entry_still_works(self):
+        fake = FakeVault()
+        fake.kv[f"{PREFIX}/alice/team-bot"] = {"wrong": "shape"}
+        assert _store(fake).delete("alice", "team-bot") is True
+        assert fake.kv == {}

@@ -2,7 +2,7 @@
 
 The token endpoint comes from, in order: an explicit ``SSO_TOKEN_URL``; OIDC
 discovery (``<issuer>/.well-known/openid-configuration``); the Keycloak path
-as a last resort. Works with any OIDC provider.
+as a last resort. Works with any OIDC provider. TLS is always verified.
 """
 
 from __future__ import annotations
@@ -35,14 +35,12 @@ class SSOClient:
         client_secret: str = "",
         *,
         token_url: str = "",
-        verify_ssl: bool = True,
     ) -> None:
         """Issuer and client credentials; ``token_url`` skips discovery."""
         self._issuer = issuer_url.rstrip("/")
         self._token_url = token_url
         self._client_id = client_id
         self._client_secret = client_secret
-        self._verify_ssl = verify_ssl
 
     async def login(self, credentials: SACredentials) -> TokenBundle:
         """Password grant for the SA."""
@@ -74,7 +72,7 @@ class SSOClient:
         """``token_endpoint`` from OIDC discovery, or "" if unavailable."""
         try:
             async with httpx.AsyncClient(
-                timeout=SSO_HTTP_TIMEOUT_SECONDS, verify=self._verify_ssl
+                timeout=SSO_HTTP_TIMEOUT_SECONDS, verify=True
             ) as client:
                 resp = await client.get(f"{self._issuer}{SSO_DISCOVERY_PATH}")
                 resp.raise_for_status()
@@ -95,7 +93,7 @@ class SSOClient:
             form["client_secret"] = self._client_secret
         try:
             async with httpx.AsyncClient(
-                timeout=SSO_HTTP_TIMEOUT_SECONDS, verify=self._verify_ssl
+                timeout=SSO_HTTP_TIMEOUT_SECONDS, verify=True
             ) as client:
                 resp = await client.post(token_url, data=form)
                 resp.raise_for_status()

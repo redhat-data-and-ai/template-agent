@@ -34,6 +34,7 @@ from deep_agent.temporal.identity.errors import (
     SchedulingDisabled,
     ServiceAccountExists,
     ServiceAccountForbidden,
+    StoredRecordInvalid,
     TestConnectionFailed,
     VaultAccessDenied,
 )
@@ -139,7 +140,8 @@ class TestLocalVault:
         LocalVault.initialize(tmp_path, VAULT_TOKEN)
         vault = LocalVault(tmp_path, VAULT_TOKEN, AgentNamespace(agent="agent"))
         vault.write("alice", ServiceAccountRecord("team-bot", "cipher"))
-        assert (tmp_path / "agent" / "alice" / "team-bot.json").exists()
+        # "_" stands in for the missing org, so "agent" and "<org>/agent" never overlap
+        assert (tmp_path / "_" / "agent" / "alice" / "team-bot.json").exists()
 
     def test_wrong_token_denied(self, tmp_path, vault):
         with pytest.raises(VaultAccessDenied):
@@ -233,8 +235,10 @@ class TestRegistration:
     ):
         ciphertext = cipher.encrypt(CREDS)
         await broker.register("team-bot", ciphertext, ALICE)
-        assert vault.read("alice", "team-bot").ciphertext == ciphertext
-        assert vault.read("bob", "team-bot") is None
+        # Folder = the owner's sub, not the username
+        assert vault.read("alice-sub", "team-bot").ciphertext == ciphertext
+        assert vault.read("alice", "team-bot") is None
+        assert vault.read("bob-sub", "team-bot") is None
 
     async def test_failed_login_stores_nothing(self, broker, vault, cipher, sso):
         sso.login.side_effect = SALoginFailed()
@@ -264,12 +268,14 @@ class TestRegistration:
     async def test_two_users_can_register_the_same_sa(self, broker, vault, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         await broker.register("team-bot", cipher.encrypt(CREDS), BOB)
-        assert vault.read("alice", "team-bot") is not None
-        assert vault.read("bob", "team-bot") is not None
+        assert vault.read("alice-sub", "team-bot") is not None
+        assert vault.read("bob-sub", "team-bot") is not None
 
-    async def test_missing_preferred_username_rejected(self, broker, cipher):
+    async def test_missing_sub_rejected(self, broker, cipher):
         with pytest.raises(InvalidVaultUser):
-            await broker.register("team-bot", cipher.encrypt(CREDS), Owner(sub="x"))
+            await broker.register(
+                "team-bot", cipher.encrypt(CREDS), Owner(sub="", preferred_username="x")
+            )
 
     async def test_rate_limited_per_caller(self, broker, cipher, sso):
         sso.login.side_effect = SALoginFailed()
@@ -371,7 +377,7 @@ class TestGetToken:
     async def test_old_key_ciphertext_reencrypted(self, vault, sso):
         old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
         old_ct = CredentialCipher(old).encrypt(CREDS)
-        vault.write("alice", ServiceAccountRecord("team-bot", old_ct))
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", old_ct))
         broker = CredentialBroker(
             store=vault,
             cipher=CredentialCipher(new, previous_key=old),
@@ -382,7 +388,7 @@ class TestGetToken:
             refresh_skew_seconds=60,
         )
         await broker.get_token(ALICE, "team-bot")
-        new_ct = vault.read("alice", "team-bot").ciphertext
+        new_ct = vault.read("alice-sub", "team-bot").ciphertext
         assert new_ct != old_ct
         assert CredentialCipher(new).decrypt(new_ct).credentials == CREDS
 
@@ -522,7 +528,7 @@ class TestIdentitySettings:
     def test_vault_defaults(self):
         s = self._load()
         assert s.vault_backend == "local"
-        assert s.vault_config.prefix == "sales-agent/sa"
+        assert s.vault_config.prefix == "_/sales-agent/sa"
         assert s.vault_config.mount == "secret"
 
     def test_vault_prefix_with_org_and_override(self):
@@ -585,44 +591,44 @@ class TestReencryptAll:
         vault.write("alice", ServiceAccountRecord("b", "y"))
         assert vault.users() == ["alice", "bob"]
 
+    def _rec(self, key, sa):
+        """A stored record encrypted with ``key``."""
+        return ServiceAccountRecord(sa, CredentialCipher(key).encrypt(CREDS))
+
     def test_moves_old_files_and_skips_current_ones(self, vault, sso):
-        old_ct = CredentialCipher(self.OLD).encrypt(CREDS)
-        new_ct = CredentialCipher(self.NEW).encrypt(CREDS)
-        vault.write("alice", ServiceAccountRecord("team-bot", old_ct))
-        vault.write("bob", ServiceAccountRecord("team-bot", old_ct))
-        vault.write("bob", ServiceAccountRecord("other-bot", new_ct))
+        vault.write("alice-sub", self._rec(self.OLD, "team-bot"))
+        vault.write("bob-sub", self._rec(self.OLD, "team-bot"))
+        current = self._rec(self.NEW, "other-bot")
+        vault.write("bob-sub", current)
 
         assert self._broker(vault, sso).reencrypt_all() == 2
 
         new_only = CredentialCipher(self.NEW)
-        for user, sa in [("alice", "team-bot"), ("bob", "team-bot")]:
-            assert (
-                new_only.decrypt(vault.read(user, sa).ciphertext).credentials == CREDS
-            )
-        assert vault.read("bob", "other-bot").ciphertext == new_ct  # untouched
+        for user in ("alice-sub", "bob-sub"):
+            stored = vault.read(user, "team-bot")
+            assert new_only.decrypt(stored.ciphertext).credentials == CREDS
+        assert vault.read("bob-sub", "other-bot").ciphertext == current.ciphertext
         sso.login.assert_not_called()  # local only
 
     def test_second_run_does_nothing(self, vault, sso):
-        old_ct = CredentialCipher(self.OLD).encrypt(CREDS)
-        vault.write("alice", ServiceAccountRecord("team-bot", old_ct))
+        vault.write("alice-sub", self._rec(self.OLD, "team-bot"))
         broker = self._broker(vault, sso)
         assert broker.reencrypt_all() == 1
         assert broker.reencrypt_all() == 0
 
     def test_bad_file_is_skipped(self, vault, sso):
-        old_ct = CredentialCipher(self.OLD).encrypt(CREDS)
-        vault.write("alice", ServiceAccountRecord("broken", "not-a-token"))
-        vault.write("alice", ServiceAccountRecord("team-bot", old_ct))
+        vault.write("alice-sub", ServiceAccountRecord("broken", "not-a-token"))
+        vault.write("alice-sub", self._rec(self.OLD, "team-bot"))
         assert self._broker(vault, sso).reencrypt_all() == 1
 
     def test_other_agents_are_untouched(self, tmp_path, vault, sso):
-        old_ct = CredentialCipher(self.OLD).encrypt(CREDS)
+        record = self._rec(self.OLD, "team-bot")
         other = LocalVault(tmp_path, VAULT_TOKEN, AgentNamespace(agent="hr-agent"))
-        other.write("alice", ServiceAccountRecord("team-bot", old_ct))
-        vault.write("alice", ServiceAccountRecord("team-bot", old_ct))
+        other.write("alice-sub", record)
+        vault.write("alice-sub", record)
 
         assert self._broker(vault, sso).reencrypt_all() == 1
-        assert other.read("alice", "team-bot").ciphertext == old_ct
+        assert other.read("alice-sub", "team-bot").ciphertext == record.ciphertext
 
 
 class TestReencryptOnStartup:
@@ -928,7 +934,7 @@ class TestCoverageEdges:
     def test_cipher_rejects_malformed_payload(self):
         key = Fernet.generate_key()
         ciphertext = Fernet(key).encrypt(b"not json").decode()
-        with pytest.raises(CredentialDecryptionFailed, match="Malformed"):
+        with pytest.raises(CredentialDecryptionFailed):
             CredentialCipher(key.decode()).decrypt(ciphertext)
 
     def test_vault_initialize_requires_token(self, tmp_path):
@@ -1146,3 +1152,114 @@ class TestStoreSelection:
 
         store = IdentityContainer._store(self._settings(tmp_path, "hashicorp"))
         assert isinstance(store, HashiCorpVaultStore)
+
+
+# ── Review fixes ─────────────────────────────────────────────────────────────
+
+
+class TestSubFolders:
+    """Each owner's folder is their permanent ID (sub), not their username."""
+
+    async def test_reused_username_cannot_see_or_use(self, broker, cipher):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        new_alice = Owner(sub="new-sub", preferred_username="alice")  # same username
+        assert broker.list_usable(new_alice) == []
+        with pytest.raises(ServiceAccountForbidden):
+            broker.ensure_can_use("team-bot", new_alice)
+        with pytest.raises(SALoginFailed) as exc:
+            await broker.get_token(new_alice, "team-bot")
+        assert "alice" not in str(exc.value)  # generic message, no username
+
+    async def test_renamed_user_keeps_their_service_accounts(self, broker, cipher):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        renamed = Owner(sub=ALICE.sub, preferred_username="alice.smith")
+        assert [r.sa_name for r in broker.list_usable(renamed)] == ["team-bot"]
+
+    @pytest.mark.parametrize(
+        "sub", ["3f2a9c1e-7d4b-4a77-b0aa-1c2d3e4f5a6b", "auth0|1234", "Mixed-Case-ID"]
+    )
+    def test_real_world_subs_are_path_safe(self, vault, sub):
+        vault.write(sub, ServiceAccountRecord("team-bot", "x"))
+        assert vault.read(sub, "team-bot").ciphertext == "x"
+
+    @pytest.mark.parametrize("sub", ["", "..", "a/b", ".hidden"])
+    def test_unsafe_subs_rejected(self, vault, sub):
+        with pytest.raises(InvalidVaultUser):
+            vault.read(sub, "team-bot")
+
+
+class TestAtomicCreate:
+    def test_local_create_only_if_absent(self, vault, tmp_path):
+        assert vault.create("alice", ServiceAccountRecord("team-bot", "a")) is True
+        assert vault.create("alice", ServiceAccountRecord("team-bot", "b")) is False
+        assert vault.read("alice", "team-bot").ciphertext == "a"  # not overwritten
+        leftovers = list((tmp_path / "aurora" / "agent" / "alice").glob("*.tmp"))
+        assert leftovers == []
+
+    async def test_concurrent_registration_is_409(self, broker, cipher):
+        with (
+            patch.object(broker._store, "create", return_value=False),
+            pytest.raises(ServiceAccountExists),
+        ):
+            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+
+
+class TestCorruptedRecords:
+    def test_local_read_corrupted_is_503(self, vault, tmp_path):
+        folder = tmp_path / "aurora" / "agent" / "alice"
+        folder.mkdir(parents=True)
+        (folder / "team-bot.json").write_text("{not json")
+        with pytest.raises(StoredRecordInvalid) as exc:
+            vault.read("alice", "team-bot")
+        assert exc.value.status_code == 503
+
+    def test_local_list_skips_corrupted(self, vault, tmp_path):
+        vault.write("alice", ServiceAccountRecord("good-bot", "x"))
+        (tmp_path / "aurora" / "agent" / "alice" / "bad-bot.json").write_text("[]")
+        assert [r.sa_name for r in vault.records("alice")] == ["good-bot"]
+
+
+class TestStorageNamespace:
+    def test_storage_parts(self):
+        assert AgentNamespace("Sales-Agent", "ACME").storage_parts == (
+            "acme",
+            "sales-agent",
+        )
+        assert AgentNamespace("sales-agent").storage_parts == ("_", "sales-agent")
+
+    def test_no_org_and_org_agent_never_overlap(self, tmp_path):
+        LocalVault.initialize(tmp_path, VAULT_TOKEN)
+        solo = LocalVault(tmp_path, VAULT_TOKEN, AgentNamespace(agent="acme"))
+        nested = LocalVault(
+            tmp_path, VAULT_TOKEN, AgentNamespace(agent="foo", org="acme")
+        )
+        solo.write("foo", ServiceAccountRecord("team-bot", "solo"))
+        assert nested.users() == []
+
+
+class TestSSOAlwaysVerifiesTLS:
+    async def test_token_and_discovery_calls_verify_tls(self):
+        import httpx
+
+        from deep_agent.temporal.identity.sso import SSOClient
+
+        seen = []
+        real = httpx.AsyncClient
+
+        def factory(**kwargs):
+            seen.append(kwargs.get("verify"))
+
+            def handler(request):
+                if request.method == "GET":
+                    return httpx.Response(
+                        200, json={"token_endpoint": "https://idp/token"}
+                    )
+                return httpx.Response(200, json={"access_token": "at"})
+
+            return real(transport=httpx.MockTransport(handler))
+
+        with patch(
+            "deep_agent.temporal.identity.sso.httpx.AsyncClient", side_effect=factory
+        ):
+            await SSOClient("https://idp", "agent").login(CREDS)
+        assert seen == [True, True]

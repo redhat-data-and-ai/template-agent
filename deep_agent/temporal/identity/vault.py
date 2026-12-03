@@ -1,12 +1,14 @@
 """Per-user store for SA ciphertext.
 
 ``LocalVault`` is a token-protected folder; implement ``SecretStore`` to swap
-in a real Vault. Layout (org folder only when set)::
+in a real Vault. Layout (``_`` in place of the org when there is none)::
 
     <root>/.token.sha256
-    <root>/[<org>/]<agent>/<preferred_username>/<sa_name>.json
+    <root>/<org|_>/<agent>/<owner sub>/<sa_name>.json
 
-Users only see their own folder. Two users sharing an SA each have an entry.
+The folder is the owner's permanent ID (``sub``), so a renamed or reused
+username never reaches someone else's entries. Two users sharing an SA each
+have their own entry.
 """
 
 from __future__ import annotations
@@ -16,10 +18,14 @@ import hmac
 import json
 import os
 import re
+import secrets
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+import structlog
+
 from deep_agent.temporal.identity.constants import (
+    NO_ORG_DIR,
     SA_NAME_PATTERN,
     VAULT_DIR_MODE,
     VAULT_FILE_MODE,
@@ -31,8 +37,11 @@ from deep_agent.temporal.identity.entities import AgentNamespace, ServiceAccount
 from deep_agent.temporal.identity.errors import (
     InvalidServiceAccountName,
     InvalidVaultUser,
+    StoredRecordInvalid,
     VaultAccessDenied,
 )
+
+logger = structlog.get_logger()
 
 _SA_NAME_RE = re.compile(SA_NAME_PATTERN)
 _USER_RE = re.compile(VAULT_USER_PATTERN)
@@ -64,6 +73,10 @@ class SecretStore(ABC):
         """Create or replace a record."""
 
     @abstractmethod
+    def create(self, user: str, record: ServiceAccountRecord) -> bool:
+        """Write only if absent, atomically. ``False`` if it already exists."""
+
+    @abstractmethod
     def delete(self, user: str, sa_name: str) -> bool:
         """Delete a record. ``True`` if it existed."""
 
@@ -83,9 +96,10 @@ class LocalVault(SecretStore):
         """Bind to the agent's folder."""
         self._root = root
         self._token = token
-        self._agent_dir = root.joinpath(
-            *(validate_user(p) for p in namespace.path_parts)
-        )
+        org, agent = namespace.storage_parts
+        if org != NO_ORG_DIR:
+            validate_user(org)
+        self._agent_dir = root / org / validate_user(agent)
 
     @classmethod
     def initialize(cls, root: Path, token: str) -> None:
@@ -105,18 +119,26 @@ class LocalVault(SecretStore):
         path = self._path(user, sa_name)
         if not path.exists():
             return None
-        return ServiceAccountRecord.from_dict(sa_name, json.loads(path.read_text()))
+        return _parse(path, sa_name)
 
     def write(self, user: str, record: ServiceAccountRecord) -> None:
-        """Write atomically, owner-only permissions."""
+        """Create or replace atomically, owner-only permissions."""
         self._authorize()
         path = self._path(user, record.sa_name)
-        path.parent.mkdir(mode=VAULT_DIR_MODE, parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, VAULT_FILE_MODE)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(record.to_dict(), fh)
-        tmp.replace(path)
+        self._write_tmp(path, record).replace(path)
+
+    def create(self, user: str, record: ServiceAccountRecord) -> bool:
+        """Write only if absent: hard-link the temp file, which fails if it exists."""
+        self._authorize()
+        path = self._path(user, record.sa_name)
+        tmp = self._write_tmp(path, record)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+        return True
 
     def delete(self, user: str, sa_name: str) -> bool:
         """Delete one record."""
@@ -133,10 +155,13 @@ class LocalVault(SecretStore):
         user_dir = self._user_dir(user)
         if not user_dir.exists():
             return []
-        return [
-            ServiceAccountRecord.from_dict(p.stem, json.loads(p.read_text()))
-            for p in sorted(user_dir.glob(f"*{VAULT_RECORD_SUFFIX}"))
-        ]
+        records = []
+        for path in sorted(user_dir.glob(f"*{VAULT_RECORD_SUFFIX}")):
+            try:
+                records.append(_parse(path, path.stem))
+            except StoredRecordInvalid:
+                logger.warning("sa_record_invalid", user=user, sa_name=path.stem)
+        return records
 
     def users(self) -> list[str]:
         """User folders under this agent."""
@@ -154,6 +179,16 @@ class LocalVault(SecretStore):
         if not hmac.compare_digest(hash_file.read_text().strip(), _sha256(self._token)):
             raise VaultAccessDenied()
 
+    @staticmethod
+    def _write_tmp(path: Path, record: ServiceAccountRecord) -> Path:
+        """Write to a unique temp file next to ``path`` (owner-only)."""
+        path.parent.mkdir(mode=VAULT_DIR_MODE, parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, VAULT_FILE_MODE)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(record.to_dict(), fh)
+        return tmp
+
     def _user_dir(self, user: str) -> Path:
         return self._agent_dir / validate_user(user)
 
@@ -161,6 +196,14 @@ class LocalVault(SecretStore):
         return (
             self._user_dir(user) / f"{validate_sa_name(sa_name)}{VAULT_RECORD_SUFFIX}"
         )
+
+
+def _parse(path: Path, sa_name: str) -> ServiceAccountRecord:
+    """Load one record file; a corrupted file is a clear error, not a crash."""
+    try:
+        return ServiceAccountRecord.from_dict(sa_name, json.loads(path.read_text()))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise StoredRecordInvalid() from None
 
 
 def _sha256(value: str) -> str:

@@ -53,7 +53,6 @@ class IdentityContainer:
     def broker(self) -> CredentialBroker:
         """Credential broker."""
         from deep_agent.src.ldap.service import is_service_account
-        from deep_agent.temporal.config import temporal_config
 
         s = self.settings
         return CredentialBroker(
@@ -64,7 +63,6 @@ class IdentityContainer:
                 s.sso_client_id,
                 s.sso_client_secret,
                 token_url=s.sso_token_url,
-                verify_ssl=temporal_config.ssl_verify,
             ),
             verifier=ServiceAccountVerifier(ldap_lookup=is_service_account),
             claims_decoder=_decode_claims,

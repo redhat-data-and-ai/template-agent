@@ -35,7 +35,7 @@ from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 logger = structlog.get_logger()
 
 ClaimsDecoder = Callable[[str], dict[str, Any]]
-CacheKey = tuple[str, str]  # (vault_user, sa_name)
+CacheKey = tuple[str, str]  # (owner sub, sa_name)
 
 
 class SlidingWindowRateLimiter:
@@ -94,7 +94,8 @@ class CredentialBroker:
             raise ServiceAccountExists()
         await self._test_and_verify(sa_name, ciphertext, caller)
         record = ServiceAccountRecord(sa_name=sa_name, ciphertext=ciphertext)
-        self._store.write(caller.vault_user, record)
+        if not self._store.create(caller.vault_user, record):
+            raise ServiceAccountExists()  # registered concurrently
         logger.info("sa_registered", sa_name=sa_name, user=caller.vault_user)
         return record
 
@@ -153,9 +154,8 @@ class CredentialBroker:
     async def _fresh_login(self, owner: Owner, sa_name: str) -> TokenBundle:
         record = self._store.read(owner.vault_user, sa_name)
         if record is None:
-            raise SALoginFailed(
-                f"Service account '{sa_name}' is not registered for '{owner.vault_user}'"
-            )
+            logger.warning("sa_not_registered", sa_name=sa_name, user=owner.vault_user)
+            raise SALoginFailed("Service account is not registered")
         decrypted = self._cipher.decrypt(record.ciphertext)
         bundle = await self._sso.login(decrypted.credentials)
         # Re-check on every fresh login; refreshes skip it.
@@ -235,4 +235,4 @@ class CredentialBroker:
 
 
 def _key(owner: Owner, sa_name: str) -> CacheKey:
-    return (owner.vault_user, sa_name)
+    return (owner.sub, sa_name)

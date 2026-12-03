@@ -1,8 +1,8 @@
 """HashiCorp Vault (KV v2) implementation of ``SecretStore``.
 
-Layout (``prefix`` defaults to ``[<org>/]<agent>/sa``)::
+Layout (``prefix`` defaults to ``<org|_>/<agent>/sa``)::
 
-    <mount>/data/<prefix>/<preferred_username>/<sa_name>   →  {"ciphertext": "..."}
+    <mount>/data/<prefix>/<owner sub>/<sa_name>   →  {"ciphertext": "..."}
 
 The pod authenticates as itself (static token or Kubernetes auth); the user
 only decides which folder is used, exactly as with ``LocalVault``.
@@ -24,7 +24,7 @@ from deep_agent.temporal.identity.constants import (
     VAULT_TOKEN_RENEW_SKEW_SECONDS,
 )
 from deep_agent.temporal.identity.entities import ServiceAccountRecord
-from deep_agent.temporal.identity.errors import VaultAccessDenied
+from deep_agent.temporal.identity.errors import StoredRecordInvalid, VaultAccessDenied
 from deep_agent.temporal.identity.vault import (
     SecretStore,
     validate_sa_name,
@@ -33,6 +33,7 @@ from deep_agent.temporal.identity.vault import (
 
 logger = structlog.get_logger()
 
+_CAS_MISMATCH = 400  # check-and-set failed: the key already exists
 _NOT_FOUND = 404
 _FORBIDDEN = 403
 
@@ -78,8 +79,10 @@ class HashiCorpVaultStore(SecretStore):
         resp = self._request("GET", self._data_path(user, sa_name))
         if resp.status_code == _NOT_FOUND:
             return None
-        data = resp.json()["data"]["data"]
-        return ServiceAccountRecord.from_dict(sa_name, data)
+        try:
+            return ServiceAccountRecord.from_dict(sa_name, resp.json()["data"]["data"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise StoredRecordInvalid() from None
 
     def write(self, user: str, record: ServiceAccountRecord) -> None:
         """Create or replace a record (a new KV version)."""
@@ -89,9 +92,20 @@ class HashiCorpVaultStore(SecretStore):
             json={"data": record.to_dict()},
         )
 
+    def create(self, user: str, record: ServiceAccountRecord) -> bool:
+        """Write only if absent (KV v2 check-and-set ``cas: 0``)."""
+        resp = self._request(
+            "POST",
+            self._data_path(user, record.sa_name),
+            json={"options": {"cas": 0}, "data": record.to_dict()},
+            allow=(_CAS_MISMATCH,),
+        )
+        return bool(resp.status_code != _CAS_MISMATCH)
+
     def delete(self, user: str, sa_name: str) -> bool:
         """Delete a record and all its versions."""
-        if self.read(user, sa_name) is None:
+        resp = self._request("GET", self._data_path(user, sa_name))
+        if resp.status_code == _NOT_FOUND:
             return False
         self._request("DELETE", self._metadata_path(user, sa_name))
         return True
@@ -103,8 +117,16 @@ class HashiCorpVaultStore(SecretStore):
             for k in self._list(self._metadata_dir(validate_user(user)))
             if not k.endswith("/")
         ]
-        found = (self.read(user, name) for name in sorted(names))
-        return [record for record in found if record is not None]
+        records = []
+        for name in sorted(names):
+            try:
+                record = self.read(user, name)
+            except StoredRecordInvalid:
+                logger.warning("sa_record_invalid", user=user, sa_name=name)
+                continue
+            if record is not None:
+                records.append(record)
+        return records
 
     def users(self) -> list[str]:
         """Every user folder under this agent."""
@@ -133,11 +155,16 @@ class HashiCorpVaultStore(SecretStore):
         resp = self._request("LIST", path)
         if resp.status_code == _NOT_FOUND:
             return []
-        keys: list[str] = resp.json()["data"]["keys"]
-        return keys
+        try:
+            keys = resp.json()["data"]["keys"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise StoredRecordInvalid() from None
+        return [str(k) for k in keys]
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        """Authenticated call; one re-login on 403. 404 is returned, not raised."""
+    def _request(
+        self, method: str, path: str, allow: tuple[int, ...] = (), **kwargs: Any
+    ) -> httpx.Response:
+        """Authenticated call; one re-login on 403. 404 and ``allow`` are returned."""
         for attempt in range(2):
             try:
                 resp = self._http.request(
@@ -149,7 +176,7 @@ class HashiCorpVaultStore(SecretStore):
             if resp.status_code == _FORBIDDEN and attempt == 0 and self._cfg.k8s_role:
                 self._token_expires_at = 0.0  # token revoked or expired → log in again
                 continue
-            if resp.status_code == _NOT_FOUND or resp.is_success:
+            if resp.status_code in (_NOT_FOUND, *allow) or resp.is_success:
                 return resp
             logger.error("vault_request_failed", method=method, status=resp.status_code)
             raise VaultAccessDenied()

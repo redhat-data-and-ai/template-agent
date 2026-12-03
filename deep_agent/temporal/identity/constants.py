@@ -45,7 +45,12 @@ VAULT_FILE_MODE = 0o600
 VAULT_DIR_MODE = 0o700
 SA_NAME_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,62}$"
 # Per-user vault folder. Must start alphanumeric, so "." and ".." are rejected.
-VAULT_USER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$"
+# Per-owner vault folder: the user's ``sub``. Path-safe (no "/" or leading "."),
+# but allows characters real providers use (UUIDs, "auth0|123", ...).
+VAULT_USER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@|:+-]{0,254}$"
+# Storage folder used in place of the org when the agent has none. Can never be
+# an org name (must start alphanumeric), so "acme" and "acme/foo" never overlap.
+NO_ORG_DIR = "_"
 
 # ── LDAP roles ───────────────────────────────────────────────────────────────
 ROLE_DENIED = "denied"

@@ -37,10 +37,10 @@ class InvalidServiceAccountName(IdentityError):
 
 
 class InvalidVaultUser(IdentityError):
-    """``preferred_username`` is missing or not path-safe."""
+    """The user's ``sub`` is missing or not path-safe."""
 
     status_code = HTTPStatus.BAD_REQUEST
-    default_message = "Token has no usable preferred_username"
+    default_message = "Token has no usable subject (sub)"
 
 
 class ServiceAccountForbidden(IdentityError):
@@ -122,3 +122,10 @@ class SchedulingDisabled(IdentityError):
 
     status_code = HTTPStatus.SERVICE_UNAVAILABLE
     default_message = "Scheduled runs are disabled: invalid configuration"
+
+
+class StoredRecordInvalid(IdentityError):
+    """A stored service account entry is corrupted or unreadable."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    default_message = "Stored service account data is invalid"

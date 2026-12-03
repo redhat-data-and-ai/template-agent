@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from deep_agent.temporal.identity.constants import NO_ORG_DIR
+
 
 @dataclass(frozen=True)
 class AgentNamespace:
@@ -19,6 +21,11 @@ class AgentNamespace:
     def path_parts(self) -> tuple[str, ...]:
         """``(org, agent)``, or ``(agent,)`` when there is no org."""
         return (self.org, self.agent) if self.org else (self.agent,)
+
+    @property
+    def storage_parts(self) -> tuple[str, str]:
+        """Lowercase ``(org, agent)`` for storage paths; ``_`` stands in for no org."""
+        return (self.org.lower() or NO_ORG_DIR, self.agent.lower())
 
 
 @dataclass(frozen=True)
@@ -46,8 +53,8 @@ class Owner:
 
     @property
     def vault_user(self) -> str:
-        """This user's vault folder name."""
-        return self.preferred_username
+        """This user's vault folder: their permanent ID (``sub``)."""
+        return self.sub.strip()
 
     @property
     def ldap_uid(self) -> str:
@@ -114,7 +121,7 @@ class TokenBundle:
 
 @dataclass(frozen=True)
 class ServiceAccountRecord:
-    """One vault entry. The folder it lives in identifies the owner."""
+    """One vault entry. Its folder is the owner's ``sub``; it holds ciphertext only."""
 
     sa_name: str
     ciphertext: str = field(repr=False)

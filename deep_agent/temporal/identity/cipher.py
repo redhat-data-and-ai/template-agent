@@ -49,9 +49,8 @@ class CredentialCipher:
             except InvalidToken:
                 continue
             try:
-                return Decrypted(SACredentials.from_json(plaintext), is_previous)
-            except (ValueError, KeyError) as exc:
-                raise CredentialDecryptionFailed(
-                    "Malformed credential payload"
-                ) from exc
+                credentials = SACredentials.from_json(plaintext)
+            except (ValueError, KeyError, TypeError):
+                raise CredentialDecryptionFailed() from None
+            return Decrypted(credentials, is_previous)
         raise CredentialDecryptionFailed()
