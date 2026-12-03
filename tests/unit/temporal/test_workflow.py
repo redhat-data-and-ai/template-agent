@@ -387,3 +387,80 @@ class TestBlueprintWorkflowHeadlessRun:
         )
         call = next(c[1] for c in self.calls if c[0] is self._run_activity)
         assert call.approve_policy == {"mode": "none"}
+
+
+class TestHeadlessActivityFailure:
+    """A raised headless activity must still mark its thread failed."""
+
+    @pytest.fixture(autouse=True)
+    def _patch_workflow(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.activities import (
+            run_agent_headless,
+            update_thread_status,
+        )
+
+        self.status_calls: list = []
+
+        class WrappedActivityError(Exception):
+            """Stands in for temporalio's ActivityError (cause = app error)."""
+
+            def __init__(self, cause):
+                super().__init__("activity failed")
+                self.cause = cause
+
+        async def side_effect(activity_fn, arg, **kwargs):
+            if activity_fn is run_agent_headless:
+                raise WrappedActivityError(
+                    ApplicationError(
+                        "Agent call failed: HTTP 403",
+                        {"thread_id": "t-failed"},
+                        non_retryable=True,
+                    )
+                )
+            if activity_fn is update_thread_status:
+                self.status_calls.append((arg.thread_id, arg.workflow_status))
+                return None
+            raise AssertionError(activity_fn)
+
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.defn = lambda cls: cls
+            mock_wf.run = lambda fn: fn
+            mock_wf.signal = lambda fn: fn
+            mock_wf.query = lambda fn: fn
+            mock_wf.patched = lambda _patch_id: True
+            mock_wf.execute_activity = AsyncMock(side_effect=side_effect)
+            yield
+
+    async def test_thread_marked_failed_from_error_details(self):
+        result = await BlueprintWorkflow().run({"name": "wf", "prompt": "hi"})
+        assert result.current_step == "failed"
+        assert self.status_calls == [("t-failed", "failed")]
+
+
+class TestThreadIdFromFailure:
+    def test_walks_cause_chain(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        inner = ApplicationError("x", {"thread_id": "t1"})
+        outer = Exception("wrapped")
+        outer.cause = inner  # type: ignore[attr-defined]
+        assert _thread_id_from_failure(outer) == "t1"
+
+    def test_uses_dunder_cause_and_handles_missing(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        try:
+            try:
+                raise ApplicationError("x", {"thread_id": "t2"})
+            except ApplicationError as app:
+                raise RuntimeError("outer") from app
+        except RuntimeError as exc:
+            assert _thread_id_from_failure(exc) == "t2"
+        assert _thread_id_from_failure(RuntimeError("plain")) == ""
+        assert _thread_id_from_failure(ApplicationError("x", "not-a-dict")) == ""

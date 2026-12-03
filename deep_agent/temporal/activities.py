@@ -289,18 +289,26 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         timeout_s=call.timeout,
     )
     resume_from = _resume_point(list(info.heartbeat_details or []))
+    # Last thread seen, so a failure can tell the workflow which thread to
+    # mark failed (it only learns the thread_id from a returned response).
+    seen = {"thread_id": resume_from[0] if resume_from else ""}
+
+    def _heartbeat(thread_id: str, run_id: str) -> None:
+        seen["thread_id"] = thread_id
+        activity.heartbeat(thread_id, run_id)
 
     async with LoopbackClient(tokens) as client:
         runner = HeadlessRunner(
             client,
             poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS,
-            heartbeat=lambda thread_id, run_id: activity.heartbeat(thread_id, run_id),
+            heartbeat=_heartbeat,
         )
         try:
             result = await runner.run(req, resume_from=resume_from)
         except LoopbackError as exc:
             raise ApplicationError(
                 f"Agent call failed: {exc}",
+                {"thread_id": seen["thread_id"]},
                 non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
             ) from exc
 

@@ -140,3 +140,45 @@ class TestRunAgentHeadless:
         with pytest.raises(ApplicationError) as exc:
             await run_agent_headless(AgentCall(agent="a", message="hi"))
         assert exc.value.non_retryable is (not retryable)
+
+
+class TestFailureCarriesThreadId:
+    @pytest.fixture(autouse=True)
+    def _patch(self):
+        self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[])
+        with (
+            patch("deep_agent.temporal.activities.activity") as act,
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=MagicMock(enabled=False),
+            ),
+            patch("deep_agent.headless.runner.HeadlessRunner") as runner_cls,
+            patch("deep_agent.headless.client.LoopbackClient") as client_cls,
+        ):
+            act.info.return_value = self.info
+            client_cls.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
+            client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            self.runner_cls = runner_cls
+            yield
+
+    def _runner_failing_after_heartbeat(self, thread_id: str | None):
+        async def run(req, resume_from=None):
+            if thread_id:
+                self.runner_cls.call_args.kwargs["heartbeat"](thread_id, "r1")
+            raise LoopbackError(403, "denied")
+
+        self.runner_cls.return_value.run = run
+
+    async def test_error_details_include_thread_seen_in_heartbeat(self):
+        self._runner_failing_after_heartbeat("t-live")
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.details == ({"thread_id": "t-live"},)
+        assert exc.value.non_retryable
+
+    async def test_error_details_fall_back_to_resume_point(self):
+        self.info.heartbeat_details = ["t-prev", "r0"]
+        self._runner_failing_after_heartbeat(None)
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.details == ({"thread_id": "t-prev"},)

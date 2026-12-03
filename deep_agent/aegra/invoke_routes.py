@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -53,6 +53,13 @@ logger = get_python_logger()
 router = APIRouter(tags=["headless"])
 
 _background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _spawn(coro: Coroutine[Any, Any, None]) -> None:
+    """Run ``coro`` in the background, keeping a reference until it ends."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 class InvokeBody(BaseModel):
@@ -206,9 +213,7 @@ def _start_background(
         finally:
             await client.aclose()
 
-    task = asyncio.create_task(_drive())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    _spawn(_drive())
     return JSONResponse(
         {
             "thread_id": thread_id,
@@ -229,9 +234,14 @@ async def _stream(
     run_id: str,
 ) -> AsyncIterator[bytes]:
     deadline = time.monotonic() + req.timeout_s
+    events = runner.drive(req, thread_id, run_id)
+    current = run_id
+    finished = False
+    reason = "client_disconnected"
     try:
-        async for event in runner.drive(req, thread_id, run_id):
+        async for event in events:
             if event.kind == "run_started":
+                current = event.run_id
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     continue
@@ -254,8 +264,40 @@ async def _stream(
                     },
                 )
             elif event.kind == "finished" and event.result:
+                finished = True
                 yield _sse("headless", {"type": "finished", **event.result.as_dict()})
     except LoopbackError as exc:
+        reason = "stream_error"
         yield _sse("error", {"detail": f"Agent run failed: {exc.detail}"})
+    finally:
+        if finished:
+            await client.aclose()
+        else:
+            # The caller is gone (or the stream broke) before the runner
+            # finished: stop the run and say why, instead of leaving it
+            # running or paused with no status. Runs as a task because a
+            # disconnect cancels this generator.
+            _spawn(_abandon(events, client, thread_id, current, reason))
+
+
+async def _abandon(
+    events: AsyncIterator[Any],
+    client: LoopbackClient,
+    thread_id: str,
+    run_id: str,
+    reason: str,
+) -> None:
+    """Cancel an unfinished sync run and record why it stopped."""
+    try:
+        aclose = getattr(events, "aclose", None)
+        if aclose is not None:
+            await aclose()
+        await client.cancel_run(thread_id, run_id)
+        await client.patch_thread_metadata(
+            thread_id, {"headless_status": f"cancelled:{reason}"}
+        )
+        logger.info("headless_run_abandoned", thread_id=thread_id, reason=reason)
+    except Exception:
+        logger.warning("headless_abandon_failed", thread_id=thread_id, exc_info=True)
     finally:
         await client.aclose()

@@ -47,6 +47,24 @@ _HEADLESS_TIMEOUT_BUFFER_S = 120
 _HEADLESS_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
 
 
+def _thread_id_from_failure(exc: BaseException) -> str:
+    """Return the thread_id a failed headless activity attached to its error.
+
+    ``run_agent_headless`` raises ``ApplicationError(msg, {"thread_id": ...})``;
+    Temporal wraps it in an ``ActivityError`` whose ``cause`` carries the
+    details, so walk the cause chain.
+    """
+    current: BaseException | None = exc
+    for _ in range(5):
+        if current is None:
+            break
+        for detail in getattr(current, "details", None) or ():
+            if isinstance(detail, dict) and detail.get("thread_id"):
+                return str(detail["thread_id"])
+        current = getattr(current, "cause", None) or current.__cause__
+    return ""
+
+
 @workflow.defn
 class BlueprintWorkflow:
     """Single generic workflow that interprets a blueprint config dict."""
@@ -186,6 +204,8 @@ class BlueprintWorkflow:
         try:
             return await self._invoke_agent_inner(call, retry)
         except Exception as exc:
+            if not self._last_thread_id:
+                self._last_thread_id = _thread_id_from_failure(exc)
             if self._last_thread_id:
                 await self._update_status(self._last_thread_id, "failed")
             return StepResponse(
