@@ -26,27 +26,62 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.host == ""
 
-    def test_namespace_default(self):
+    def test_namespace_derived_from_org_agent(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_NAMESPACE", None)
+            os.environ.pop("AIF_AGENT_ORG", None)
+            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "default"
+            assert cfg.namespace == "-local-agent"
 
-    def test_namespace_from_env(self):
-        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "my-ns"}, clear=False):
+    def test_namespace_from_env_vars(self):
+        with patch.dict(
+            os.environ,
+            {"AIF_AGENT_ORG": "acme", "AIF_AGENT_NAME": "sales-agent"},
+            clear=False,
+        ):
+            os.environ.pop("TEMPORAL_NAMESPACE", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "my-ns"
+            assert cfg.namespace == "acme-sales-agent"
 
-    def test_task_queue_default(self):
+    def test_namespace_explicit_override(self):
+        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "custom-ns"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.namespace == "custom-ns"
+
+    def test_task_queue_defaults_to_namespace(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            os.environ.pop("TEMPORAL_NAMESPACE", None)
+            os.environ.pop("AIF_AGENT_ORG", None)
+            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "aif-workflows"
+            assert cfg.task_queue == "-local-agent"
 
     def test_task_queue_from_env(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.task_queue == "custom-q"
+
+    def test_agent_name_from_env(self):
+        with patch.dict(os.environ, {"AIF_AGENT_NAME": "my-agent"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "my-agent"
+
+    def test_agent_name_fallback(self):
+        with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "dep-agent"}, clear=False):
+            os.environ.pop("AIF_AGENT_NAME", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "dep-agent"
+
+    def test_agent_org_from_env(self):
+        with patch.dict(os.environ, {"AIF_AGENT_ORG": "globex"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_org == "globex"
 
     def test_enabled_true_when_host_set(self):
         with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
