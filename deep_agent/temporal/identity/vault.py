@@ -65,6 +65,16 @@ def validate_user(user: str) -> str:
     return user
 
 
+def is_valid_sa_name(sa_name: str) -> bool:
+    """Whether a stored key is a name this app could have written."""
+    return bool(_SA_NAME_RE.fullmatch(sa_name or ""))
+
+
+def is_valid_user(user: str) -> bool:
+    """Whether a stored folder is a user this app could have written."""
+    return bool(_USER_RE.fullmatch(user or ""))
+
+
 class SecretStore(ABC):
     """Per-user SA ciphertext store."""
 
@@ -130,10 +140,7 @@ class LocalVault(SecretStore):
     def read(self, user: str, sa_name: str) -> ServiceAccountRecord | None:
         """Read one record."""
         self._authorize()
-        path = self._path(user, sa_name)
-        if not path.exists():
-            return None
-        return _parse(path, sa_name)
+        return _parse(self._path(user, sa_name), sa_name)
 
     def write(self, user: str, record: ServiceAccountRecord) -> None:
         """Create or replace atomically, owner-only permissions."""
@@ -163,12 +170,10 @@ class LocalVault(SecretStore):
         if not path.parent.exists():
             return False  # no folder → nothing to replace (and don't create one)
         with self._user_lock(user):
-            if not path.exists():
+            current = _parse(path, record.sa_name)
+            if current is None:
                 return False
-            if (
-                expected is not None
-                and _parse(path, record.sa_name).ciphertext != expected
-            ):
+            if expected is not None and current.ciphertext != expected:
                 return False  # changed since it was read: keep the newer entry
             self._write_tmp(path, record).replace(path)
         return True
@@ -180,9 +185,10 @@ class LocalVault(SecretStore):
         if not path.parent.exists():
             return False
         with self._user_lock(user):
-            if not path.exists():
+            try:
+                path.unlink()
+            except FileNotFoundError:
                 return False
-            path.unlink()
         return True
 
     def records(self, user: str) -> list[ServiceAccountRecord]:
@@ -194,9 +200,12 @@ class LocalVault(SecretStore):
         records = []
         for path in sorted(user_dir.glob(f"*{VAULT_RECORD_SUFFIX}")):
             try:
-                records.append(_parse(path, path.stem))
-            except StoredRecordInvalid:
-                logger.warning("sa_record_invalid", user=user, sa_name=path.stem)
+                record = _parse(path, validate_sa_name(path.stem))
+            except (StoredRecordInvalid, InvalidServiceAccountName):
+                logger.warning("sa_record_invalid", user=user)
+                continue
+            if record is not None:  # deleted while listing
+                records.append(record)
         return records
 
     def users(self) -> list[str]:
@@ -204,7 +213,11 @@ class LocalVault(SecretStore):
         self._authorize()
         if not self._agent_dir.exists():
             return []
-        return sorted(p.name for p in self._agent_dir.iterdir() if p.is_dir())
+        return sorted(
+            p.name
+            for p in self._agent_dir.iterdir()
+            if p.is_dir() and is_valid_user(p.name)
+        )
 
     # ── internals ────────────────────────────────────────────────────────────
 
@@ -248,10 +261,12 @@ class LocalVault(SecretStore):
         )
 
 
-def _parse(path: Path, sa_name: str) -> ServiceAccountRecord:
-    """Load one record file; a corrupted file is a clear error, not a crash."""
+def _parse(path: Path, sa_name: str) -> ServiceAccountRecord | None:
+    """Load one record file; ``None`` if missing, 503 if corrupted."""
     try:
         return ServiceAccountRecord.from_dict(sa_name, json.loads(path.read_text()))
+    except FileNotFoundError:
+        return None
     except (ValueError, KeyError, TypeError, AttributeError):
         raise StoredRecordInvalid() from None
 

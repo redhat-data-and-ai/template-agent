@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1441,3 +1442,71 @@ class TestLocalReplace:
         vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
         vault.replace("alice-sub", ServiceAccountRecord("team-bot", "y"))
         assert [r.sa_name for r in vault.records("alice-sub")] == ["team-bot"]
+
+
+class TestStoredLeftovers:
+    """Concurrent deletes and keys written outside the app."""
+
+    def test_concurrent_delete_is_absent_not_500(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        path = vault._path("alice-sub", "team-bot")
+        real_unlink = Path.unlink
+
+        def removed_by_someone_else(self, *args, **kwargs):
+            real_unlink(self)
+            real_unlink(self, *args, **kwargs)  # second unlink: already gone
+
+        with patch.object(Path, "unlink", removed_by_someone_else):
+            assert vault.delete("alice-sub", "team-bot") is False
+        assert not path.exists()
+
+    def test_read_of_vanished_file_is_none(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        real_read = Path.read_text
+
+        def vanished(self, *args, **kwargs):
+            if self.suffix == ".json":
+                raise FileNotFoundError(self)
+            return real_read(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", vanished):
+            assert vault.read("alice-sub", "team-bot") is None
+            assert vault.records("alice-sub") == []
+            assert (
+                vault.replace("alice-sub", ServiceAccountRecord("team-bot", "y"))
+                is False
+            )
+
+    def test_invalid_names_are_skipped(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        user_dir = vault._user_dir("alice-sub")
+        (user_dir / "Bad Name.json").write_text('{"ciphertext": "y"}')
+        (user_dir.parent / "bad user").mkdir()
+        assert [r.sa_name for r in vault.records("alice-sub")] == ["team-bot"]
+        assert vault.users() == ["alice-sub"]
+
+    def test_reencrypt_continues_after_a_failing_user(self, vault, sso):
+        old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        for user in ("alice-sub", "bob-sub"):
+            vault.write(
+                user,
+                ServiceAccountRecord("team-bot", CredentialCipher(old).encrypt(CREDS)),
+            )
+        broker = CredentialBroker(
+            store=vault,
+            cipher=CredentialCipher(new, previous_key=old),
+            sso=sso,
+            verifier=_verifier(),
+            claims_decoder=lambda _t: dict(SA_CLAIMS),
+            rate_limiter=SlidingWindowRateLimiter(3, 60),
+            refresh_skew_seconds=60,
+        )
+        real_records = vault.records
+
+        def alice_fails(user):
+            if user == "alice-sub":
+                raise InvalidServiceAccountName()
+            return real_records(user)
+
+        with patch.object(vault, "records", side_effect=alice_fails):
+            assert broker.reencrypt_all() == 1  # bob still rotated

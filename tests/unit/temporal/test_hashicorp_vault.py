@@ -437,3 +437,14 @@ class TestReplace:
         )
         with pytest.raises(StoredRecordInvalid):
             store.replace("alice", ServiceAccountRecord("team-bot", "y"))
+
+
+class TestOutOfBandKeys:
+    def test_invalid_names_are_skipped(self):
+        fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "x"))
+        fake.kv[f"{PREFIX}/alice/Bad Name"] = {"ciphertext": "y"}
+        fake.kv[f"{PREFIX}/bad user/team-bot"] = {"ciphertext": "z"}
+        assert [r.sa_name for r in store.records("alice")] == ["team-bot"]
+        assert store.users() == ["alice"]

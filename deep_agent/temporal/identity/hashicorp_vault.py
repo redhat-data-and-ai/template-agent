@@ -36,6 +36,8 @@ from deep_agent.temporal.identity.entities import ServiceAccountRecord
 from deep_agent.temporal.identity.errors import StoredRecordInvalid, VaultAccessDenied
 from deep_agent.temporal.identity.vault import (
     SecretStore,
+    is_valid_sa_name,
+    is_valid_user,
     validate_sa_name,
     validate_user,
 )
@@ -147,13 +149,12 @@ class HashiCorpVaultStore(SecretStore):
 
     def records(self, user: str) -> list[ServiceAccountRecord]:
         """All records in the user's folder."""
-        names = [
-            k
-            for k in self._list(self._metadata_dir(validate_user(user)))
-            if not k.endswith("/")
-        ]
+        keys = self._list(self._metadata_dir(validate_user(user)))
         records = []
-        for name in sorted(names):
+        for name in sorted(k for k in keys if not k.endswith("/")):
+            if not is_valid_sa_name(name):  # written outside the app
+                logger.warning("sa_record_invalid", user=user)
+                continue
             try:
                 record = self.read(user, name)
             except StoredRecordInvalid:
@@ -165,9 +166,8 @@ class HashiCorpVaultStore(SecretStore):
 
     def users(self) -> list[str]:
         """Every user folder under this agent."""
-        return sorted(
-            k.rstrip("/") for k in self._list(self._metadata_dir()) if k.endswith("/")
-        )
+        folders = [k[:-1] for k in self._list(self._metadata_dir()) if k.endswith("/")]
+        return sorted(f for f in folders if is_valid_user(f))
 
     # ── check-and-set helpers ────────────────────────────────────────────────
 

@@ -184,7 +184,14 @@ class CredentialBroker:
         """
         count = 0
         for user in self._store.users():
-            for record in self._store.records(user):
+            try:
+                records = self._store.records(user)
+            except Exception as exc:
+                logger.warning(
+                    "sa_reencrypt_failed", user=user, reason=type(exc).__name__
+                )
+                continue
+            for record in records:
                 try:
                     decrypted = self._cipher.decrypt(record.ciphertext)
                     if decrypted.used_previous_key and self._reencrypt(
