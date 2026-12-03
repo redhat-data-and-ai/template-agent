@@ -15,6 +15,7 @@ logger = structlog.get_logger()
 _client: Client | None = None
 _auth: TemporalAuthProvider | None = None
 _client_lock = asyncio.Lock()
+_namespace_ensured: set[str] = set()
 
 
 def get_auth_provider() -> TemporalAuthProvider:
@@ -25,12 +26,43 @@ def get_auth_provider() -> TemporalAuthProvider:
     return _auth
 
 
+async def _ensure_namespace(client: Client, namespace: str) -> None:
+    """Register the Temporal namespace if it does not exist."""
+    if namespace in _namespace_ensured:
+        return
+    try:
+        from google.protobuf.duration_pb2 import Duration
+        from temporalio.api.workflowservice.v1 import RegisterNamespaceRequest
+
+        retention = Duration(seconds=7 * 24 * 3600)
+        await client.workflow_service.register_namespace(
+            RegisterNamespaceRequest(
+                namespace=namespace,
+                workflow_execution_retention_period=retention,
+            ),
+        )
+        logger.info("temporal_namespace_created", namespace=namespace)
+        _namespace_ensured.add(namespace)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "already registered" in msg or "already exists" in msg:
+            logger.info("temporal_namespace_exists", namespace=namespace)
+            _namespace_ensured.add(namespace)
+        else:
+            logger.warning(
+                "temporal_namespace_create_skipped",
+                namespace=namespace,
+                error=str(exc),
+            )
+
+
 async def get_temporal_client() -> Client:
     """Return the shared Temporal Client. Creates on first call.
 
-    Refreshes rpc_metadata on every call so cached clients use current
-    credentials. The refresh is cheap (returns cached token until near
-    expiry). Serialized with asyncio.Lock to prevent duplicate connections.
+    On first connection, ensures the agent's Temporal namespace exists
+    (creates it if missing). Refreshes rpc_metadata on every call so
+    cached clients use current credentials. Serialized with asyncio.Lock
+    to prevent duplicate connections.
     """
     global _client
     async with _client_lock:
@@ -40,17 +72,21 @@ async def get_temporal_client() -> Client:
 
         auth = get_auth_provider()
         rpc_metadata = await auth.temporal_metadata()
+        namespace = temporal_config.namespace
 
         _client = await Client.connect(
             temporal_config.host,
-            namespace=temporal_config.namespace,
+            namespace=namespace,
             rpc_metadata=rpc_metadata,
             tls=temporal_config.tls_enabled,
         )
+
+        await _ensure_namespace(_client, namespace)
+
         logger.info(
             "temporal_client_connected",
             host=temporal_config.host,
-            namespace=temporal_config.namespace,
+            namespace=namespace,
             auth_enabled=auth.enabled,
             tls=temporal_config.tls_enabled,
         )

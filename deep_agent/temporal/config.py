@@ -12,7 +12,7 @@ class TemporalConfig:
     def agent_name(self) -> str:
         """Agent name from deployment metadata."""
         return os.environ.get(
-            "TEMPORAL_AGENT_NAME",
+            "AIF_AGENT_NAME",
             os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
         )
 
@@ -20,14 +20,14 @@ class TemporalConfig:
     def agent_org(self) -> str:
         """Agent organization from deployment metadata."""
         return os.environ.get(
-            "TEMPORAL_AGENT_ORG",
+            "AIF_AGENT_ORG",
             os.environ.get("DEPLOYED_AGENT_ORG", ""),
         )
 
     @property
     def agent_env(self) -> str:
         """Agent environment from deployment metadata."""
-        return os.environ.get("TEMPORAL_AGENT_ENV", "preprod")
+        return os.environ.get("AIF_AGENT_ENV", "preprod")
 
     @property
     def host(self) -> str:
@@ -36,29 +36,39 @@ class TemporalConfig:
 
     @property
     def namespace(self) -> str:
-        """Temporal namespace for this agent's workflows."""
-        return os.environ.get("TEMPORAL_NAMESPACE", "default")
+        """Temporal namespace scoped to this agent.
+
+        Defaults to ``{org}-{agent}`` (e.g. ``aurora-local-agent``).
+        Override with ``TEMPORAL_NAMESPACE`` for custom naming.
+        """
+        explicit = os.environ.get("TEMPORAL_NAMESPACE", "")
+        if explicit:
+            return explicit
+        return f"{self.agent_org}-{self.agent_name}"
 
     @property
     def task_queue(self) -> str:
-        """Task queue the Worker polls."""
-        return os.environ.get("TEMPORAL_TASK_QUEUE", "durable-workflows")
+        """Task queue the Worker polls, scoped to this agent's namespace."""
+        return os.environ.get("TEMPORAL_TASK_QUEUE", self.namespace)
 
     @property
     def enabled(self) -> bool:
-        """True when TEMPORAL_HOST is set."""
-        return bool(self.host)
+        """True when FEATURE_ENABLE_TEMPORAL_SUPPORT=true and TEMPORAL_HOST is set."""
+        flag = os.environ.get("FEATURE_ENABLE_TEMPORAL_SUPPORT", "false").lower() in (
+            "true",
+            "1",
+        )
+        return flag and bool(self.host)
 
     @property
     def sa_username(self) -> str:
         """Service account username for headless invocation."""
-        return os.environ.get("TEMPORAL_AUTH_USERNAME", "")
+        return os.environ.get("AIF_AUTH_USERNAME", "")
 
     @property
     def ssl_verify(self) -> bool:
         """Whether to verify SSL certificates on outbound HTTP calls."""
-        value = os.environ.get("TEMPORAL_SSL_VERIFY", "true")
-        return value.lower() not in ("false", "0")
+        return os.environ.get("AIF_SSL_VERIFY", "true").lower() not in ("false", "0")
 
     @property
     def tls_enabled(self) -> bool:
