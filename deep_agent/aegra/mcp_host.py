@@ -1,8 +1,8 @@
 """Request-scoped MCP Apps host proxy (resources + app tools/call).
 
 These helpers open a short-lived MCP session per HTTP request. Auth tokens
-come from Redis (oauth/dcr) or the caller's SSO bearer — nothing is stored
-in process memory for multi-pod safety.
+come from Redis (oauth/dcr) or the caller's SSO bearer. Discovery pages
+have a short-lived local cache keyed by the resolved credential.
 """
 
 from __future__ import annotations
@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
+from cachetools import TTLCache
 from fastapi import HTTPException
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
@@ -32,6 +35,36 @@ logger = get_python_logger()
 
 # Cap tools/list pagination when resolving a tool by name (host tools/call).
 _MAX_TOOLS_LIST_PAGES = 20
+_DiscoveryKey = tuple[str, str, str, str | None, str | None]
+_discovery_cache: TTLCache[_DiscoveryKey, dict[str, Any]] = TTLCache(
+    maxsize=256, ttl=120
+)
+
+
+def _upstream_http_error(exc: Exception) -> HTTPException | None:
+    if isinstance(exc, ExceptionGroup):
+        errors = [_upstream_http_error(child) for child in exc.exceptions]
+        # Preserve unexpected failures, even when grouped with a known error.
+        if any(error is None for error in errors):
+            return None
+        known = [error for error in errors if error is not None]
+        return next((error for error in known if error.status_code == 429), known[0])
+
+    if isinstance(exc, HTTPException):
+        return exc
+    headers = None
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        retry_after = exc.response.headers.get("Retry-After")
+        headers = {"Retry-After": retry_after} if retry_after is not None else None
+        if status == 429:
+            return HTTPException(429, {"error": "mcp_rate_limited"}, headers)
+        if not 500 <= status < 600:
+            return None
+    elif not isinstance(exc, (TimeoutError, httpx.TransportError)):
+        return None
+
+    return HTTPException(503, {"error": "mcp_upstream_unavailable"}, headers)
 
 
 def _tool_from_mcp_meta(name: str, meta: dict[str, Any] | None) -> SimpleNamespace:
@@ -130,11 +163,19 @@ async def mcp_session(
     sso_token: str | None,
 ) -> AsyncIterator[Any]:
     """Open a short-lived MCP client session for host proxy operations."""
-    ensure_mcp_apps_capability_advertised()
     entry = _get_enabled_server(mcp_name)
     bearer = await _resolve_bearer(
         mcp_name, entry, user_id=user_id, sso_token=sso_token
     )
+    async with _open_mcp_session(mcp_name, entry, bearer) as session:
+        yield session
+
+
+@asynccontextmanager
+async def _open_mcp_session(
+    mcp_name: str, entry: dict[str, Any], bearer: str | None
+) -> AsyncIterator[Any]:
+    ensure_mcp_apps_capability_advertised()
     config = _build_server_config(entry, bearer)
     client = MultiServerMCPClient({mcp_name: config})
     timeout = float(entry.get("timeout", 30))
@@ -142,20 +183,50 @@ async def mcp_session(
         async with asyncio.timeout(timeout):
             async with client.session(mcp_name) as session:
                 yield session
-    except TimeoutError:
-        logger.error(
-            "[%s] host proxy MCP session timed out after %.0fs",
-            mcp_name,
-            timeout,
-        )
+    except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
+        mapped = _upstream_http_error(exc)
+        if mapped is not None:
+            logger.warning(
+                "[%s] host proxy MCP session returned %d",
+                mcp_name,
+                mapped.status_code,
+            )
+            raise mapped from None
         logger.error(
             "[%s] host proxy MCP session failed",
             mcp_name,
             exc_info=True,
         )
         raise
+
+
+async def _list_discovery_page(
+    mcp_name: str,
+    operation: str,
+    cursor: str | None,
+    *,
+    user_id: str,
+    sso_token: str | None,
+) -> dict[str, Any]:
+    entry = _get_enabled_server(mcp_name)
+    bearer = await _resolve_bearer(
+        mcp_name, entry, user_id=user_id, sso_token=sso_token
+    )
+    credential = sha256(bearer.encode()).hexdigest() if bearer else None
+    key = (user_id, mcp_name, operation, cursor, credential)
+    cached = _discovery_cache.get(key)
+    if cached is not None:
+        return cached
+    async with _open_mcp_session(mcp_name, entry, bearer) as session:
+        result = await getattr(session, operation)(cursor=cursor)
+    payload = cast(
+        dict[str, Any],
+        result.model_dump(by_alias=True, mode="json", exclude_none=True),
+    )
+    _discovery_cache[key] = payload
+    return payload
 
 
 async def _find_mcp_tool(session: Any, tool_name: str) -> Any | None:
@@ -179,13 +250,9 @@ async def list_tools(
     user_id: str,
     sso_token: str | None,
 ) -> dict[str, Any]:
-    """Proxy ``tools/list`` on *mcp_name* (host metadata; live server)."""
-    async with mcp_session(mcp_name, user_id=user_id, sso_token=sso_token) as session:
-        result = await session.list_tools(cursor=cursor)
-
-    payload = cast(
-        dict[str, Any],
-        result.model_dump(by_alias=True, mode="json", exclude_none=True),
+    """Proxy ``tools/list`` on *mcp_name* (host metadata)."""
+    payload = await _list_discovery_page(
+        mcp_name, "list_tools", cursor, user_id=user_id, sso_token=sso_token
     )
     logger.info(
         "MCP Apps tools/list ok server=%s count=%d",
@@ -203,12 +270,8 @@ async def list_resources(
     sso_token: str | None,
 ) -> dict[str, Any]:
     """Proxy ``resources/list`` on *mcp_name* (View → Host → Server)."""
-    async with mcp_session(mcp_name, user_id=user_id, sso_token=sso_token) as session:
-        result = await session.list_resources(cursor=cursor)
-
-    payload = cast(
-        dict[str, Any],
-        result.model_dump(by_alias=True, mode="json", exclude_none=True),
+    payload = await _list_discovery_page(
+        mcp_name, "list_resources", cursor, user_id=user_id, sso_token=sso_token
     )
     logger.info(
         "MCP Apps resources/list ok server=%s count=%d",
