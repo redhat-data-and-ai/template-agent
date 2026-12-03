@@ -16,9 +16,9 @@ from deep_agent.headless.client import (
 )
 
 
-def _token(exp_in: float) -> str:
+def _token(exp_in: float, sub: str = "u") -> str:
     return jwt.encode(
-        {"exp": time.time() + exp_in, "sub": "u"}, "k" * 32, algorithm="HS256"
+        {"exp": time.time() + exp_in, "sub": sub}, "k" * 32, algorithm="HS256"
     )
 
 
@@ -37,13 +37,30 @@ class TestTokens:
         }
 
     async def test_caller_token_refreshed_near_expiry(self):
+        new = _token(3600)
         with patch(
             "deep_agent.aegra.auth._oidc_refresh",
-            new=AsyncMock(return_value=("new-at", "new-rt")),
+            new=AsyncMock(return_value=(new, "new-rt")),
         ):
             headers = await CallerToken(_token(10), "rt").headers()
-        assert headers["Authorization"] == "Bearer new-at"
+        assert headers["Authorization"] == f"Bearer {new}"
         assert headers["X-User-Refresh-Token"] == "new-rt"
+
+    async def test_refreshed_token_for_another_user_is_rejected(self):
+        old = _token(10, sub="alice")
+        token = CallerToken(old, "rt")
+        with (
+            patch(
+                "deep_agent.aegra.auth._oidc_refresh",
+                new=AsyncMock(return_value=(_token(3600, sub="bob"), "bob-rt")),
+            ),
+            pytest.raises(LoopbackError) as exc,
+        ):
+            await token.headers()
+        assert exc.value.status_code == 401
+        # The other user's tokens are never stored or sent.
+        assert token._access == old
+        assert token._refresh == "rt"
 
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)
@@ -123,13 +140,17 @@ class TestLoopbackClient:
 
 
 class TestClientCoverage:
-    async def test_undecodable_token_counts_as_expired(self):
-        with patch(
-            "deep_agent.aegra.auth._oidc_refresh",
-            new=AsyncMock(return_value=("new-at", "new-rt")),
+    async def test_undecodable_token_cannot_be_refreshed(self):
+        # No known user to bind the refresh to, so any refreshed token is refused.
+        with (
+            patch(
+                "deep_agent.aegra.auth._oidc_refresh",
+                new=AsyncMock(return_value=(_token(3600), "new-rt")),
+            ) as refresh,
+            pytest.raises(LoopbackError),
         ):
-            headers = await CallerToken("not-a-jwt", "rt").headers()
-        assert headers["Authorization"] == "Bearer new-at"
+            await CallerToken("not-a-jwt", "rt").headers()
+        refresh.assert_awaited_once()
 
     async def test_crud_calls_hit_expected_paths(self):
         seen: list[tuple[str, str]] = []

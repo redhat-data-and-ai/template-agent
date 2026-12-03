@@ -50,38 +50,58 @@ class CallerToken:
     Refresh goes to the agent's own configured issuer (``SSO_ISSUER_URL``),
     never to an issuer taken from the token, so a crafted token cannot point
     the refresh at another host.
+
+    A refreshed token must belong to the same user (``sub``) as the original
+    access token, which is the identity the request was authenticated and
+    consent-checked as. A refresh token for anyone else is rejected.
     """
 
     def __init__(self, access_token: str, refresh_token: str = "") -> None:
-        """Store the caller's tokens."""
+        """Store the caller's tokens and the user they belong to."""
         self._access = access_token
         self._refresh = refresh_token
+        self._subject = str(self._claims(access_token).get("sub") or "")
         self._lock = asyncio.Lock()
 
     @staticmethod
-    def _expires_at(token: str) -> float:
+    def _claims(token: str) -> dict[str, Any]:
         try:
-            claims = jwt.decode(token, options={"verify_signature": False})
-            return float(claims.get("exp", 0))
+            claims: dict[str, Any] = jwt.decode(
+                token, options={"verify_signature": False}
+            )
+            return claims
         except jwt.PyJWTError:
-            return 0.0
+            return {}
 
     async def headers(self) -> dict[str, str]:
-        """Return the caller's token, refreshing it when close to expiry."""
-        async with self._lock:
-            near_expiry = self._expires_at(self._access) - time.time()
-            if self._refresh and near_expiry < _REFRESH_BEFORE_EXPIRY_S:
-                from deep_agent.aegra.auth import _oidc_refresh
+        """Return the caller's token, refreshing it when close to expiry.
 
-                try:
-                    self._access, self._refresh = await _oidc_refresh(self._refresh)
-                    logger.info("headless_caller_token_refreshed")
-                except httpx.HTTPError:
-                    logger.warning("headless_caller_token_refresh_failed")
+        Raises:
+            LoopbackError: 401 when the refreshed token is for another user.
+        """
+        async with self._lock:
+            expires_at = float(self._claims(self._access).get("exp") or 0)
+            if self._refresh and expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
+                await self._refresh_tokens()
         headers = {"Authorization": f"Bearer {self._access}"}
         if self._refresh:
             headers["X-User-Refresh-Token"] = self._refresh
         return headers
+
+    async def _refresh_tokens(self) -> None:
+        from deep_agent.aegra.auth import _oidc_refresh
+
+        try:
+            access, refresh = await _oidc_refresh(self._refresh)
+        except httpx.HTTPError:
+            logger.warning("headless_caller_token_refresh_failed")
+            return
+        subject = str(self._claims(access).get("sub") or "")
+        if not self._subject or subject != self._subject:
+            logger.warning("headless_caller_token_subject_mismatch")
+            raise LoopbackError(401, "refreshed token belongs to a different user")
+        self._access, self._refresh = access, refresh
+        logger.info("headless_caller_token_refreshed")
 
 
 class CallableToken:

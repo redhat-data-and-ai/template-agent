@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from deep_agent.aegra.auth_helpers import authenticated_user_id, check_ldap_role
 from deep_agent.headless.client import (
@@ -128,16 +129,39 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
 
+def _validate_run_body(run_body: dict[str, Any]) -> None:
+    """Reject a run body Aegra would refuse, before any thread is created.
+
+    Uses Aegra's own ``RunCreate`` model (e.g. metadata must be flat
+    primitives), so a bad request gets a 422 instead of a 502 after the
+    thread already exists.
+    """
+    from aegra_api.models.runs import RunCreate
+
+    try:
+        RunCreate.model_validate(run_body)
+    except ValidationError as exc:
+        reason = exc.errors()[0].get("msg", "invalid run request")
+        raise HTTPException(422, f"Invalid request: {reason}") from None
+
+
+_SSE_FRAME_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+
+
 async def _without_end_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """Pass SSE frames through, dropping ``event: end`` frames."""
+    """Pass SSE frames through, dropping ``event: end`` frames.
+
+    Frames may end with ``\\r\\n\\r\\n`` (Aegra's heartbeat), ``\\n\\n`` or
+    ``\\r\\r``, so split on whichever blank line comes first.
+    """
     buffer = b""
     async for chunk in chunks:
         buffer += chunk
-        while b"\n\n" in buffer:
-            frame, buffer = buffer.split(b"\n\n", 1)
+        while match := _SSE_FRAME_END.search(buffer):
+            frame, buffer = buffer[: match.start()], buffer[match.end() :]
             if frame.lstrip().startswith(b"event: end"):
                 continue
-            yield frame + b"\n\n"
+            yield frame + match.group()
     if buffer.strip() and not buffer.lstrip().startswith(b"event: end"):
         yield buffer
 
@@ -152,8 +176,10 @@ async def invoke(
     if not body.message and not body.input:
         raise HTTPException(400, "message or input is required")
 
-    owner = await authenticated_user_id(request, reject_anonymous=True)
+    # check_ldap_role validates the token first (401 on expired/invalid),
+    # so authenticated_user_id only ever sees a valid token.
     username = await check_ldap_role(request)
+    owner = await authenticated_user_id(request, reject_anonymous=True)
     await _ensure_consent(username, body.consent_accepted)
 
     req = HeadlessRequest(
@@ -174,6 +200,7 @@ async def invoke(
         timeout_s=body.timeout or settings.HEADLESS_TIMEOUT_SECONDS,
         thread_id=body.thread_id,
     )
+    _validate_run_body(req.run_body)
     client = LoopbackClient(_token_source(request))
     runner = HeadlessRunner(
         client, poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS
@@ -207,10 +234,22 @@ def _start_background(
         try:
             async for _event in runner.drive(req, thread_id, run_id):
                 pass
-        except Exception:
+        except Exception as exc:
             logger.error(
                 "headless_background_failed", thread_id=thread_id, exc_info=True
             )
+            # The runner never reached its own bookkeeping; record the
+            # failure so callers polling the thread can see it stopped.
+            try:
+                await client.patch_thread_metadata(
+                    thread_id,
+                    {
+                        "headless_status": "failed:background_error",
+                        "headless_error": str(exc)[:200],
+                    },
+                )
+            except Exception:
+                logger.warning("headless_background_record_failed", thread_id=thread_id)
         finally:
             await client.aclose()
 
@@ -255,6 +294,9 @@ async def _stream(
                 except TimeoutError:
                     pass  # runner sees the deadline next and cancels the run
             elif event.kind == "approved" and event.decision:
+                # event.run_id is the resumed run; track it before yielding so
+                # a disconnect here cancels the run that is actually active.
+                current = event.run_id
                 yield _sse(
                     "headless",
                     {

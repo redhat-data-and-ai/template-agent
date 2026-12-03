@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -110,6 +111,48 @@ class TestGuards:
         r = env.client.post("/invoke", json={"message": "hi", "max_approvals": 0})
         assert r.status_code == 422
 
+    @pytest.mark.parametrize(
+        "metadata",
+        [{"nested": {"a": 1}}, {"bad key!": "x"}, {"long": "x" * 513}],
+    )
+    def test_metadata_aegra_rejects_is_422_before_thread(self, env, metadata):
+        r = env.client.post(
+            "/invoke", json={"message": "hi", "async": True, "metadata": metadata}
+        )
+        assert r.status_code == 422
+        assert r.json()["message"].startswith("Invalid request:")
+        assert env.runner.req is None  # no thread or run was started
+
+    def test_flat_metadata_is_passed_to_run(self, env):
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "async": True, "metadata": {"ticket": "T-1"}},
+        )
+        assert r.status_code == 200
+        run_metadata = env.runner.req.run_body["metadata"]
+        assert run_metadata["ticket"] == "T-1"
+        assert run_metadata["source"] == "webhook"
+
+    @pytest.mark.parametrize(
+        "error", [jwt.ExpiredSignatureError("expired"), jwt.InvalidTokenError("bad")]
+    )
+    def test_bad_token_is_401_not_500(self, env, error):
+        from deep_agent.aegra import auth_helpers
+
+        with (
+            patch(f"{M}.check_ldap_role", new=auth_helpers.check_ldap_role),
+            patch(f"{M}.authenticated_user_id", new=auth_helpers.authenticated_user_id),
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch("deep_agent.aegra.auth._decode_token", side_effect=error),
+        ):
+            r = env.client.post(
+                "/invoke",
+                json={"message": "hi"},
+                headers={"Authorization": "Bearer x.y.z"},
+            )
+        assert r.status_code == 401
+        env.repo.get_consent_status.assert_not_called()
+
 
 class TestConsent:
     def test_missing_consent_403(self, env):
@@ -211,6 +254,22 @@ class TestEndFrameFilter:
         out = b"".join([c async for c in _without_end_frames(chunks())])
         assert out == b"event: values\ndata: 1\n\nevent: values\ndata: 2\n\n"
 
+    async def test_crlf_heartbeat_before_end_is_its_own_frame(self):
+        # Aegra sends ": heartbeat\r\n\r\n"; the end frame after it is LF-only.
+        async def chunks():
+            yield b"event: values\ndata: 1\n\n: heartbeat\r\n\r\nevent: end\ndata: null\n\n"
+
+        out = b"".join([c async for c in _without_end_frames(chunks())])
+        assert out == b"event: values\ndata: 1\n\n: heartbeat\r\n\r\n"
+
+    async def test_crlf_delimiter_split_across_chunks(self):
+        async def chunks():
+            yield b": heartbeat\r\n\r"
+            yield b"\nevent: end\ndata: null\n\nevent: values\ndata: 2\n\n"
+
+        out = b"".join([c async for c in _without_end_frames(chunks())])
+        assert out == b": heartbeat\r\n\r\nevent: values\ndata: 2\n\n"
+
 
 class TestInvokeCoverage:
     def test_token_source_uses_caller_token_when_auth_on(self):
@@ -242,7 +301,27 @@ class TestInvokeCoverage:
         assert r.status_code == 500
         assert closed == [True]
 
-    async def test_background_failure_is_logged_and_client_closed(self):
+    async def test_background_failure_is_recorded_and_client_closed(self):
+        from deep_agent.aegra.invoke_routes import _background_tasks, _start_background
+
+        class Boom:
+            async def drive(self, req, thread_id, run_id):
+                raise LoopbackError(503, "state unavailable")
+                yield  # pragma: no cover
+
+        client = FakeClient()
+        resp = _start_background(Boom(), client, MagicMock(), "t1", "r1")
+        assert resp.status_code == 200
+        await asyncio.gather(*list(_background_tasks))
+        assert client.patched == [
+            {
+                "headless_status": "failed:background_error",
+                "headless_error": "HTTP 503: state unavailable",
+            }
+        ]
+        assert client.closed
+
+    async def test_background_failure_record_error_still_closes_client(self):
         from deep_agent.aegra.invoke_routes import _background_tasks, _start_background
 
         class Boom:
@@ -251,8 +330,8 @@ class TestInvokeCoverage:
                 yield  # pragma: no cover
 
         client = FakeClient()
-        resp = _start_background(Boom(), client, MagicMock(), "t1", "r1")
-        assert resp.status_code == 200
+        client.patch_thread_metadata = AsyncMock(side_effect=RuntimeError("down"))
+        _start_background(Boom(), client, MagicMock(), "t1", "r1")
         await asyncio.gather(*list(_background_tasks))
         assert client.closed
 
@@ -340,6 +419,23 @@ class TestSyncAbandon:
         assert client.patched == [{"headless_status": "cancelled:client_disconnected"}]
         assert client.closed
         assert runner.closed
+
+    async def test_disconnect_after_approval_cancels_resumed_run(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                decision = MagicMock(action_count=1, tools=("write_file",))
+                yield RunEvent("approved", "r2", decision=decision)
+                yield RunEvent("run_started", "r2")  # pragma: no cover
+
+        client = FakeClient()
+        gen = _stream(Runner(), client, MagicMock(timeout_s=60), "t1", "r1")
+        first = await gen.__anext__()
+        assert b'"type": "approved"' in first
+        await gen.aclose()  # caller hung up between approval and run_started
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert client.cancelled == ["r2"]
 
     async def test_finished_run_is_not_cancelled(self):
         from deep_agent.aegra.invoke_routes import _stream
