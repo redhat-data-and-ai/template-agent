@@ -36,7 +36,7 @@ class TemporalAuthProvider:
             "AIF_AUTH_TEMPORAL_ENABLED", "false"
         ).lower() in ("true", "1")
         self._temporal_grant_type = os.environ.get(
-            "AIF_AUTH_TEMPORAL_GRANT_TYPE", "password"
+            "AIF_AUTH_TEMPORAL_GRANT_TYPE", "client_credentials"
         )
         self._temporal_client_id = os.environ.get("AIF_AUTH_TEMPORAL_CLIENT_ID", "")
         self._temporal_client_secret = os.environ.get(

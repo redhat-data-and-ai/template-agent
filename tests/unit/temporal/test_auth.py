@@ -242,6 +242,6 @@ class TestClientCredentialsGrant:
 
         call_args = mock_client.post.call_args
         data = call_args[1]["data"]
-        assert data["grant_type"] == "password"
+        assert data["grant_type"] == "client_credentials"
         assert data["client_id"] == "temporal-client"
         assert auth._temporal_token == "jwt"
