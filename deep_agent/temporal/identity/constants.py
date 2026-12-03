@@ -18,9 +18,9 @@ TOKEN_REFRESH_SKEW_SECONDS = 60
 SSO_HTTP_TIMEOUT_SECONDS = 15
 LOOPBACK_HTTP_TIMEOUT_SECONDS = 30
 
-# ── Service-account check ────────────────────────────────────────────────────
-# SA emails look like ``team+name@...``; personal emails have no "+".
-SA_EMAIL_MARKER = "+"
+# ── Service-account check (token fallback when LDAP cannot answer) ───────────
+SA_TOKEN_SURNAME = "service account"
+SA_SURNAME_CLAIMS = ("sn", "family_name")
 
 # ── Delegation ───────────────────────────────────────────────────────────────
 DELEGATION_HEADER = "x-delegation-ticket"

@@ -382,6 +382,90 @@ async def resolve_user_role(user_id: str) -> str | None:
     return role
 
 
+def _attr_values(entry: Any, name: str) -> list[str]:
+    """Lower-cased string values of an entry attribute (empty if absent)."""
+    attr = getattr(entry, name, None)
+    if attr is None:
+        return []
+    raw = attr.values if hasattr(attr, "values") else attr
+    if not isinstance(raw, (list, tuple)):
+        raw = [raw]
+    return [str(v).strip().lower() for v in raw]
+
+
+def _sa_markers() -> tuple[str, str, str]:
+    """Configured (objectClass, attribute, attribute value), lower-cased."""
+    return (
+        ldap_settings.LDAP_SA_OBJECT_CLASS.strip().lower(),
+        ldap_settings.LDAP_SA_ATTRIBUTE.strip(),
+        ldap_settings.LDAP_SA_ATTRIBUTE_VALUE.strip().lower(),
+    )
+
+
+def _is_service_account_sync(uid: str) -> bool | None:
+    """Look up ``uid`` and report whether LDAP marks it as a service account.
+
+    A service account has ``LDAP_SA_OBJECT_CLASS`` or ``LDAP_SA_ATTRIBUTE`` set
+    to ``LDAP_SA_ATTRIBUTE_VALUE``. Returns ``None`` when LDAP cannot answer:
+    no markers configured, not configured, bind or search failed after a
+    retry, or no entry for ``uid``.
+    """
+    global _ldap_conn, _bind_failed
+
+    object_class, attribute, attribute_value = _sa_markers()
+    use_attribute = bool(attribute and attribute_value)
+    search_base = ldap_settings.get_user_search_base()
+    if not uid or not search_base or not (object_class or use_attribute):
+        return None
+    attributes = ["objectClass"] + ([attribute] if use_attribute else [])
+
+    with _ldap_lock:
+        for attempt in range(2):
+            conn = _ensure_bound(last_attempt=attempt == 1)
+            if conn is None:
+                return None
+            try:
+                from ldap3 import SUBTREE
+
+                found = conn.search(
+                    search_base,
+                    f"(uid={_escape_ldap_filter(uid)})",
+                    search_scope=SUBTREE,
+                    attributes=attributes,
+                )
+                if not found or not conn.entries:
+                    return None
+                entry = conn.entries[0]
+                if object_class and object_class in _attr_values(entry, "objectClass"):
+                    return True
+                return use_attribute and attribute_value in _attr_values(
+                    entry, attribute
+                )
+            except Exception as exc:
+                try:
+                    conn.unbind()
+                except Exception:
+                    pass
+                _ldap_conn = None
+                _bind_failed = True
+                if attempt == 0:
+                    logger.warning(
+                        "ldap_sa_lookup_retry: error=%s — retrying with a fresh bind",
+                        type(exc).__name__,
+                    )
+                    continue
+                logger.error(
+                    "ldap_sa_lookup_failed: %s (after 2 attempts)", type(exc).__name__
+                )
+                return None
+    return None
+
+
+async def is_service_account(uid: str) -> bool | None:
+    """True/False if LDAP knows ``uid``; ``None`` if LDAP cannot answer."""
+    return await asyncio.to_thread(_is_service_account_sync, uid)
+
+
 def close_ldap() -> None:
     """Unbind the LDAP connection and clear the in-memory cache."""
     global _ldap_conn, _bind_failed

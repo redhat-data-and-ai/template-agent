@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 
 PERSONAL_ACCOUNT_MESSAGE = (
-    "Personal credentials are not allowed. Use a service account (teamname+name@...)"
+    "Personal credentials are not allowed. Use a service account."
 )
 
 
@@ -83,7 +83,7 @@ class TestConnectionFailed(IdentityError):
 
 
 class PersonalAccountRejected(IdentityError):
-    """Account email is not a service account's."""
+    """LDAP (or the token, if LDAP cannot answer) says it is not a service account."""
 
     status_code = HTTPStatus.UNPROCESSABLE_ENTITY
     default_message = PERSONAL_ACCOUNT_MESSAGE

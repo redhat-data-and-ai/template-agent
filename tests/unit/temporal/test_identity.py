@@ -47,7 +47,15 @@ SA_CLAIMS = {
     "sub": "sa-sub",
     "preferred_username": "team+bot",
     "email": "team+bot@redhat.com",
+    "sn": "service account",
 }
+
+
+def _verifier(ldap: bool | None = None) -> ServiceAccountVerifier:
+    """Verifier whose LDAP lookup returns ``ldap`` (None = LDAP cannot answer)."""
+    return ServiceAccountVerifier(ldap_lookup=AsyncMock(return_value=ldap))
+
+
 CREDS = SACredentials(username="team+bot", password="s3cret")
 
 
@@ -82,7 +90,7 @@ def broker(vault, cipher, sso):
         store=vault,
         cipher=cipher,
         sso=sso,
-        verifier=ServiceAccountVerifier(),
+        verifier=_verifier(),
         claims_decoder=lambda _token: dict(SA_CLAIMS),
         rate_limiter=SlidingWindowRateLimiter(max_attempts=3, window_seconds=60),
         refresh_skew_seconds=60,
@@ -170,21 +178,45 @@ class TestCredentialCipher:
 
 
 class TestServiceAccountVerifier:
-    verifier = ServiceAccountVerifier()
+    HUMAN = {"preferred_username": "alice", "sn": "Doe", "family_name": "Doe"}
 
-    def test_service_account_passes(self):
-        self.verifier.verify(SA_CLAIMS)
+    async def test_ldap_says_service_account(self):
+        lookup = AsyncMock(return_value=True)
+        await ServiceAccountVerifier(lookup).verify(self.HUMAN)  # token ignored
+        lookup.assert_awaited_once_with("alice")
+
+    async def test_ldap_says_human_is_final(self):
+        with pytest.raises(PersonalAccountRejected):
+            await _verifier(ldap=False).verify(SA_CLAIMS)  # token not consulted
 
     @pytest.mark.parametrize(
-        "email", ["team+bot@redhat.com", "team+bot@example.org", "a+b@x"]
+        "claims",
+        [
+            {"preferred_username": "bot", "sn": "service account"},
+            {"preferred_username": "bot", "family_name": "Service Account"},
+            {"preferred_username": "bot", "sn": "  SERVICE ACCOUNT "},
+        ],
     )
-    def test_plus_in_local_part_passes_any_domain(self, email):
-        self.verifier.verify({**SA_CLAIMS, "email": email})
+    async def test_ldap_unavailable_falls_back_to_token(self, claims):
+        await _verifier(ldap=None).verify(claims)
 
-    @pytest.mark.parametrize("email", ["bob@redhat.com", "bob@team+x.com", "", None])
-    def test_no_plus_in_local_part_rejected(self, email):
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"preferred_username": "alice", "sn": "Doe"},
+            {"preferred_username": "alice"},
+            {"preferred_username": "alice", "sn": "service account team"},
+        ],
+    )
+    async def test_ldap_unavailable_and_token_not_sa_rejected(self, claims):
         with pytest.raises(PersonalAccountRejected):
-            self.verifier.verify({**SA_CLAIMS, "email": email})
+            await _verifier(ldap=None).verify(claims)
+
+    async def test_no_username_skips_ldap(self):
+        lookup = AsyncMock(return_value=True)
+        with pytest.raises(PersonalAccountRejected):
+            await ServiceAccountVerifier(lookup).verify({"sn": "Doe"})
+        lookup.assert_not_awaited()
 
 
 # ── Register / rotate / remove ─────────────────────────────────────────────
@@ -339,7 +371,7 @@ class TestGetToken:
             store=vault,
             cipher=CredentialCipher(new, previous_key=old),
             sso=sso,
-            verifier=ServiceAccountVerifier(),
+            verifier=_verifier(),
             claims_decoder=lambda _t: dict(SA_CLAIMS),
             rate_limiter=SlidingWindowRateLimiter(3, 60),
             refresh_skew_seconds=60,
@@ -496,7 +528,7 @@ class TestReencryptAll:
             store=vault,
             cipher=CredentialCipher(self.NEW, previous_key=self.OLD),
             sso=sso,
-            verifier=ServiceAccountVerifier(),
+            verifier=_verifier(),
             claims_decoder=lambda _t: dict(SA_CLAIMS),
             rate_limiter=SlidingWindowRateLimiter(3, 60),
             refresh_skew_seconds=60,

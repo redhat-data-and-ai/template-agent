@@ -159,7 +159,7 @@ class CredentialBroker:
         decrypted = self._cipher.decrypt(record.ciphertext)
         bundle = await self._sso.login(decrypted.credentials)
         # Re-check on every fresh login; refreshes skip it.
-        self._verifier.verify(await self._claims(bundle))
+        await self._verifier.verify(await self._claims(bundle))
         if decrypted.used_previous_key:
             self._reencrypt(owner.vault_user, sa_name, decrypted.credentials)
         logger.info("sa_login_succeeded", sa_name=sa_name, user=owner.vault_user)
@@ -211,7 +211,7 @@ class CredentialBroker:
             )
             raise TestConnectionFailed() from None
         try:
-            self._verifier.verify(await self._claims(bundle))
+            await self._verifier.verify(await self._claims(bundle))
         except SALoginFailed:
             logger.warning(
                 "sa_token_realm_mismatch", sa_name=sa_name, caller=caller.sub
