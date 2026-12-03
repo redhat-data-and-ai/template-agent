@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -24,11 +24,11 @@ class IdentitySettings:
 
     sso_issuer_url: str
     sso_client_id: str
-    sso_client_secret: str
+    sso_client_secret: str = field(repr=False)
     vault_path: Path
-    vault_token: str
-    encryption_key: str
-    encryption_key_previous: str
+    vault_token: str = field(repr=False)
+    encryption_key: str = field(repr=False)
+    encryption_key_previous: str = field(repr=False)
     namespace: AgentNamespace
     agent_port: int
     sso_token_url: str = ""  # optional override; empty → OIDC discovery

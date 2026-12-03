@@ -1263,3 +1263,36 @@ class TestSSOAlwaysVerifiesTLS:
         ):
             await SSOClient("https://idp", "agent").login(CREDS)
         assert seen == [True, True]
+
+
+class TestSecretsNotInRepr:
+    def test_app_settings_repr_hides_schedule_secrets(self):
+        from deep_agent.src.settings import Settings
+
+        s = Settings(
+            SCHEDULE_VAULT_TOKEN="vt-s3cret",
+            SA_CREDENTIAL_ENCRYPTION_KEY="key-s3cret",
+            SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS="old-s3cret",
+        )
+        text = repr(s)
+        for secret in ("vt-s3cret", "key-s3cret", "old-s3cret"):
+            assert secret not in text
+
+    def test_identity_settings_repr_hides_secrets(self, tmp_path):
+        from deep_agent.temporal.identity.settings import IdentitySettings
+
+        s = IdentitySettings(
+            sso_issuer_url="https://sso",
+            sso_client_id="agent",
+            sso_client_secret="client-s3cret",
+            vault_path=tmp_path,
+            vault_token="vt-s3cret",
+            encryption_key="key-s3cret",
+            encryption_key_previous="old-s3cret",
+            namespace=NAMESPACE,
+            agent_port=5002,
+        )
+        text = repr(s)
+        for secret in ("client-s3cret", "vt-s3cret", "key-s3cret", "old-s3cret"):
+            assert secret not in text
+        assert "agent" in text  # non-secret fields still shown
