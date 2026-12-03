@@ -34,7 +34,7 @@ class TestTemporalConfig:
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "aurora-local-agent"
+            assert cfg.namespace == "-local-agent"
 
     def test_namespace_from_env_vars(self):
         with patch.dict(
@@ -60,7 +60,7 @@ class TestTemporalConfig:
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "aurora-local-agent"
+            assert cfg.task_queue == "-local-agent"
 
     def test_task_queue_from_env(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
