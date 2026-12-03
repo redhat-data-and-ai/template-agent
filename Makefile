@@ -3,6 +3,32 @@
 # OpenShift namespace (can be overridden: make deploy openshift NAMESPACE=my-project)
 NAMESPACE ?= $(shell oc project -q 2>/dev/null)
 
+# Optional local Temporal server + Web UI (state lives in the pgvector Postgres).
+#   make local TEMPORAL=on       # agent on host,      TEMPORAL_HOST=localhost:7233
+#   make container TEMPORAL=on   # agent in container, TEMPORAL_HOST=temporal:7233
+#   gRPC: localhost:7233   UI: http://localhost:8233
+# Off by default. Accepts on/off, 1/0, true/false, yes/no.
+# To use another Temporal server instead, set TEMPORAL_HOST in .env or your shell
+# (see .env.example); a TEMPORAL_HOST you set always wins over the local default.
+TEMPORAL ?= off
+TEMPORAL_ON := $(filter on 1 true yes,$(TEMPORAL))
+TEMPORAL_CHECK = $(if $(and $(filter 1,$(words $(TEMPORAL))),$(filter on off 1 0 true false yes no,$(TEMPORAL))),,$(error TEMPORAL='$(TEMPORAL)' is not valid. Use TEMPORAL=on or TEMPORAL=off (also 1/0, true/false, yes/no)))
+comma := ,
+
+# Teardown helper: expands (in the shell) to `--profile temporal` only when a
+# Temporal container exists, so down/stop also removes it (and can then remove
+# the shared network) without "no such container" noise for everyone else.
+TEMPORAL_PROFILE_IF_EXISTS = $$( { podman container exists template-agent-temporal || podman container exists template-agent-temporal-ui; } && echo --profile temporal)
+
+ifneq ($(TEMPORAL_ON),)
+# `make local TEMPORAL=on`: runs after .env is sourced, so a TEMPORAL_HOST from
+# the shell or .env wins; otherwise point the agent at the local server.
+LOCAL_TEMPORAL_ENV = if [ -n "$${TEMPORAL_HOST:-}" ]; then echo "Note: TEMPORAL_HOST=$$TEMPORAL_HOST is set; the agent will use it, not the local Temporal server."; else TEMPORAL_HOST=localhost:7233; fi; export TEMPORAL_HOST;
+# `make container TEMPORAL=on`: compose reads TEMPORAL_HOST from the shell first,
+# then .env. Only export the in-network default when neither sets it.
+CONTAINER_TEMPORAL_ENV = th="$${TEMPORAL_HOST:-}"; [ -n "$$th" ] || th=$$(set -a; [ -f .env ] && . ./.env >/dev/null 2>&1; printf '%s' "$${TEMPORAL_HOST:-}"); if [ -n "$$th" ]; then echo "Note: TEMPORAL_HOST=$$th is set; the agent will use it, not the local Temporal server."; else export TEMPORAL_HOST=temporal:7233; fi;
+endif
+
 # Dependency checks
 deps:
 	@which uv > /dev/null && echo "uv: $(shell uv --version)" || (echo "Error: uv not found. Please install uv." && exit 1)
@@ -31,8 +57,8 @@ clean: ## Remove build artifacts, venv, and tear down compose stack
 	@echo "Stopping agent on port 5002 (if running)..."
 	@lsof -ti :5002 | xargs kill -9 2>/dev/null || true
 	@echo "Stopping compose stack (if running)..."
-	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile container down -v 2>/dev/null || true
-	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml stop pgvector redis opa 2>/dev/null || true
+	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile container --profile temporal down -v 2>/dev/null || true
+	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile temporal stop pgvector redis opa temporal temporal-ui 2>/dev/null || true
 	@podman rmi template-agent_template-agent 2>/dev/null || true
 	@echo "Cleaning up build artifacts..."
 	@rm -rf .venv
@@ -102,22 +128,56 @@ local-with-mock:
 	@echo "  Terminal 2: make local"
 
 local:
+	@$(TEMPORAL_CHECK)
 	@echo "Setting up local environment..."
 	@test -f .env 2>/dev/null || (echo "Creating .env from .env.example..." && cp .env.example .env 2>/dev/null) || true
 	@lsof -ti :5002 | xargs kill -9 2>/dev/null || true
+ifneq ($(TEMPORAL_ON),)
+	@# Fail early if something else (e.g. a local Kubernetes dev cluster) holds the Temporal ports.
+	@# Our own running Temporal containers are fine: they already own those ports.
+	@for pc in 7233:template-agent-temporal 8233:template-agent-temporal-ui; do \
+		p=$${pc%%:*}; c=$${pc#*:}; \
+		podman container inspect -f '{{.State.Running}}' $$c 2>/dev/null | grep -q true && continue; \
+		if lsof -nP -iTCP:$$p -sTCP:LISTEN >/dev/null 2>&1; then \
+			echo "Error: port $$p is already in use, so the local Temporal server/UI cannot start."; \
+			echo "  Another Temporal (e.g. a local Kubernetes dev cluster) may be running. See: lsof -nP -iTCP:$$p -sTCP:LISTEN"; \
+			echo "  Stop it, or use it instead: TEMPORAL_HOST=localhost:7233 make local  (without TEMPORAL=on)"; \
+			exit 1; \
+		fi; \
+	done
+endif
 	@echo "Cleaning up stale containers from previous naming scheme..."
 	@podman rm -f demo-pgvector demo-redis 2>/dev/null || true
-	@echo "Starting infrastructure (Postgres + Redis + OPA)..."
-	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml up -d pgvector redis opa
+	@echo "Starting infrastructure (Postgres + Redis + OPA$(if $(TEMPORAL_ON), + Temporal))..."
+	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml $(if $(TEMPORAL_ON),--profile temporal )up -d pgvector redis opa$(if $(TEMPORAL_ON), temporal)
 	@echo "Waiting for Postgres to be ready..."
 	@until podman exec template-agent-pgvector pg_isready -U postgres -q 2>/dev/null; do sleep 1; done
 	@podman exec template-agent-pgvector psql -U postgres -tc "SELECT 1 FROM pg_database WHERE datname='aegra'" | grep -q 1 \
 		|| podman exec template-agent-pgvector psql -U postgres -c "CREATE DATABASE aegra;"
+ifneq ($(TEMPORAL_ON),)
+	@# The worker gives up after 10 connection attempts, so wait for the server
+	@# (schema setup + default namespace) before starting the agent.
+	@echo "Waiting for Temporal to be healthy (up to 120s; first start creates its schema)..."
+	@i=0; until [ "$$(podman inspect --format '{{.State.Health.Status}}' template-agent-temporal 2>/dev/null)" = "healthy" ]; do \
+		if [ $$i -ge 120 ]; then \
+			echo "Error: template-agent-temporal is not healthy after 120s. Last 30 log lines:"; \
+			podman logs --tail 30 template-agent-temporal; \
+			exit 1; \
+		fi; \
+		sleep 2; i=$$((i+2)); \
+	done
+	@echo "Starting Temporal UI..."
+	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile temporal up -d temporal-ui
+endif
 	@echo "Starting agent with LangGraph Platform..."
 	@echo "API available at: http://localhost:5002"
-	@echo "Press Ctrl+C to stop the server (Postgres/Redis keep running — use 'make local-down' to stop them)"
+ifneq ($(TEMPORAL_ON),)
+	@echo "Temporal gRPC: localhost:7233"
+	@echo "Temporal UI:   http://localhost:8233"
+endif
+	@echo "Press Ctrl+C to stop the server (Postgres/Redis$(if $(TEMPORAL_ON),/Temporal) keep running — use 'make local-down' to stop them)"
 	@trap 'lsof -ti :5002 | xargs kill -INT 2>/dev/null || true; sleep 2; lsof -ti :5002 | xargs kill -9 2>/dev/null || true; exit 130' INT TERM; \
-	set -a; [ -f .env ] && . .env 2>/dev/null; set +a; \
+	set -a; [ -f .env ] && . .env 2>/dev/null; set +a; $(LOCAL_TEMPORAL_ENV)\
 	REDIS_BROKER_ENABLED=true \
 		POSTGRES_HOST=localhost \
 		POSTGRES_PORT=5432 \
@@ -128,23 +188,33 @@ local:
 		.venv/bin/aegra dev --port 5002 --no-db-check
 
 local-down:
+	@if podman container exists template-agent-temporal || podman container exists template-agent-temporal-ui; then \
+		export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile temporal stop temporal-ui temporal; \
+	fi
 	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml stop pgvector redis opa
 
 container:
+	@$(TEMPORAL_CHECK)
 	@test -f .env || (echo "Creating .env from .env.example..." && cp .env.example .env)
-	@echo "Starting stack: pgvector, redis, template-agent, jaeger"
+	@echo "Starting stack: pgvector, redis, template-agent, jaeger$(if $(TEMPORAL_ON),$(comma) temporal$(comma) temporal-ui)"
 	@echo "Agent:  http://localhost:5002"
 	@echo "Jaeger: http://localhost:16686"
+ifneq ($(TEMPORAL_ON),)
+	@echo "Temporal gRPC: localhost:7233 (the agent container uses temporal:7233)"
+	@echo "Temporal UI:   http://localhost:8233"
+	@echo "Note: compose sets ENABLE_AUTH=true for the agent container, so the workflow API needs a token here."
+	@echo "      Use 'make local TEMPORAL=on' to run workflows end to end without an IdP (see README)."
+endif
 	@export PODMAN_COMPOSE_SILENT=true; \
-	trap 'export PODMAN_COMPOSE_SILENT=true; podman-compose -f compose.yaml --profile observability down --timeout 10 2>/dev/null || true; exit 130' INT TERM; \
+	trap 'export PODMAN_COMPOSE_SILENT=true; podman-compose -f compose.yaml --profile observability$(if $(TEMPORAL_ON), --profile temporal) down --timeout 10 2>/dev/null || true; exit 130' INT TERM; $(CONTAINER_TEMPORAL_ENV)\
 	ENABLE_OTEL=true \
 	OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317 \
 	ENABLE_OTEL_TRACES=true \
 	OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://jaeger:4317 \
-	podman-compose --profile observability --no-ansi up --build --force-recreate --remove-orphans --timeout=60
+	podman-compose --profile observability$(if $(TEMPORAL_ON), --profile temporal) --no-ansi up --build --force-recreate --remove-orphans --timeout=60
 
 container-down:
-	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile observability down
+	@export PODMAN_COMPOSE_SILENT=true && podman-compose -f compose.yaml --profile observability $(TEMPORAL_PROFILE_IF_EXISTS) down
 
 # ---------------------------------------------------------------------------
 # Development environment targets

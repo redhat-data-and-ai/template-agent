@@ -35,6 +35,8 @@ make install     # creates venv, installs deps + pre-commit hooks
 make local       # pgvector + redis in compose; agent on host → :5002
 ```
 
+Need workflows and schedules? Add `TEMPORAL=on` to start a local Temporal server and Web UI as well. It's off by default. See [Local Temporal (optional)](#local-temporal-optional).
+
 `make install` sets up pre-commit hooks (`gitleaks` and `detect-private-key`). Also enable [GitHub Secret Scanning](https://docs.github.com/en/code-security/concepts/secret-security/secret-scanning) and [Push Protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection) on the repository for defense in depth.
 
 Verify in another terminal:
@@ -46,6 +48,60 @@ curl http://localhost:5002/health
 Copy `.env.example` to `.env` before first run (or let `make local` create it) and set `GOOGLE_APPLICATION_CREDENTIALS_CONTENT`.
 
 **MCP and UI are separate repos** — this project runs the agent and its dependencies (Postgres, Redis) only. Clone and run [template-mcp-server](https://github.com/redhat-data-and-ai/template-mcp-server) and [template-ui](https://github.com/redhat-data-and-ai/template-ui) when needed.
+
+### Local Temporal (optional)
+
+The workflow features (Temporal worker, schedules, workflow API) need a Temporal server. The agent turns them on only when `TEMPORAL_HOST` is set. Without it, the agent logs `temporal_worker_disabled` and everything else works as usual.
+
+**Temporal is opt-in.** A plain `make local` or `make container` does not start it. To run a local Temporal server and its Web UI, add `TEMPORAL=on`:
+
+```bash
+make local TEMPORAL=on       # agent on host; uses TEMPORAL_HOST=localhost:7233
+make container TEMPORAL=on   # agent in a container; uses TEMPORAL_HOST=temporal:7233
+```
+
+`TEMPORAL` accepts `on`/`off`, `1`/`0`, `true`/`false` and `yes`/`no`. Any other value stops with an error.
+
+| What | Where |
+|---|---|
+| Temporal gRPC (for SDKs and the `temporal` CLI) | `localhost:7233` (not HTTP) |
+| Temporal Web UI | http://localhost:8233 |
+| Namespace / task queue | `default` / `durable-workflows` |
+
+What `TEMPORAL=on` does:
+
+- Starts two extra containers from the `temporal` compose profile: `temporal` (`temporalio/auto-setup`) and `temporal-ui` (`temporalio/ui`).
+- `make local TEMPORAL=on` waits up to 120s for the server to be healthy before it starts the agent. On the first run it also creates the schema. If the server isn't healthy in time, it prints the last 30 lines of the server log and stops.
+- Sets `TEMPORAL_HOST` for the agent, unless you have already set it (see below).
+
+**Where the data lives.** Temporal stores its state in the same pgvector Postgres the agent uses, in two extra databases, `temporal` and `temporal_visibility`. No extra volume is created. Schedules and workflow history survive `make local-down` and restarts. `make clean` deletes the pgvector volume, so it **wipes all Temporal state** as well.
+
+**Stopping.** `make local-down`, `make container-down` and `make clean` also stop and remove the Temporal containers when they exist.
+
+**Using a different Temporal server.** Set `TEMPORAL_HOST` to its gRPC address in `.env` or your shell. You don't need `TEMPORAL=on`:
+
+```bash
+TEMPORAL_HOST=temporal.example.com:7233 make local
+```
+
+A `TEMPORAL_HOST` you set always wins. If you also pass `TEMPORAL=on`, the local containers still start, but the agent uses your server and `make` prints a note saying so. With `make container`, the address must be reachable from inside the agent container. For a server on your machine, use `host.containers.internal:7233`, not `localhost`.
+
+For a secured server, also set the following (all documented in [`.env.example`](./.env.example)):
+
+- `TEMPORAL_TLS=true` for TLS.
+- `TEMPORAL_SERVER_CLIENT_ID` / `TEMPORAL_SERVER_CLIENT_SECRET` if the server requires a JWT. The token is fetched from `TEMPORAL_AUTH_TOKEN_URL`.
+- `TEMPORAL_NAMESPACE` if you don't use `default`.
+
+Leave all of these unset for the local server. It runs without TLS or auth.
+
+**Port clash.** The local server binds host ports 7233 and 8233. If something else already holds them, `make local TEMPORAL=on` stops with an error before it starts anything. A common cause is a Kubernetes dev cluster that publishes its own Temporal on the same ports. Stop that, or use it instead with `TEMPORAL_HOST=localhost:7233 make local`.
+
+**Known limitation in `make container`.** `compose.yaml` hardcodes `ENABLE_AUTH=true` for the agent container. With no identity provider configured:
+
+- the workflow API needs a bearer token;
+- scheduled runs that the worker triggers may fail with 401, because the worker has no service account (`TEMPORAL_AUTH_*`) to log in with.
+
+`make local TEMPORAL=on` uses `ENABLE_AUTH=false` from `.env.example` and is the path that works end to end without auth. To use container mode, configure your IdP with `SSO_*` and the worker's service account with `TEMPORAL_AUTH_*` (see `.env.example`).
 
 ## API
 
@@ -143,6 +199,12 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `OPA_POLICY_GIT_AUTH_TOKEN` | — | Git token/password for private policy repos |
 | `OPA_POLICY_GIT_SSL_VERIFY` | `true` | Verify SSL certificates during git operations |
 | `OPA_POLL_INTERVAL` | `2` | Seconds between policy hot-reload polls |
+| `TEMPORAL_HOST` | — | Temporal gRPC address; workflows are off when unset. Set for you by `make local/container TEMPORAL=on` ([details](#local-temporal-optional)) |
+| `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
+| `TEMPORAL_TASK_QUEUE` | `durable-workflows` | Task queue the in-process worker polls |
+| `TEMPORAL_TLS` | `false` | TLS for the Temporal gRPC connection |
+| `TEMPORAL_SERVER_CLIENT_ID` / `_SECRET` | — | JWT client for a secured Temporal server (unset locally) |
+| `TEMPORAL_AUTH_*` | — | Worker service account for outbound calls to the agent (not `SSO_*`); see `.env.example` |
 
 See [`.env.example`](./.env.example) for the full list including OpenTelemetry and MongoDB token-usage settings.
 
@@ -181,7 +243,7 @@ Groups and accessibility are set in the YAML front matter of `config/agent/PROMP
 accessibility: public
 groups:
   - role: owners
-    group: aifactory-template-owner
+    group: template-owner
   - role: admins
     group: team-admins
   - role: builders
@@ -402,7 +464,7 @@ If neither variable is set, or the download fails, the container starts normally
 ## Deployment
 
 ```bash
-make container
+make container               # add TEMPORAL=on for a local Temporal server + UI
 ```
 
 For production: configure TLS (`SSL_KEYFILE`, `SSL_CERTFILE`), use managed PostgreSQL and Redis, set `AGENT_PUBLIC_BASE_URL` to your HTTPS URL, and enable Langfuse tracing.
