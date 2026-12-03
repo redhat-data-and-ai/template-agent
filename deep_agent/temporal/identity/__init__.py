@@ -24,7 +24,7 @@ from deep_agent.temporal.identity.constants import (
     SA_REGISTRATION_WINDOW_SECONDS,
     TOKEN_REFRESH_SKEW_SECONDS,
 )
-from deep_agent.temporal.identity.settings import IdentitySettings, role_policy
+from deep_agent.temporal.identity.settings import IdentitySettings
 from deep_agent.temporal.identity.sso import SSOClient
 from deep_agent.temporal.identity.vault import LocalVault
 from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
@@ -70,16 +70,6 @@ class IdentityContainer:
             ),
             refresh_skew_seconds=TOKEN_REFRESH_SKEW_SECONDS,
         )
-
-    def check_config(self) -> None:
-        """Log invalid scheduling settings at startup. Never stops the agent.
-
-        Chat keeps working; scheduling endpoints return 503 until fixed.
-        """
-        try:
-            role_policy()
-        except ValueError as exc:
-            logger.error("scheduling_disabled", reason=str(exc))
 
     async def reencrypt_on_startup(self) -> None:
         """After a key rotation, move this agent's SA files to the new key.

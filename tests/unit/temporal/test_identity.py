@@ -675,18 +675,6 @@ class TestRolePolicy:
         with pytest.raises(DeveloperAccessRequired):
             await ScheduleAuthorizer(broker, resolver).developer(MagicMock())
 
-    def test_startup_check_logs_but_does_not_raise(self):
-        from deep_agent.temporal.identity import IdentityContainer
-
-        app = MagicMock(SCHEDULE_DEVELOPER_ROLES="owners,typo")
-        with (
-            patch("deep_agent.src.settings.settings", app),
-            patch("deep_agent.temporal.identity.logger") as log,
-        ):
-            IdentityContainer().check_config()  # agent keeps starting
-        log.error.assert_called_once()
-        assert "unknown role" in log.error.call_args.kwargs["reason"]
-
     def test_bad_config_disables_scheduling_with_503(self):
         from deep_agent.temporal.identity.errors import SchedulingDisabled
 
@@ -967,12 +955,11 @@ class TestStartupHooks:
             assert container.settings == "loaded"
         load.assert_called_once()
 
-    async def test_lifespan_checks_config_then_reencrypts_then_starts_worker(self):
+    async def test_lifespan_reencrypts_then_starts_worker(self):
         from deep_agent.aegra import http_app
 
         calls: list[str] = []
         container = MagicMock()
-        container.check_config = MagicMock(side_effect=lambda: calls.append("check"))
         container.reencrypt_on_startup = AsyncMock(
             side_effect=lambda: calls.append("reencrypt")
         )
@@ -990,7 +977,7 @@ class TestStartupHooks:
         ):
             async with http_app._lifespan(MagicMock()):
                 pass
-        assert calls == ["check", "reencrypt", "worker"]
+        assert calls == ["reencrypt", "worker"]
 
     async def test_lifespan_continues_on_bad_role_config(self):
         from deep_agent.aegra import http_app

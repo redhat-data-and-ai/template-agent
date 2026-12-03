@@ -100,7 +100,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     from deep_agent.temporal.identity import identity
     from deep_agent.temporal.worker import start_worker, stop_worker
 
-    identity.check_config()
     await identity.reencrypt_on_startup()
     start_worker()
 
