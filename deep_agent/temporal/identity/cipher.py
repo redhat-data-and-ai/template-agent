@@ -1,6 +1,6 @@
 """Fernet encryption for SA credentials.
 
-The BFF encrypts; only the broker decrypts. The previous key is accepted
+The client encrypts; only the broker decrypts. The previous key is accepted
 during rotation, and ``decrypt`` reports when it was used.
 """
 
