@@ -41,7 +41,7 @@ class TestTemporalConfig:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "aif-workflows"
+            assert cfg.task_queue == "durable-workflows"
 
     def test_task_queue_from_env(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
@@ -72,29 +72,29 @@ class TestTemporalConfig:
             assert cfg.agent_base_url == "http://localhost:6000"
 
     def test_sa_username_from_env(self):
-        with patch.dict(os.environ, {"AIF_AUTH_USERNAME": "my-sa"}, clear=False):
+        with patch.dict(os.environ, {"TEMPORAL_AUTH_USERNAME": "my-sa"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.sa_username == "my-sa"
 
     def test_sa_username_default_empty(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_AUTH_USERNAME", None)
+            os.environ.pop("TEMPORAL_AUTH_USERNAME", None)
             cfg = TemporalConfig()
             assert cfg.sa_username == ""
 
     def test_ssl_verify_default_true(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_SSL_VERIFY", None)
+            os.environ.pop("TEMPORAL_SSL_VERIFY", None)
             cfg = TemporalConfig()
             assert cfg.ssl_verify is True
 
     def test_ssl_verify_false(self):
-        with patch.dict(os.environ, {"AIF_SSL_VERIFY": "false"}, clear=False):
+        with patch.dict(os.environ, {"TEMPORAL_SSL_VERIFY": "false"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 
     def test_ssl_verify_zero(self):
-        with patch.dict(os.environ, {"AIF_SSL_VERIFY": "0"}, clear=False):
+        with patch.dict(os.environ, {"TEMPORAL_SSL_VERIFY": "0"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 

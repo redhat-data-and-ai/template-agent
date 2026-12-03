@@ -840,7 +840,7 @@ class TestDeriveBaseDn:
             assert svc._derive_base_dn() == "dc=a,dc=b"
 
 
-# ── search retry log levels (RHITAIF-1927) ──────────────────────────────────
+# ── search retry log levels ─────────────────────────────────────────────────
 
 
 @contextmanager

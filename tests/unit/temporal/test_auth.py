@@ -10,23 +10,23 @@ from deep_agent.temporal.auth import TemporalAuthProvider
 
 @pytest.fixture()
 def _auth_env(monkeypatch):
-    monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso.example/token")
-    monkeypatch.setenv("AIF_AUTH_CLIENT_ID", "test-client")
-    monkeypatch.setenv("AIF_AUTH_CLIENT_SECRET", "test-secret")
-    monkeypatch.setenv("AIF_AUTH_USERNAME", "sa-user")
-    monkeypatch.setenv("AIF_AUTH_PASSWORD", "sa-pass")
-    monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "temporal-client")
-    monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "temporal-secret")
+    monkeypatch.setenv("TEMPORAL_AUTH_TOKEN_URL", "https://sso.example/token")
+    monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_ID", "test-client")
+    monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("TEMPORAL_AUTH_USERNAME", "sa-user")
+    monkeypatch.setenv("TEMPORAL_AUTH_PASSWORD", "sa-pass")
+    monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_ID", "temporal-client")
+    monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_SECRET", "temporal-secret")
 
 
 @pytest.fixture()
 def _no_auth_env(monkeypatch):
     for key in [
-        "AIF_AUTH_TOKEN_URL",
-        "AIF_AUTH_CLIENT_ID",
-        "AIF_AUTH_CLIENT_SECRET",
-        "AIF_AUTH_TEMPORAL_CLIENT_ID",
-        "AIF_AUTH_TEMPORAL_CLIENT_SECRET",
+        "TEMPORAL_AUTH_TOKEN_URL",
+        "TEMPORAL_AUTH_CLIENT_ID",
+        "TEMPORAL_AUTH_CLIENT_SECRET",
+        "TEMPORAL_SERVER_CLIENT_ID",
+        "TEMPORAL_SERVER_CLIENT_SECRET",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -41,9 +41,9 @@ class TestEnabled:
         assert auth.enabled is False
 
     def test_disabled_when_no_client_id(self, monkeypatch):
-        monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso/token")
-        monkeypatch.delenv("AIF_AUTH_CLIENT_ID", raising=False)
-        monkeypatch.delenv("AIF_AUTH_CLIENT_ID", raising=False)
+        monkeypatch.setenv("TEMPORAL_AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.delenv("TEMPORAL_AUTH_CLIENT_ID", raising=False)
+        monkeypatch.delenv("TEMPORAL_AUTH_CLIENT_ID", raising=False)
         auth = TemporalAuthProvider()
         assert auth.enabled is False
 
@@ -54,22 +54,22 @@ class TestTemporalAuthEnabled:
         assert auth.temporal_auth_enabled is True
 
     def test_false_when_missing_client_id(self, monkeypatch):
-        monkeypatch.delenv("AIF_AUTH_TEMPORAL_CLIENT_ID", raising=False)
+        monkeypatch.delenv("TEMPORAL_SERVER_CLIENT_ID", raising=False)
         auth = TemporalAuthProvider()
         assert auth.temporal_auth_enabled is False
 
     def test_false_when_missing_secret(self, monkeypatch):
-        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "tc")
-        monkeypatch.delenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", raising=False)
+        monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_ID", "tc")
+        monkeypatch.delenv("TEMPORAL_SERVER_CLIENT_SECRET", raising=False)
         auth = TemporalAuthProvider()
         assert auth.temporal_auth_enabled is False
 
     def test_false_when_same_as_gw(self, monkeypatch):
-        monkeypatch.setenv("AIF_AUTH_TOKEN_URL", "https://sso/token")
-        monkeypatch.setenv("AIF_AUTH_CLIENT_ID", "same-id")
-        monkeypatch.setenv("AIF_AUTH_CLIENT_SECRET", "same-secret")
-        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "same-id")
-        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "same-secret")
+        monkeypatch.setenv("TEMPORAL_AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_ID", "same-id")
+        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_SECRET", "same-secret")
+        monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_ID", "same-id")
+        monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_SECRET", "same-secret")
         auth = TemporalAuthProvider()
         assert auth.temporal_auth_enabled is False
 
@@ -144,10 +144,10 @@ class TestTemporalMetadata:
         assert metadata == {}
 
     async def test_returns_empty_when_same_creds(self, monkeypatch):
-        monkeypatch.setenv("AIF_AUTH_CLIENT_ID", "same")
-        monkeypatch.setenv("AIF_AUTH_CLIENT_SECRET", "same")
-        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_ID", "same")
-        monkeypatch.setenv("AIF_AUTH_TEMPORAL_CLIENT_SECRET", "same")
+        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_ID", "same")
+        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_SECRET", "same")
+        monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_ID", "same")
+        monkeypatch.setenv("TEMPORAL_SERVER_CLIENT_SECRET", "same")
         auth = TemporalAuthProvider()
         assert await auth.temporal_metadata() == {}
 
