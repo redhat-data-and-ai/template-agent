@@ -120,3 +120,62 @@ class TestLoopbackClient:
         async with _client(handler) as client:
             chunks = [c async for c in client.stream_run("t1", "r1")]
         assert b"".join(chunks).startswith(b"event: values")
+
+
+class TestClientCoverage:
+    async def test_undecodable_token_counts_as_expired(self):
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh",
+            new=AsyncMock(return_value=("new-at", "new-rt")),
+        ):
+            headers = await CallerToken("not-a-jwt", "rt").headers()
+        assert headers["Authorization"] == "Bearer new-at"
+
+    async def test_crud_calls_hit_expected_paths(self):
+        seen: list[tuple[str, str]] = []
+
+        def handler(request):
+            seen.append((request.method, request.url.path))
+            if request.method == "PATCH":
+                return httpx.Response(204)
+            return httpx.Response(
+                200, json={"thread_id": "t1", "run_id": "r1", "status": "success"}
+            )
+
+        async with _client(handler) as client:
+            assert (await client.create_thread({"a": 1}))["thread_id"] == "t1"
+            assert (await client.get_thread("t1"))["thread_id"] == "t1"
+            await client.patch_thread_metadata("t1", {"x": 1})
+            assert (await client.start_run("t1", {}))["run_id"] == "r1"
+            assert (await client.get_run("t1", "r1"))["status"] == "success"
+            assert (await client.get_state("t1"))["thread_id"] == "t1"
+        assert seen == [
+            ("POST", "/threads"),
+            ("GET", "/threads/t1"),
+            ("PATCH", "/threads/t1"),
+            ("POST", "/threads/t1/runs"),
+            ("GET", "/threads/t1/runs/r1"),
+            ("GET", "/threads/t1/state"),
+        ]
+
+    async def test_stream_error_status_raises(self):
+        async with _client(lambda r: httpx.Response(404, json={"detail": "gone"})) as c:
+            with pytest.raises(LoopbackError) as exc:
+                async for _ in c.stream_run("t1", "r1"):
+                    pass
+        assert exc.value.status_code == 404
+        assert exc.value.detail == "gone"
+
+    @pytest.mark.parametrize(
+        ("response", "detail"),
+        [
+            (httpx.Response(500, text="plain failure"), "plain failure"),
+            (httpx.Response(500, json=["a", "b"]), "['a', 'b']"),
+            (httpx.Response(500, json={"message": "m"}), "m"),
+        ],
+    )
+    async def test_short_detail_shapes(self, response, detail):
+        async with _client(lambda r: response) as client:
+            with pytest.raises(LoopbackError) as exc:
+                await client.get_state("t1")
+        assert exc.value.detail == detail

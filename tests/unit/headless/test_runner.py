@@ -291,3 +291,67 @@ class TestDriveEvents:
             ("run_started", "r2"),
             ("finished", "r2"),
         ]
+
+
+class TestRunnerCoverage:
+    async def test_existing_thread_is_reused(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+        result = await _runner(client).run(_req(thread_id="t1"))
+        assert result.thread_id == "t1"
+        assert not hasattr(client, "thread_metadata")  # no new thread created
+
+    async def test_missing_thread_id_raises(self):
+        client = FakeClient({}, {})
+
+        async def no_thread(metadata):
+            return {}
+
+        client.create_thread = no_thread
+        with pytest.raises(LoopbackError) as exc:
+            await _runner(client).run(_req())
+        assert exc.value.status_code == 502
+
+    async def test_missing_run_id_on_start_raises(self):
+        client = FakeClient({}, {})
+
+        async def no_run(thread_id, body):
+            return {}
+
+        client.start_run = no_run
+        with pytest.raises(LoopbackError) as exc:
+            await _runner(client).run(_req())
+        assert exc.value.status_code == 502
+
+    async def test_resume_non_409_error_propagates(self):
+        client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
+        client.resume_error = LoopbackError(500, "boom")
+        with pytest.raises(LoopbackError) as exc:
+            await _runner(client).run(_req())
+        assert exc.value.status_code == 500
+
+    async def test_poll_retries_transport_error(self):
+        import httpx
+
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+        orig = client.get_run
+        calls = {"n": 0}
+
+        async def flaky(thread_id, run_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ConnectError("reset")
+            return await orig(thread_id, run_id)
+
+        client.get_run = flaky
+        assert (await _runner(client).run(_req())).status == "success"
+
+    async def test_record_failure_does_not_lose_result(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+
+        async def broken(thread_id, metadata):
+            raise LoopbackError(500, "db down")
+
+        client.patch_thread_metadata = broken
+        result = await _runner(client).run(_req())
+        assert result.status == "success"
+        assert result.output == "final answer"

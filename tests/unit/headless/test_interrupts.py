@@ -150,3 +150,9 @@ class TestPerCallMode:
         assert decide([intr], ApprovePolicy()).stop_reason is (
             StopReason.UNKNOWN_INTERRUPT
         )
+
+
+def test_malformed_review_config_entries_are_ignored():
+    intr = _hitl(ID_A, "t1")
+    intr["value"]["review_configs"].insert(0, "not-a-dict")
+    assert decide([intr], ApprovePolicy()).approve

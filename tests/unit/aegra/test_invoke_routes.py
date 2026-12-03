@@ -1,5 +1,6 @@
 """Tests for POST /invoke."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -194,3 +195,94 @@ class TestEndFrameFilter:
 
         out = b"".join([c async for c in _without_end_frames(chunks())])
         assert out == b"event: values\ndata: 1\n\nevent: values\ndata: 2\n\n"
+
+
+class TestInvokeCoverage:
+    def test_token_source_uses_caller_token_when_auth_on(self):
+        from deep_agent.aegra.invoke_routes import _token_source
+        from deep_agent.headless.client import CallerToken
+
+        request = MagicMock()
+        request.headers = {
+            "authorization": "Bearer abc.def.ghi",
+            "x-user-refresh-token": "rt",
+        }
+        with patch("deep_agent.aegra.auth.ENABLE_AUTH", True):
+            source = _token_source(request)
+        assert isinstance(source, CallerToken)
+        assert source._access == "abc.def.ghi"
+        assert source._refresh == "rt"
+
+    def test_unexpected_start_error_closes_client(self, env):
+        closed: list[bool] = []
+
+        class TrackingClient(FakeClient):
+            async def aclose(self):
+                closed.append(True)
+
+        env.runner.start_error = RuntimeError("boom")
+        with patch(f"{M}.LoopbackClient", TrackingClient):
+            client = TestClient(env.client.app, raise_server_exceptions=False)
+            r = client.post("/invoke", json={"message": "hi", "async": True})
+        assert r.status_code == 500
+        assert closed == [True]
+
+    async def test_background_failure_is_logged_and_client_closed(self):
+        from deep_agent.aegra.invoke_routes import _background_tasks, _start_background
+
+        class Boom:
+            async def drive(self, req, thread_id, run_id):
+                raise RuntimeError("crash")
+                yield  # pragma: no cover
+
+        client = FakeClient()
+        resp = _start_background(Boom(), client, MagicMock(), "t1", "r1")
+        assert resp.status_code == 200
+        await asyncio.gather(*list(_background_tasks))
+        assert client.closed
+
+    async def test_stream_skips_runs_after_deadline_and_reports_errors(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                raise LoopbackError(503, "agent down")
+
+        client = FakeClient()
+        req = MagicMock(timeout_s=0)
+        out = b"".join([c async for c in _stream(Runner(), client, req, "t1", "r1")])
+        assert b"event: values" not in out  # deadline already passed: not streamed
+        assert b"event: error" in out and b"agent down" in out
+        assert client.closed
+
+    async def test_stream_timeout_hands_back_to_runner(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class SlowClient(FakeClient):
+            async def stream_run(self, thread_id, run_id):
+                yield b"event: values\ndata: 1\n\n"
+                await asyncio.sleep(10)
+                yield b"never"
+
+        result = RunResult("t1", "r1", "timeout", detail="run exceeded 1s")
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                yield RunEvent("finished", "r1", result=result)
+
+        req = MagicMock(timeout_s=0.2)
+        out = b"".join(
+            [c async for c in _stream(Runner(), SlowClient(), req, "t1", "r1")]
+        )
+        assert b"event: values" in out
+        assert b"never" not in out
+        assert b'"status": "timeout"' in out
+
+    async def test_end_frame_filter_flushes_trailing_partial_frame(self):
+        async def chunks():
+            yield b"event: values\ndata: 1\n\nevent: values\ndata: tail"
+
+        out = b"".join([c async for c in _without_end_frames(chunks())])
+        assert out.endswith(b"event: values\ndata: tail")
