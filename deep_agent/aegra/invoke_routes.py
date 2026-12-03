@@ -149,10 +149,10 @@ _SSE_FRAME_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 
 
 async def _without_end_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """Pass SSE frames through, dropping ``event: end`` frames.
+    r"""Pass SSE frames through, dropping ``event: end`` frames.
 
-    Frames may end with ``\\r\\n\\r\\n`` (Aegra's heartbeat), ``\\n\\n`` or
-    ``\\r\\r``, so split on whichever blank line comes first.
+    Frames may end with ``\r\n\r\n`` (Aegra's heartbeat), ``\n\n`` or
+    ``\r\r``, so split on whichever blank line comes first.
     """
     buffer = b""
     async for chunk in chunks:
