@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
+from deep_agent.src.ldap.prompt_config import ROLE_HIERARCHY
 from deep_agent.temporal.identity.constants import DEFAULT_AGENT_NAME, SSO_TOKEN_PATH
-from deep_agent.temporal.identity.entities import AgentNamespace
+from deep_agent.temporal.identity.entities import AgentNamespace, RolePolicy
 
 
 @dataclass(frozen=True)
@@ -46,3 +48,32 @@ class IdentitySettings:
             ),
             agent_port=app.AGENT_PORT,
         )
+
+
+def parse_roles(raw: str, setting: str) -> frozenset[str]:
+    """Comma-separated role names → set. Raises ``ValueError`` on unknown names."""
+    roles = frozenset(r.strip().lower() for r in raw.split(",") if r.strip())
+    if not roles:
+        raise ValueError(f"{setting} must list at least one role")
+    unknown = roles - set(ROLE_HIERARCHY)
+    if unknown:
+        raise ValueError(
+            f"{setting} has unknown role(s) {sorted(unknown)}; "
+            f"valid roles: {sorted(ROLE_HIERARCHY)}"
+        )
+    return roles
+
+
+@lru_cache(maxsize=1)
+def role_policy() -> RolePolicy:
+    """Developer and admin roles from settings, validated once."""
+    from deep_agent.src.settings import settings as app
+
+    developers = parse_roles(app.SCHEDULE_DEVELOPER_ROLES, "SCHEDULE_DEVELOPER_ROLES")
+    admins = parse_roles(app.SCHEDULE_ADMIN_ROLES, "SCHEDULE_ADMIN_ROLES")
+    if not admins <= developers:
+        raise ValueError(
+            "SCHEDULE_ADMIN_ROLES must be a subset of SCHEDULE_DEVELOPER_ROLES "
+            f"(not developers: {sorted(admins - developers)})"
+        )
+    return RolePolicy(developer_roles=developers, admin_roles=admins)

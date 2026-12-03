@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from deep_agent.src.ldap.prompt_config import PRIVILEGED_ROLES
-
 # ── Defaults ─────────────────────────────────────────────────────────────────
 DEFAULT_AGENT_NAME = "local-agent"  # when DEPLOYED_AGENT_NAME is unset
 DEFAULT_TOKEN_TTL_SECONDS = 300
@@ -41,7 +39,5 @@ VAULT_USER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$"
 
 # ── LDAP roles ───────────────────────────────────────────────────────────────
 ROLE_DENIED = "denied"
-# May add SAs and schedule workflows (same set as eval's developer_only).
-DEVELOPER_ROLES = frozenset(PRIVILEGED_ROLES)
-# May also manage other users' schedules.
-SCHEDULE_ADMIN_ROLES = frozenset({"owners", "admins"})
+# Which roles are developers / admins is configured: SCHEDULE_DEVELOPER_ROLES,
+# SCHEDULE_ADMIN_ROLES (see settings.role_policy).

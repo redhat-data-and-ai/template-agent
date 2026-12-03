@@ -17,6 +17,7 @@ from deep_agent.temporal.identity.entities import (
     AgentNamespace,
     Caller,
     Owner,
+    RolePolicy,
     SACredentials,
     ServiceAccountRecord,
     TokenBundle,
@@ -610,3 +611,86 @@ class TestReencryptOnStartup:
         container = self._container()
         container.broker.reencrypt_all.side_effect = VaultAccessDenied()
         await container.reencrypt_on_startup()  # startup continues
+
+
+# ── Configurable roles ───────────────────────────────────────────────────────
+
+
+class TestRolePolicy:
+    @pytest.fixture(autouse=True)
+    def _fresh_cache(self):
+        from deep_agent.temporal.identity.settings import role_policy
+
+        role_policy.cache_clear()
+        yield
+        role_policy.cache_clear()
+
+    def _load(self, developers, admins):
+        from deep_agent.temporal.identity.settings import role_policy
+
+        app = MagicMock(
+            SCHEDULE_DEVELOPER_ROLES=developers, SCHEDULE_ADMIN_ROLES=admins
+        )
+        with patch("deep_agent.src.settings.settings", app):
+            return role_policy()
+
+    def test_defaults(self):
+        policy = self._load("owners,admins,builders", "owners,admins")
+        assert policy.developer_roles == {"owners", "admins", "builders"}
+        assert policy.admin_roles == {"owners", "admins"}
+
+    def test_spaces_and_case_ignored(self):
+        policy = self._load(" Owners , ADMINS ", "owners")
+        assert policy.developer_roles == {"owners", "admins"}
+
+    @pytest.mark.parametrize(
+        ("developers", "admins", "message"),
+        [
+            ("owners,maintainers", "owners", "unknown role"),
+            ("", "owners", "at least one role"),
+            ("owners", "owners,admins", "subset"),
+        ],
+    )
+    def test_invalid_config_raises(self, developers, admins, message):
+        with pytest.raises(ValueError, match=message):
+            self._load(developers, admins)
+
+    def test_custom_policy_changes_who_is_a_developer(self):
+        strict = RolePolicy(
+            developer_roles=frozenset({"owners"}), admin_roles=frozenset({"owners"})
+        )
+        assert not Caller(ALICE, "builders", strict).is_developer
+        assert Caller(ALICE, "owners", strict).is_developer
+        assert Caller(ALICE, None, strict).is_developer  # auth disabled
+
+    def test_users_can_be_developers_if_configured(self):
+        open_policy = RolePolicy(
+            developer_roles=frozenset({"owners", "admins", "builders", "users"}),
+            admin_roles=frozenset({"owners"}),
+        )
+        assert Caller(ALICE, "users", open_policy).is_developer
+        assert not Caller(ALICE, "admins", open_policy).is_schedule_admin
+
+    async def test_authorizer_uses_policy(self, broker):
+        from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
+        from deep_agent.temporal.identity.errors import DeveloperAccessRequired
+
+        strict = RolePolicy(
+            developer_roles=frozenset({"owners"}), admin_roles=frozenset({"owners"})
+        )
+        resolver = MagicMock()
+        resolver.resolve = AsyncMock(return_value=Caller(ALICE, "builders", strict))
+        with pytest.raises(DeveloperAccessRequired):
+            await ScheduleAuthorizer(broker, resolver).developer(MagicMock())
+
+    def test_startup_check_fails_on_bad_config(self):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        app = MagicMock(
+            SCHEDULE_DEVELOPER_ROLES="owners,typo", SCHEDULE_ADMIN_ROLES="owners"
+        )
+        with (
+            patch("deep_agent.src.settings.settings", app),
+            pytest.raises(ValueError, match="unknown role"),
+        ):
+            IdentityContainer().check_config()

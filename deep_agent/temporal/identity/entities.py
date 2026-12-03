@@ -7,11 +7,6 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from deep_agent.temporal.identity.constants import (
-    DEVELOPER_ROLES,
-    SCHEDULE_ADMIN_ROLES,
-)
-
 
 @dataclass(frozen=True)
 class AgentNamespace:
@@ -135,21 +130,44 @@ class ServiceAccountRecord:
 
 
 @dataclass(frozen=True)
+class RolePolicy:
+    """Which LDAP roles are developers, and which developers are admins."""
+
+    developer_roles: frozenset[str]
+    admin_roles: frozenset[str]
+
+    def is_developer(self, role: str | None) -> bool:
+        """``None`` (auth disabled, local dev) is allowed."""
+        return role is None or role in self.developer_roles
+
+    def is_admin(self, role: str | None) -> bool:
+        """May manage other users' schedules."""
+        return role in self.admin_roles
+
+
+def _configured_policy() -> RolePolicy:
+    from deep_agent.temporal.identity.settings import role_policy
+
+    return role_policy()
+
+
+@dataclass(frozen=True)
 class Caller:
     """An authenticated HTTP caller and their LDAP role."""
 
     owner: Owner
     ldap_role: str | None
+    policy: RolePolicy = field(default_factory=_configured_policy, repr=False)
 
     @property
     def is_developer(self) -> bool:
-        """Owners, admins or builders. ``None`` (auth disabled) is allowed."""
-        return self.ldap_role is None or self.ldap_role in DEVELOPER_ROLES
+        """Role is in ``SCHEDULE_DEVELOPER_ROLES`` (or auth is disabled)."""
+        return self.policy.is_developer(self.ldap_role)
 
     @property
     def is_schedule_admin(self) -> bool:
-        """Owners or admins: may manage other users' schedules."""
-        return self.ldap_role in SCHEDULE_ADMIN_ROLES
+        """Role is in ``SCHEDULE_ADMIN_ROLES``."""
+        return self.policy.is_admin(self.ldap_role)
 
 
 @dataclass(frozen=True)
