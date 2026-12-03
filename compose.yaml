@@ -25,6 +25,19 @@
 ##
 ## Services (observability profile):
 ##   jaeger                - Jaeger UI for trace visualization (UI :16686)
+##
+## Temporal profile (optional, off by default): local Temporal server + Web UI
+##   make local TEMPORAL=on       - also starts temporal + temporal-ui; agent on host
+##                                  gets TEMPORAL_HOST=localhost:7233
+##   make container TEMPORAL=on   - adds --profile temporal; agent container gets
+##                                  TEMPORAL_HOST=temporal:7233
+##   A TEMPORAL_HOST you set in your shell or .env always wins (remote server).
+##   State lives in the pgvector Postgres (DBs temporal + temporal_visibility),
+##   so `make clean` (which deletes the pgvector volume) also wipes it.
+##
+## Services (temporal profile):
+##   temporal              - Temporal server, auto-setup on pgvector (gRPC :7233)
+##   temporal-ui           - Temporal Web UI (http://localhost:8233)
 
 services:
   pgvector:
@@ -113,6 +126,11 @@ services:
       # the container, since that is how you re-enable probe logging to debug
       # a failing probe. `:-` would silently reset it to the defaults.
       - LOG_EXCLUDE_PATHS=${LOG_EXCLUDE_PATHS-/health,/live,/ready}
+      # Temporal worker/workflow API is enabled only when this is non-empty.
+      # `make container TEMPORAL=on` exports temporal:7233 unless you set it;
+      # a value in .env or your shell reaches the container as-is. `-` not
+      # `:-`, same convention as above.
+      - TEMPORAL_HOST=${TEMPORAL_HOST-}
       - POSTGRES_HOST=pgvector
       - POSTGRES_PORT=5432
       - POSTGRES_DB=template_agent
@@ -151,6 +169,60 @@ services:
       # volume here they land on the container filesystem and vanish on the
       # next restart, while POST /upload still returns 200.
       - agent_upload_data:/app/data
+    networks:
+      - agent-network
+
+  # ── Temporal (optional: `make local TEMPORAL=on` / `make container TEMPORAL=on`) ──
+  # No depends_on from template-agent: podman-compose cannot make it conditional,
+  # and a dependency on a profiled service would break the default (off) path.
+  # The Makefile waits for health instead, and the worker retries its connection.
+
+  temporal:
+    profiles: [temporal]
+    image: docker.io/temporalio/auto-setup:1.29.7
+    container_name: template-agent-temporal
+    environment:
+      - DB=postgres12_pgx
+      - DB_PORT=5432
+      - POSTGRES_SEEDS=pgvector
+      # Dev credentials, same as the pgvector service above.
+      - POSTGRES_USER=postgres
+      - POSTGRES_PWD=postgres
+      - DBNAME=temporal
+      - VISIBILITY_DBNAME=temporal_visibility
+      # With 0.0.0.0 the image's entrypoint sets TEMPORAL_BROADCAST_ADDRESS to
+      # the container IP itself, so it is not set here.
+      - BIND_ON_IP=0.0.0.0
+    ports:
+      - "7233:7233"     # gRPC frontend
+    depends_on:
+      pgvector:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      # Same probe the image's auto-setup script uses, plus the `default`
+      # namespace, which auto-setup registers right after the server is SERVING.
+      test: ["CMD-SHELL", "temporal operator cluster health --address 127.0.0.1:7233 | grep -q SERVING && temporal operator namespace describe --address 127.0.0.1:7233 default >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+    networks:
+      - agent-network
+
+  temporal-ui:
+    profiles: [temporal]
+    image: docker.io/temporalio/ui:2.58.1
+    container_name: template-agent-temporal-ui
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:8233
+    ports:
+      - "8233:8080"     # Web UI
+    depends_on:
+      temporal:
+        condition: service_healthy
+    restart: unless-stopped
     networks:
       - agent-network
 

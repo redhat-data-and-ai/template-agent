@@ -23,17 +23,15 @@ class TemporalAuthProvider:
 
     def __init__(self) -> None:
         """Load auth settings from environment variables."""
-        self._token_url = os.environ.get("AIF_AUTH_TOKEN_URL", "")
-        self._client_id = os.environ.get("AIF_AUTH_CLIENT_ID", "")
-        self._client_secret = os.environ.get("AIF_AUTH_CLIENT_SECRET", "")
-        self._username = os.environ.get("AIF_AUTH_USERNAME", "")
-        self._password = os.environ.get("AIF_AUTH_PASSWORD", "")
-        self._scope = os.environ.get(
-            "AIF_AUTH_SCOPE", "openid email profile session:role-any"
-        )
-        self._temporal_client_id = os.environ.get("AIF_AUTH_TEMPORAL_CLIENT_ID", "")
+        self._token_url = os.environ.get("TEMPORAL_AUTH_TOKEN_URL", "")
+        self._client_id = os.environ.get("TEMPORAL_AUTH_CLIENT_ID", "")
+        self._client_secret = os.environ.get("TEMPORAL_AUTH_CLIENT_SECRET", "")
+        self._username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
+        self._password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
+        self._scope = os.environ.get("TEMPORAL_AUTH_SCOPE", "openid email profile")
+        self._temporal_client_id = os.environ.get("TEMPORAL_SERVER_CLIENT_ID", "")
         self._temporal_client_secret = os.environ.get(
-            "AIF_AUTH_TEMPORAL_CLIENT_SECRET", ""
+            "TEMPORAL_SERVER_CLIENT_SECRET", ""
         )
 
         self._agent_token: str = ""
@@ -76,7 +74,7 @@ class TemporalAuthProvider:
     def temporal_auth_enabled(self) -> bool:
         """True when Temporal Server auth is configured with dedicated credentials.
 
-        Requires AIF_AUTH_TEMPORAL_CLIENT_ID and AIF_AUTH_TEMPORAL_CLIENT_SECRET
+        Requires TEMPORAL_SERVER_CLIENT_ID and TEMPORAL_SERVER_CLIENT_SECRET
         to be set to values DIFFERENT from the agent credentials.
         """
         if not self._temporal_client_id or not self._temporal_client_secret:

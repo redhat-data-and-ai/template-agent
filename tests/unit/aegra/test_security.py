@@ -1,4 +1,4 @@
-"""Unit tests for production security hardening (RHITAIF-220)."""
+"""Unit tests for production security hardening."""
 
 import os
 from unittest.mock import patch

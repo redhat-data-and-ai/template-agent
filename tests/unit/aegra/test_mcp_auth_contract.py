@@ -1,4 +1,4 @@
-"""Cross-repo contract for MCP static-credential auth (RHITAIF-894).
+"""Cross-repo contract for MCP static-credential auth.
 
 agent-engine materializes config/agent/mcp.json; this service consumes it.
 The key names below are the contract between the two.
