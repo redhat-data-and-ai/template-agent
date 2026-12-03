@@ -1350,3 +1350,94 @@ class TestInvalidSettingsDisableSchedulingOnly:
             async with http_app._lifespan(MagicMock()):
                 pass
         start.assert_called_once()  # agent (and chat) still come up
+
+
+class TestConcurrentChanges:
+    """Races with remove/update while an operation awaits SSO."""
+
+    async def _registered(self, broker, cipher, sso):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        sso.login.reset_mock()
+
+    async def test_update_does_not_recreate_removed_account(
+        self, broker, vault, cipher, sso
+    ):
+        await self._registered(broker, cipher, sso)
+
+        async def login_then_removed(_creds):
+            broker.remove("team-bot", ALICE)  # deleted while verifying
+            return _bundle()
+
+        sso.login.side_effect = login_then_removed
+        with pytest.raises(ServiceAccountForbidden):
+            await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        assert vault.read("alice-sub", "team-bot") is None  # not recreated
+
+    async def test_removed_token_is_not_cached(self, broker, cipher, sso):
+        await self._registered(broker, cipher, sso)
+
+        async def login_then_removed(_creds):
+            broker.remove("team-bot", ALICE)
+            return _bundle()
+
+        sso.login.side_effect = login_then_removed
+        with pytest.raises(SALoginFailed):
+            await broker.get_token(ALICE, "team-bot")
+        assert broker._cache == {}
+        sso.login.side_effect = None
+        with pytest.raises(SALoginFailed):  # still gone, nothing served from cache
+            await broker.get_token(ALICE, "team-bot")
+
+    async def test_reencrypt_does_not_overwrite_rotated_credentials(self, vault, sso):
+        old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        vault.write(
+            "alice-sub",
+            ServiceAccountRecord("team-bot", CredentialCipher(old).encrypt(CREDS)),
+        )
+        rotated = CredentialCipher(new).encrypt(SACredentials("team+bot", "rotated"))
+
+        async def login_then_rotated(_creds):
+            vault.write(
+                "alice-sub", ServiceAccountRecord("team-bot", rotated)
+            )  # update
+            return _bundle()
+
+        sso.login.side_effect = login_then_rotated
+        broker = CredentialBroker(
+            store=vault,
+            cipher=CredentialCipher(new, previous_key=old),
+            sso=sso,
+            verifier=_verifier(),
+            claims_decoder=lambda _t: dict(SA_CLAIMS),
+            rate_limiter=SlidingWindowRateLimiter(3, 60),
+            refresh_skew_seconds=60,
+        )
+        await broker.get_token(ALICE, "team-bot")
+        assert vault.read("alice-sub", "team-bot").ciphertext == rotated  # kept
+
+
+class TestLocalReplace:
+    def test_replace_missing_is_false_and_creates_nothing(self, vault, tmp_path):
+        assert (
+            vault.replace("alice-sub", ServiceAccountRecord("team-bot", "x")) is False
+        )
+        assert vault.users() == []
+
+    def test_replace_existing(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "old"))
+        assert (
+            vault.replace("alice-sub", ServiceAccountRecord("team-bot", "new")) is True
+        )
+        assert vault.read("alice-sub", "team-bot").ciphertext == "new"
+
+    def test_replace_only_if_unchanged(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "current"))
+        record = ServiceAccountRecord("team-bot", "stale-rewrite")
+        assert vault.replace("alice-sub", record, expected="something-else") is False
+        assert vault.read("alice-sub", "team-bot").ciphertext == "current"
+        assert vault.replace("alice-sub", record, expected="current") is True
+
+    def test_lock_file_not_listed_as_record(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        vault.replace("alice-sub", ServiceAccountRecord("team-bot", "y"))
+        assert [r.sa_name for r in vault.records("alice-sub")] == ["team-bot"]

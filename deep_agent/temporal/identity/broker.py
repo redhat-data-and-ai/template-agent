@@ -104,7 +104,9 @@ class CredentialBroker:
         self.ensure_can_use(sa_name, caller)
         self._rate_limiter.check(caller.sub)
         await self._test_and_verify(sa_name, ciphertext, caller)
-        self._store.write(caller.vault_user, ServiceAccountRecord(sa_name, ciphertext))
+        record = ServiceAccountRecord(sa_name, ciphertext)
+        if not self._store.replace(caller.vault_user, record):
+            raise ServiceAccountForbidden()  # removed while verifying: don't recreate
         self._cache.pop(_key(caller, sa_name), None)
         logger.info("sa_credentials_updated", sa_name=sa_name, user=caller.vault_user)
 
@@ -140,6 +142,11 @@ class CredentialBroker:
             bundle = await self._refresh(cached) if cached else None
             if bundle is None:
                 bundle = await self._fresh_login(owner, sa_name)
+            # Removed while we awaited SSO? Don't cache (no await between check
+            # and cache write, so remove() cannot interleave).
+            if self._store.read(owner.vault_user, sa_name) is None:
+                self._cache.pop(key, None)
+                raise SALoginFailed("Service account is not registered")
             self._cache[key] = bundle
             return bundle
 
@@ -161,7 +168,9 @@ class CredentialBroker:
         # Re-check on every fresh login; refreshes skip it.
         await self._verifier.verify(await self._claims(bundle))
         if decrypted.used_previous_key:
-            self._reencrypt(owner.vault_user, sa_name, decrypted.credentials)
+            self._reencrypt(
+                owner.vault_user, sa_name, decrypted.credentials, record.ciphertext
+            )
         logger.info("sa_login_succeeded", sa_name=sa_name, user=owner.vault_user)
         return bundle
 
@@ -178,8 +187,9 @@ class CredentialBroker:
             for record in self._store.records(user):
                 try:
                     decrypted = self._cipher.decrypt(record.ciphertext)
-                    if decrypted.used_previous_key:
-                        self._reencrypt(user, record.sa_name, decrypted.credentials)
+                    if decrypted.used_previous_key and self._reencrypt(
+                        user, record.sa_name, decrypted.credentials, record.ciphertext
+                    ):
                         count += 1
                 except Exception as exc:
                     logger.warning(
@@ -192,11 +202,20 @@ class CredentialBroker:
 
     # ── internals ────────────────────────────────────────────────────────────
 
-    def _reencrypt(self, user: str, sa_name: str, credentials: SACredentials) -> None:
-        """Write the credentials back encrypted with the current key."""
-        ciphertext = self._cipher.encrypt(credentials)
-        self._store.write(user, ServiceAccountRecord(sa_name, ciphertext))
+    def _reencrypt(
+        self, user: str, sa_name: str, credentials: SACredentials, read_ciphertext: str
+    ) -> bool:
+        """Rewrite with the current key, only if the entry is unchanged since read.
+
+        Skips (returns ``False``) if it was removed or rotated meanwhile, so a
+        stale snapshot never overwrites newer credentials.
+        """
+        record = ServiceAccountRecord(sa_name, self._cipher.encrypt(credentials))
+        if not self._store.replace(user, record, expected=read_ciphertext):
+            logger.info("sa_reencrypt_skipped_changed", user=user, sa_name=sa_name)
+            return False
         logger.info("sa_ciphertext_reencrypted", user=user, sa_name=sa_name)
+        return True
 
     async def _test_and_verify(
         self, sa_name: str, ciphertext: str, caller: Owner

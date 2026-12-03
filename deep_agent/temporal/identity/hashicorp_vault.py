@@ -102,6 +102,30 @@ class HashiCorpVaultStore(SecretStore):
         )
         return bool(resp.status_code != _CAS_MISMATCH)
 
+    def replace(
+        self, user: str, record: ServiceAccountRecord, expected: str | None = None
+    ) -> bool:
+        """Overwrite only if present (and matching ``expected``): check-and-set."""
+        path = self._data_path(user, record.sa_name)
+        current = self._request("GET", path)
+        if current.status_code == _NOT_FOUND:
+            return False
+        try:
+            body = current.json()["data"]
+            version = int(body["metadata"]["version"])
+            stored = str(body["data"]["ciphertext"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise StoredRecordInvalid() from None
+        if expected is not None and stored != expected:
+            return False  # changed since it was read: keep the newer entry
+        resp = self._request(
+            "POST",
+            path,
+            json={"options": {"cas": version}, "data": record.to_dict()},
+            allow=(_CAS_MISMATCH,),
+        )
+        return bool(resp.status_code != _CAS_MISMATCH)
+
     def delete(self, user: str, sa_name: str) -> bool:
         """Delete a record and all its versions."""
         resp = self._request("GET", self._data_path(user, sa_name))

@@ -29,6 +29,7 @@ class FakeVault:
     def __init__(self, token: str = "root") -> None:
         self.valid_tokens = {token}
         self.kv: dict[str, dict] = {}
+        self.versions: dict[str, int] = {}
         self.logins = 0
         self.requests: list[httpx.Request] = []
 
@@ -48,15 +49,26 @@ class FakeVault:
         if kind == "data" and request.method == "GET":
             if key not in self.kv:
                 return httpx.Response(404)
-            return httpx.Response(200, json={"data": {"data": self.kv[key]}})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "data": self.kv[key],
+                        "metadata": {"version": self.versions.get(key, 1)},
+                    }
+                },
+            )
         if kind == "data" and request.method == "POST":
             body = json.loads(request.content)
-            if body.get("options", {}).get("cas") == 0 and key in self.kv:
+            cas = body.get("options", {}).get("cas")
+            if cas is not None and cas != self.versions.get(key, 0):
                 return httpx.Response(400, json={"errors": ["check-and-set mismatch"]})
             self.kv[key] = body["data"]
-            return httpx.Response(200, json={"data": {"version": 1}})
+            self.versions[key] = self.versions.get(key, 0) + 1
+            return httpx.Response(200, json={"data": {"version": self.versions[key]}})
         if kind == "metadata" and request.method == "DELETE":
             self.kv.pop(key, None)
+            self.versions.pop(key, None)
             return httpx.Response(204)
         if kind == "metadata" and request.method == "LIST":
             children = {
@@ -262,3 +274,49 @@ class TestReviewFixes:
         fake.kv[f"{PREFIX}/alice/team-bot"] = {"wrong": "shape"}
         assert _store(fake).delete("alice", "team-bot") is True
         assert fake.kv == {}
+
+
+class TestReplace:
+    def test_replace_missing_is_false(self):
+        assert (
+            _store(FakeVault()).replace("alice", ServiceAccountRecord("t", "x"))
+            is False
+        )
+
+    def test_replace_existing_and_only_if_unchanged(self):
+        fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "current"))
+        stale = ServiceAccountRecord("team-bot", "stale")
+        assert store.replace("alice", stale, expected="other") is False
+        assert fake.kv[f"{PREFIX}/alice/team-bot"]["ciphertext"] == "current"
+        assert store.replace("alice", stale, expected="current") is True
+        assert fake.kv[f"{PREFIX}/alice/team-bot"]["ciphertext"] == "stale"
+
+    def test_replace_loses_to_concurrent_write(self):
+        fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "v1"))
+        real_request = store._request
+
+        def racing_request(method, path, allow=(), **kwargs):
+            resp = real_request(method, path, allow=allow, **kwargs)
+            if method == "GET":  # someone writes between our read and our write
+                fake.versions[f"{PREFIX}/alice/team-bot"] += 1
+            return resp
+
+        store._request = racing_request
+        assert store.replace("alice", ServiceAccountRecord("team-bot", "v2")) is False
+
+    def test_replace_malformed_is_503(self):
+        fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "x"))
+        store._http = httpx.Client(
+            base_url="https://v",
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"data": {}})
+            ),
+        )
+        with pytest.raises(StoredRecordInvalid):
+            store.replace("alice", ServiceAccountRecord("team-bot", "y"))

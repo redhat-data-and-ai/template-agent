@@ -41,6 +41,7 @@ VAULT_TOKEN_RENEW_SKEW_SECONDS = 60
 VAULT_K8S_JWT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 VAULT_TOKEN_HASH_FILE = ".token.sha256"
 VAULT_RECORD_SUFFIX = ".json"
+VAULT_LOCK_FILE = ".lock"
 VAULT_FILE_MODE = 0o600
 VAULT_DIR_MODE = 0o700
 SA_NAME_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,62}$"

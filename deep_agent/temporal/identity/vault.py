@@ -13,6 +13,7 @@ have their own entry.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -20,6 +21,8 @@ import os
 import re
 import secrets
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import structlog
@@ -29,6 +32,7 @@ from deep_agent.temporal.identity.constants import (
     SA_NAME_PATTERN,
     VAULT_DIR_MODE,
     VAULT_FILE_MODE,
+    VAULT_LOCK_FILE,
     VAULT_RECORD_SUFFIX,
     VAULT_TOKEN_HASH_FILE,
     VAULT_USER_PATTERN,
@@ -75,6 +79,16 @@ class SecretStore(ABC):
     @abstractmethod
     def create(self, user: str, record: ServiceAccountRecord) -> bool:
         """Write only if absent, atomically. ``False`` if it already exists."""
+
+    @abstractmethod
+    def replace(
+        self, user: str, record: ServiceAccountRecord, expected: str | None = None
+    ) -> bool:
+        """Overwrite only if present and unchanged, atomically.
+
+        With ``expected``, the stored ciphertext must still equal it.
+        Returns ``False`` if the entry is gone or changed.
+        """
 
     @abstractmethod
     def delete(self, user: str, sa_name: str) -> bool:
@@ -140,13 +154,35 @@ class LocalVault(SecretStore):
             tmp.unlink(missing_ok=True)
         return True
 
+    def replace(
+        self, user: str, record: ServiceAccountRecord, expected: str | None = None
+    ) -> bool:
+        """Overwrite only if present (and matching ``expected``), under the user lock."""
+        self._authorize()
+        path = self._path(user, record.sa_name)
+        if not path.parent.exists():
+            return False  # no folder → nothing to replace (and don't create one)
+        with self._user_lock(user):
+            if not path.exists():
+                return False
+            if (
+                expected is not None
+                and _parse(path, record.sa_name).ciphertext != expected
+            ):
+                return False  # changed since it was read: keep the newer entry
+            self._write_tmp(path, record).replace(path)
+        return True
+
     def delete(self, user: str, sa_name: str) -> bool:
         """Delete one record."""
         self._authorize()
         path = self._path(user, sa_name)
-        if not path.exists():
+        if not path.parent.exists():
             return False
-        path.unlink()
+        with self._user_lock(user):
+            if not path.exists():
+                return False
+            path.unlink()
         return True
 
     def records(self, user: str) -> list[ServiceAccountRecord]:
@@ -188,6 +224,20 @@ class LocalVault(SecretStore):
         with os.fdopen(fd, "w") as fh:
             json.dump(record.to_dict(), fh)
         return tmp
+
+    @contextmanager
+    def _user_lock(self, user: str) -> Iterator[None]:
+        """Exclusive per-user lock (``flock``) on an existing user folder."""
+        user_dir = self._user_dir(user)
+        fd = os.open(
+            user_dir / VAULT_LOCK_FILE, os.O_CREAT | os.O_RDWR, VAULT_FILE_MODE
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     def _user_dir(self, user: str) -> Path:
         return self._agent_dir / validate_user(user)
