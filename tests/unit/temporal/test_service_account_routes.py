@@ -84,3 +84,13 @@ class TestServiceAccountRoutes:
             == 403
         )
         container.broker.register.assert_not_awaited()
+
+    def test_scheduling_disabled_is_503_with_reason(self, client, container):
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        container.authorizer.developer.side_effect = SchedulingDisabled(
+            "Scheduled runs are disabled: unknown role(s) ['buildrs']"
+        )
+        resp = client.get(BASE)
+        assert resp.status_code == 503
+        assert "buildrs" in resp.json()["detail"]

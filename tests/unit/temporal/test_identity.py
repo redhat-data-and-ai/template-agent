@@ -675,15 +675,28 @@ class TestRolePolicy:
         with pytest.raises(DeveloperAccessRequired):
             await ScheduleAuthorizer(broker, resolver).developer(MagicMock())
 
-    def test_startup_check_fails_on_bad_config(self):
+    def test_startup_check_logs_but_does_not_raise(self):
         from deep_agent.temporal.identity import IdentityContainer
 
         app = MagicMock(SCHEDULE_DEVELOPER_ROLES="owners,typo")
         with (
             patch("deep_agent.src.settings.settings", app),
-            pytest.raises(ValueError, match="unknown role"),
+            patch("deep_agent.temporal.identity.logger") as log,
         ):
-            IdentityContainer().check_config()
+            IdentityContainer().check_config()  # agent keeps starting
+        log.error.assert_called_once()
+        assert "unknown role" in log.error.call_args.kwargs["reason"]
+
+    def test_bad_config_disables_scheduling_with_503(self):
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        app = MagicMock(SCHEDULE_DEVELOPER_ROLES="owners,typo")
+        with (
+            patch("deep_agent.src.settings.settings", app),
+            pytest.raises(SchedulingDisabled, match="unknown role") as exc,
+        ):
+            Caller(ALICE, "builders")  # role policy loaded on first use
+        assert exc.value.status_code == 503
 
 
 # ── Coverage: SSO client ─────────────────────────────────────────────────────
@@ -979,21 +992,29 @@ class TestStartupHooks:
                 pass
         assert calls == ["check", "reencrypt", "worker"]
 
-    async def test_lifespan_stops_on_bad_role_config(self):
+    async def test_lifespan_continues_on_bad_role_config(self):
         from deep_agent.aegra import http_app
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.settings import role_policy
 
-        container = MagicMock()
-        container.check_config = MagicMock(side_effect=ValueError("unknown role"))
+        container = IdentityContainer()
+        container.reencrypt_on_startup = AsyncMock()
         start = MagicMock()
+        role_policy.cache_clear()
         with (
+            patch(
+                "deep_agent.src.settings.settings",
+                MagicMock(SCHEDULE_DEVELOPER_ROLES="typo"),
+            ),
             patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
             patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
             patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
             patch.object(http_app, "_verify_custom_thread_delete"),
             patch("deep_agent.temporal.identity.identity", container),
             patch("deep_agent.temporal.worker.start_worker", start),
-            pytest.raises(ValueError, match="unknown role"),
+            patch("deep_agent.temporal.worker.stop_worker", AsyncMock()),
         ):
             async with http_app._lifespan(MagicMock()):
                 pass
-        start.assert_not_called()
+        role_policy.cache_clear()
+        start.assert_called_once()  # agent (and chat) still come up

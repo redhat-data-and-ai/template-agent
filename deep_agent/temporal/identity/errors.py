@@ -115,3 +115,10 @@ class VaultAccessDenied(IdentityError):
 
     status_code = HTTPStatus.SERVICE_UNAVAILABLE
     default_message = "Secret store unavailable"
+
+
+class SchedulingDisabled(IdentityError):
+    """Scheduling settings are invalid; scheduling is off, chat is unaffected."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    default_message = "Scheduled runs are disabled: invalid configuration"

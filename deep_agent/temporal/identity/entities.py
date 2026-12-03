@@ -141,9 +141,14 @@ class RolePolicy:
 
 
 def _configured_policy() -> RolePolicy:
+    """Role policy from settings; invalid settings disable scheduling (503)."""
+    from deep_agent.temporal.identity.errors import SchedulingDisabled
     from deep_agent.temporal.identity.settings import role_policy
 
-    return role_policy()
+    try:
+        return role_policy()
+    except ValueError as exc:
+        raise SchedulingDisabled(f"Scheduled runs are disabled: {exc}") from None
 
 
 @dataclass(frozen=True)

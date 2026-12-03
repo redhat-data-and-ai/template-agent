@@ -72,8 +72,14 @@ class IdentityContainer:
         )
 
     def check_config(self) -> None:
-        """Fail fast at startup on invalid role settings."""
-        role_policy()
+        """Log invalid scheduling settings at startup. Never stops the agent.
+
+        Chat keeps working; scheduling endpoints return 503 until fixed.
+        """
+        try:
+            role_policy()
+        except ValueError as exc:
+            logger.error("scheduling_disabled", reason=str(exc))
 
     async def reencrypt_on_startup(self) -> None:
         """After a key rotation, move this agent's SA files to the new key.
