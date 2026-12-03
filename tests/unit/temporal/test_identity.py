@@ -496,6 +496,14 @@ class TestIdentitySettings:
             DEPLOYED_AGENT_NAME="sales-agent",
             DEPLOYED_AGENT_ORG="",
             AGENT_PORT=5002,
+            SCHEDULE_VAULT_BACKEND="local",
+            SCHEDULE_VAULT_ADDR="",
+            SCHEDULE_VAULT_KV_MOUNT="secret",
+            SCHEDULE_VAULT_PATH_PREFIX="",
+            SCHEDULE_VAULT_K8S_ROLE="",
+            SCHEDULE_VAULT_K8S_AUTH_MOUNT="kubernetes",
+            SCHEDULE_VAULT_NAMESPACE="",
+            SCHEDULE_VAULT_TLS_VERIFY=True,
         )
         for key, value in overrides.items():
             setattr(app, key, value)
@@ -506,6 +514,26 @@ class TestIdentitySettings:
             patch("deep_agent.aegra.auth.SSO_CLIENT_SECRET", "s"),
         ):
             return IdentitySettings.load()
+
+    def test_vault_defaults(self):
+        s = self._load()
+        assert s.vault_backend == "local"
+        assert s.vault_config.prefix == "sales-agent/sa"
+        assert s.vault_config.mount == "secret"
+
+    def test_vault_prefix_with_org_and_override(self):
+        assert (
+            self._load(DEPLOYED_AGENT_ORG="acme").vault_config.prefix
+            == "acme/sales-agent/sa"
+        )
+        assert (
+            self._load(SCHEDULE_VAULT_PATH_PREFIX="/custom/sa/").vault_config.prefix
+            == "custom/sa"
+        )
+
+    def test_unknown_vault_backend_rejected(self):
+        with pytest.raises(ValueError, match="SCHEDULE_VAULT_BACKEND"):
+            self._load(SCHEDULE_VAULT_BACKEND="s3")
 
     def test_reuses_template_sso_config(self):
         s = self._load()
@@ -1005,3 +1033,38 @@ class TestStartupHooks:
                 pass
         role_policy.cache_clear()
         start.assert_called_once()  # agent (and chat) still come up
+
+
+class TestStoreSelection:
+    def _settings(self, tmp_path, backend):
+        from deep_agent.temporal.identity.hashicorp_vault import VaultConfig
+        from deep_agent.temporal.identity.settings import IdentitySettings
+
+        return IdentitySettings(
+            sso_token_url="",
+            sso_client_id="",
+            sso_client_secret="",
+            vault_path=tmp_path,
+            vault_token=VAULT_TOKEN,
+            encryption_key="",
+            encryption_key_previous="",
+            namespace=NAMESPACE,
+            agent_port=5002,
+            vault_backend=backend,
+            vault_config=VaultConfig(
+                addr="https://vault.example.com", mount="secret", prefix="p", token="t"
+            ),
+        )
+
+    def test_local_by_default(self, tmp_path):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        store = IdentityContainer._store(self._settings(tmp_path, "local"))
+        assert isinstance(store, LocalVault)
+
+    def test_hashicorp_when_configured(self, tmp_path):
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.hashicorp_vault import HashiCorpVaultStore
+
+        store = IdentityContainer._store(self._settings(tmp_path, "hashicorp"))
+        assert isinstance(store, HashiCorpVaultStore)

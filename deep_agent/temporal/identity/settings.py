@@ -7,8 +7,14 @@ from functools import lru_cache
 from pathlib import Path
 
 from deep_agent.src.ldap.prompt_config import ROLE_HIERARCHY
-from deep_agent.temporal.identity.constants import DEFAULT_AGENT_NAME, SSO_TOKEN_PATH
+from deep_agent.temporal.identity.constants import (
+    DEFAULT_AGENT_NAME,
+    SSO_TOKEN_PATH,
+    VAULT_BACKEND_HASHICORP,
+    VAULT_BACKEND_LOCAL,
+)
 from deep_agent.temporal.identity.entities import AgentNamespace, RolePolicy
+from deep_agent.temporal.identity.hashicorp_vault import VaultConfig
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,8 @@ class IdentitySettings:
     encryption_key_previous: str
     namespace: AgentNamespace
     agent_port: int
+    vault_backend: str = VAULT_BACKEND_LOCAL
+    vault_config: VaultConfig | None = None
 
     @classmethod
     def load(cls) -> IdentitySettings:
@@ -32,6 +40,16 @@ class IdentitySettings:
         from deep_agent.src.settings import settings as app
 
         issuer = auth.SSO_ISSUER_URL.rstrip("/")
+        namespace = AgentNamespace(
+            agent=app.DEPLOYED_AGENT_NAME or DEFAULT_AGENT_NAME,
+            org=app.DEPLOYED_AGENT_ORG.strip(),
+        )
+        backend = app.SCHEDULE_VAULT_BACKEND.strip().lower()
+        if backend not in (VAULT_BACKEND_LOCAL, VAULT_BACKEND_HASHICORP):
+            raise ValueError(
+                f"SCHEDULE_VAULT_BACKEND must be '{VAULT_BACKEND_LOCAL}' or "
+                f"'{VAULT_BACKEND_HASHICORP}', got {backend!r}"
+            )
         return cls(
             sso_token_url=f"{issuer}{SSO_TOKEN_PATH}" if issuer else "",
             sso_client_id=auth.SSO_CLIENT_ID,
@@ -42,11 +60,22 @@ class IdentitySettings:
             encryption_key_previous=(
                 app.SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS or ""
             ).strip(),
-            namespace=AgentNamespace(
-                agent=app.DEPLOYED_AGENT_NAME or DEFAULT_AGENT_NAME,
-                org=app.DEPLOYED_AGENT_ORG.strip(),
-            ),
+            namespace=namespace,
             agent_port=app.AGENT_PORT,
+            vault_backend=backend,
+            vault_config=VaultConfig(
+                addr=app.SCHEDULE_VAULT_ADDR.strip(),
+                mount=app.SCHEDULE_VAULT_KV_MOUNT.strip().strip("/"),
+                prefix=(
+                    app.SCHEDULE_VAULT_PATH_PREFIX.strip().strip("/")
+                    or "/".join((*namespace.path_parts, "sa"))
+                ),
+                token=app.SCHEDULE_VAULT_TOKEN or "",
+                k8s_role=app.SCHEDULE_VAULT_K8S_ROLE.strip(),
+                k8s_auth_mount=app.SCHEDULE_VAULT_K8S_AUTH_MOUNT.strip().strip("/"),
+                namespace=app.SCHEDULE_VAULT_NAMESPACE.strip(),
+                tls_verify=app.SCHEDULE_VAULT_TLS_VERIFY,
+            ),
         )
 
 

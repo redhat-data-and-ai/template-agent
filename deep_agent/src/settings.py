@@ -299,6 +299,19 @@ class Settings(BaseSettings):
         description="LDAP roles that may add service accounts and schedule workflows.",
     )
     SCHEDULE_VAULT_TOKEN: Optional[str] = Field(default=None)
+    SCHEDULE_VAULT_BACKEND: str = Field(
+        default="local",
+        description="Where SA ciphertext is stored: 'local' (folder) or 'hashicorp' (Vault KV v2).",
+    )
+    SCHEDULE_VAULT_ADDR: str = Field(default="")
+    SCHEDULE_VAULT_KV_MOUNT: str = Field(default="secret")
+    SCHEDULE_VAULT_PATH_PREFIX: str = Field(
+        default="", description="Defaults to [<org>/]<agent>/sa."
+    )
+    SCHEDULE_VAULT_K8S_ROLE: str = Field(default="")
+    SCHEDULE_VAULT_K8S_AUTH_MOUNT: str = Field(default="kubernetes")
+    SCHEDULE_VAULT_NAMESPACE: str = Field(default="")
+    SCHEDULE_VAULT_TLS_VERIFY: bool = Field(default=True)
     SA_CREDENTIAL_ENCRYPTION_KEY: Optional[str] = Field(
         default=None,
         description="Fernet key for SA credentials. Keep separate from MCP keys.",

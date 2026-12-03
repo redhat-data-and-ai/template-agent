@@ -23,10 +23,12 @@ from deep_agent.temporal.identity.constants import (
     SA_REGISTRATION_MAX_ATTEMPTS,
     SA_REGISTRATION_WINDOW_SECONDS,
     TOKEN_REFRESH_SKEW_SECONDS,
+    VAULT_BACKEND_HASHICORP,
 )
+from deep_agent.temporal.identity.hashicorp_vault import HashiCorpVaultStore
 from deep_agent.temporal.identity.settings import IdentitySettings
 from deep_agent.temporal.identity.sso import SSOClient
-from deep_agent.temporal.identity.vault import LocalVault
+from deep_agent.temporal.identity.vault import LocalVault, SecretStore
 from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 
 
@@ -55,7 +57,7 @@ class IdentityContainer:
 
         s = self.settings
         return CredentialBroker(
-            store=LocalVault(s.vault_path, s.vault_token, s.namespace),
+            store=self._store(s),
             cipher=CredentialCipher(s.encryption_key, s.encryption_key_previous),
             sso=SSOClient(
                 s.sso_token_url,
@@ -70,6 +72,13 @@ class IdentityContainer:
             ),
             refresh_skew_seconds=TOKEN_REFRESH_SKEW_SECONDS,
         )
+
+    @staticmethod
+    def _store(s: IdentitySettings) -> SecretStore:
+        """Vault KV v2 when configured, otherwise the local folder."""
+        if s.vault_backend == VAULT_BACKEND_HASHICORP and s.vault_config is not None:
+            return HashiCorpVaultStore(s.vault_config)
+        return LocalVault(s.vault_path, s.vault_token, s.namespace)
 
     async def reencrypt_on_startup(self) -> None:
         """After a key rotation, move this agent's SA files to the new key.

@@ -29,6 +29,12 @@ DELEGATION_TICKET_TTL_SECONDS = 600
 THREAD_SOURCE_SCHEDULE = "schedule"
 
 # ── Local vault layout ───────────────────────────────────────────────────────
+VAULT_BACKEND_LOCAL = "local"
+VAULT_BACKEND_HASHICORP = "hashicorp"
+VAULT_DEFAULT_KV_MOUNT = "secret"
+VAULT_HTTP_TIMEOUT_SECONDS = 10
+VAULT_TOKEN_RENEW_SKEW_SECONDS = 60
+VAULT_K8S_JWT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 VAULT_TOKEN_HASH_FILE = ".token.sha256"
 VAULT_RECORD_SUFFIX = ".json"
 VAULT_FILE_MODE = 0o600
