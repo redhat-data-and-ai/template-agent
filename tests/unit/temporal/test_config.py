@@ -63,7 +63,7 @@ class TestTemporalConfig:
             os.environ.pop("AIF_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             cfg = TemporalConfig()
-            assert cfg.agent_org == "aurora"
+            assert cfg.agent_org == ""
 
     def test_host_from_temporal_host(self):
         with patch.dict(os.environ, {"TEMPORAL_HOST": "localhost:7233"}, clear=False):
