@@ -90,7 +90,8 @@ class TestTemporalConfig:
             assert cfg.enabled is True
 
     def test_enabled_false_when_host_empty(self):
-        with patch.dict(os.environ, {}, clear=False):
+        env = {"FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
+        with patch.dict(os.environ, env, clear=False):
             os.environ.pop("TEMPORAL_HOST", None)
             os.environ.pop("TEMPORAL_ADDRESS", None)
             cfg = TemporalConfig()

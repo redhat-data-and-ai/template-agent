@@ -68,6 +68,7 @@ async def get_temporal_client() -> Client:
     async with _client_lock:
         if _client is not None:
             _client.rpc_metadata = await get_auth_provider().temporal_metadata()
+            await _ensure_namespace(_client, temporal_config.namespace)
             return _client
 
         auth = get_auth_provider()
