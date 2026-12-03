@@ -370,6 +370,19 @@ class TestSoftDeleted:
             store.create("alice", ServiceAccountRecord("team-bot", "new"))
 
 
+class TestBadRequest:
+    def test_non_cas_400_is_503_not_duplicate(self):
+        store = _store(FakeVault())
+        store._http = httpx.Client(
+            base_url="https://v",
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(400, json={"errors": ["invalid data"]})
+            ),
+        )
+        with pytest.raises(VaultAccessDenied):
+            store.create("alice", ServiceAccountRecord("team-bot", "x"))
+
+
 class TestMissingMount:
     """Vault returns 404 for every path when the KV mount does not exist."""
 

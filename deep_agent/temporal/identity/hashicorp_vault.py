@@ -44,7 +44,8 @@ from deep_agent.temporal.identity.vault import (
 
 logger = structlog.get_logger()
 
-_CAS_MISMATCH = 400  # check-and-set failed: the key already exists
+_CAS_MISMATCH = 400  # also used for other bad requests: check the body
+_CAS_MISMATCH_TEXT = "check-and-set"
 _NOT_FOUND = 404
 _FORBIDDEN = 403
 
@@ -179,7 +180,12 @@ class HashiCorpVaultStore(SecretStore):
             json={"options": {"cas": version}, "data": record.to_dict()},
             allow=(_CAS_MISMATCH,),
         )
-        return bool(resp.status_code != _CAS_MISMATCH)
+        if resp.status_code != _CAS_MISMATCH:
+            return True
+        if _CAS_MISMATCH_TEXT not in resp.text:
+            logger.error("vault_request_failed", method="POST", status=resp.status_code)
+            raise VaultAccessDenied()
+        return False
 
     def _soft_deleted_version(self, user: str, sa_name: str) -> int | None:
         """Current version of a key whose latest version is unreadable, else None."""
