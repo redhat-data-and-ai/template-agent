@@ -403,6 +403,16 @@ def _sa_markers() -> tuple[str, str, str]:
     )
 
 
+# ldap3 returns False (no exception) for server-side errors, so the result code
+# decides: 0 = search succeeded with no match; these mean the base DN is wrong.
+_LDAP_SUCCESS = 0
+_LDAP_BAD_SEARCH_BASE = {32, 34}  # noSuchObject, invalidDNSyntax
+
+
+class _TransientSearchError(Exception):
+    """LDAP answered with a non-success code (busy, unavailable, limits...)."""
+
+
 class ServiceAccountCheck(str, Enum):
     """Result of an LDAP service-account lookup."""
 
@@ -449,7 +459,17 @@ def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
                     attributes=attributes,
                 )
                 if not found or not conn.entries:
-                    return ServiceAccountCheck.NO  # LDAP answered: no such entry
+                    code = conn.result.get("result", -1) if conn.result else -1
+                    if code == _LDAP_SUCCESS:
+                        return ServiceAccountCheck.NO  # LDAP answered: no such entry
+                    if code in _LDAP_BAD_SEARCH_BASE:
+                        logger.error(
+                            "ldap_sa_lookup_bad_search_base: result=%d base=%s",
+                            code,
+                            search_base,
+                        )
+                        return ServiceAccountCheck.NOT_CONFIGURED
+                    raise _TransientSearchError(f"LDAP result {code}")
                 entry = conn.entries[0]
                 if object_class and object_class in _attr_values(entry, "objectClass"):
                     return ServiceAccountCheck.YES

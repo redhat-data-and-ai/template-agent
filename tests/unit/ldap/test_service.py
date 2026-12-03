@@ -1148,10 +1148,11 @@ def _sa_ldap(
 
 
 class TestIsServiceAccount:
-    def _conn(self, entries, ok=True):
+    def _conn(self, entries, ok=True, code=0):
         conn = MagicMock()
         conn.search.return_value = ok
         conn.entries = entries
+        conn.result = {"result": code}
         return conn
 
     def test_object_class_marks_service_account(self):
@@ -1176,6 +1177,49 @@ class TestIsServiceAccount:
     def test_no_entry_is_no(self):
         with _sa_ldap(self._conn([], ok=False)):
             assert svc._is_service_account_sync("ghost") is svc.ServiceAccountCheck.NO
+
+    @pytest.mark.parametrize("code", [51, 52, 53, 3, 11])  # busy, unavailable, ...
+    def test_server_error_is_retried_then_unavailable(self, code):
+        conn = self._conn([], ok=False, code=code)
+        with _sa_ldap(conn):
+            result = svc._is_service_account_sync("svc-bot")
+        assert result is svc.ServiceAccountCheck.UNAVAILABLE  # → token fallback
+        assert conn.search.call_count == 2  # retried once with a fresh bind
+
+    def test_server_busy_then_found_on_retry(self):
+        conn = MagicMock()
+        responses = [
+            (False, {"result": 51}, []),  # first try: server busy
+            (True, {"result": 0}, [_sa_entry(["exampleServiceAccount"])]),  # retry
+        ]
+
+        def search(*_args, **_kwargs):
+            found, result, entries = responses.pop(0)
+            conn.result, conn.entries = result, entries
+            return found
+
+        conn.search.side_effect = search
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot") is svc.ServiceAccountCheck.YES
+            )
+
+    @pytest.mark.parametrize("code", [32, 34])  # noSuchObject, invalidDNSyntax
+    def test_bad_search_base_is_not_configured(self, code):
+        conn = self._conn([], ok=False, code=code)
+        with _sa_ldap(conn):
+            result = svc._is_service_account_sync("svc-bot")
+        assert result is svc.ServiceAccountCheck.NOT_CONFIGURED
+        assert conn.search.call_count == 1  # config error: no retry
+
+    def test_missing_result_is_treated_as_transient(self):
+        conn = self._conn([], ok=False)
+        conn.result = None
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot")
+                is svc.ServiceAccountCheck.UNAVAILABLE
+            )
 
     def test_empty_uid_is_no(self):
         conn = self._conn([_sa_entry(["exampleServiceAccount"])])
