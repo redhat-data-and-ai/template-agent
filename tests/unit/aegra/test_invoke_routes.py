@@ -1,0 +1,196 @@
+"""Tests for POST /invoke."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from deep_agent.aegra import invoke_routes
+from deep_agent.aegra.invoke_routes import _without_end_frames
+from deep_agent.headless.client import LoopbackError
+from deep_agent.headless.runner import RunEvent, RunResult
+
+M = "deep_agent.aegra.invoke_routes"
+
+
+class FakeRunner:
+    def __init__(self, events, start_error=None):
+        self.events = events
+        self.start_error = start_error
+        self.req = None
+
+    async def start(self, req):
+        self.req = req
+        if self.start_error:
+            raise self.start_error
+        return "t1", "r1"
+
+    async def drive(self, req, thread_id, run_id):
+        for event in self.events:
+            yield event
+
+
+class FakeClient:
+    def __init__(self, *_a, **_k):
+        self.closed = False
+
+    async def aclose(self):
+        self.closed = True
+
+    async def stream_run(self, thread_id, run_id):
+        yield f'event: values\ndata: {{"run": "{run_id}"}}\n\n'.encode()
+        yield b"event: end\ndata: null\n\n"
+
+
+@pytest.fixture()
+def env():
+    app = FastAPI()
+    app.include_router(invoke_routes.router)
+    repo = MagicMock()
+    repo.get_consent_status = AsyncMock(return_value=SimpleNamespace(action="approved"))
+    repo.store_consent = AsyncMock()
+    result = RunResult("t1", "r2", "success", output="ok", approvals=1)
+    decision = MagicMock(action_count=2, tools=("a", "b"))
+    runner = FakeRunner(
+        [
+            RunEvent("run_started", "r1"),
+            RunEvent("approved", "r2", decision=decision),
+            RunEvent("run_started", "r2"),
+            RunEvent("finished", "r2", result=result),
+        ]
+    )
+    with (
+        patch(f"{M}.settings") as s,
+        patch(f"{M}.authenticated_user_id", new=AsyncMock(return_value="sub-1")),
+        patch(f"{M}.check_ldap_role", new=AsyncMock(return_value="alice")),
+        patch("deep_agent.aegra.personalization_routes._get_repo", return_value=repo),
+        patch(f"{M}.LoopbackClient", FakeClient),
+        patch(f"{M}.HeadlessRunner", side_effect=lambda *a, **k: runner),
+        patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+        patch(f"{M}.agent_policy") as policy,
+    ):
+        from deep_agent.headless.policy import ApprovePolicy
+
+        policy.return_value = ApprovePolicy()
+        s.HEADLESS_INVOKE_ENABLED = True
+        s.HEADLESS_TIMEOUT_SECONDS = 300
+        s.HEADLESS_POLL_INTERVAL_SECONDS = 1.0
+        s.HEADLESS_MAX_APPROVALS = 100
+        yield SimpleNamespace(
+            client=TestClient(app), settings=s, repo=repo, runner=runner
+        )
+
+
+class TestGuards:
+    def test_disabled_is_404(self, env):
+        env.settings.HEADLESS_INVOKE_ENABLED = False
+        assert env.client.post("/invoke", json={"message": "hi"}).status_code == 404
+
+    def test_requires_message_or_input(self, env):
+        assert env.client.post("/invoke", json={}).status_code == 400
+
+    def test_max_approvals_bounds(self, env):
+        r = env.client.post("/invoke", json={"message": "hi", "max_approvals": 0})
+        assert r.status_code == 422
+
+
+class TestConsent:
+    def test_missing_consent_403(self, env):
+        env.repo.get_consent_status.return_value = None
+        r = env.client.post("/invoke", json={"message": "hi"})
+        assert r.status_code == 403
+        assert r.json()["detail"]["error"] == "consent_required"
+
+    def test_revoked_consent_403(self, env):
+        env.repo.get_consent_status.return_value = SimpleNamespace(action="revoked")
+        assert env.client.post("/invoke", json={"message": "hi"}).status_code == 403
+
+    def test_consent_accepted_is_recorded_for_token_identity(self, env):
+        env.repo.get_consent_status.return_value = None
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "async": True, "consent_accepted": True},
+            headers={"X-User-ID": "mallory"},
+        )
+        assert r.status_code == 200
+        env.repo.store_consent.assert_awaited_once_with("alice", "approved")
+
+    def test_db_error_503(self, env):
+        env.repo.get_consent_status.side_effect = RuntimeError("db down")
+        assert env.client.post("/invoke", json={"message": "hi"}).status_code == 503
+
+
+class TestAsync:
+    def test_returns_ids_and_builds_request(self, env):
+        r = env.client.post(
+            "/invoke",
+            json={
+                "message": "hi",
+                "async": True,
+                "auto_approve": True,
+                "metadata": {"source": "spoofed", "ticket": "X-1"},
+                "approve_policy": {"mode": "allowlist", "tools": ["a"]},
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["thread_id"] == "t1"
+        assert body["run_id"] == "r1"
+        assert body["status"] == "pending"
+        assert r.headers["x-thread-id"] == "t1"
+        req = env.runner.req
+        assert req.auto_approve is True
+        assert req.policy.mode == "allowlist"
+        assert req.metadata == {
+            "source": "webhook",
+            "owner": "sub-1",
+            "user_identity": "alice",
+        }
+        assert req.run_body["metadata"]["source"] == "webhook"
+        assert req.run_body["metadata"]["ticket"] == "X-1"
+
+    def test_auto_approve_defaults_off(self, env):
+        env.client.post("/invoke", json={"message": "hi", "async": True})
+        assert env.runner.req.auto_approve is False
+
+    @pytest.mark.parametrize(
+        ("status", "expected"), [(404, 404), (409, 409), (500, 502)]
+    )
+    def test_start_errors_mapped(self, env, status, expected):
+        env.runner.start_error = LoopbackError(status, "x")
+        r = env.client.post("/invoke", json={"message": "hi", "async": True})
+        assert r.status_code == expected
+
+
+class TestSync:
+    def test_streams_runs_and_headless_frames(self, env):
+        r = env.client.post("/invoke", json={"message": "hi", "auto_approve": True})
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        text = r.text
+        assert "event: end" not in text
+        assert text.count("event: values") == 2
+        frames = [f for f in text.split("\n\n") if f.startswith("event: headless")]
+        payloads = [json.loads(f.split("data: ", 1)[1]) for f in frames]
+        assert payloads[0] == {
+            "type": "approved",
+            "run_id": "r2",
+            "actions": 2,
+            "tools": ["a", "b"],
+        }
+        assert payloads[1]["type"] == "finished"
+        assert payloads[1]["output"] == "ok"
+
+
+class TestEndFrameFilter:
+    async def test_split_across_chunks(self):
+        async def chunks():
+            yield b"event: values\nda"
+            yield b"ta: 1\n\nevent: e"
+            yield b"nd\ndata: null\n\nevent: values\ndata: 2\n\n"
+
+        out = b"".join([c async for c in _without_end_frames(chunks())])
+        assert out == b"event: values\ndata: 1\n\nevent: values\ndata: 2\n\n"

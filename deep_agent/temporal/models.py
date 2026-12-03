@@ -15,6 +15,10 @@ class AgentCall(BaseModel):
     timeout: int = 300
     service_account: str = ""
     workflow_name: str = ""
+    # Optional per-workflow auto-approve narrowing ({"mode", "tools"}); it can
+    # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
+    approve_policy: dict | None = None
+    max_approvals: int | None = None
 
 
 class StepResponse(BaseModel):

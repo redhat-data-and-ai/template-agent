@@ -110,6 +110,11 @@ async def create_workflow(
     created_by: str = "",
 ) -> dict[str, Any]:
     """Create a scheduled workflow that runs the agent on a cron schedule."""
+    from deep_agent.headless.preflight import unattended_blockers
+
+    blocker = unattended_blockers()
+    if blocker:
+        return {"status": "error", "message": blocker}
     try:
         client = await get_temporal_client()
         from temporalio.client import (

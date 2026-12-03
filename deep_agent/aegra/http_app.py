@@ -256,6 +256,10 @@ from deep_agent.aegra.workflow_routes import router as workflow_router  # noqa: 
 
 app.include_router(workflow_router)
 
+from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
+
+app.include_router(invoke_router)
+
 
 @app.get("/version")
 def version() -> dict[str, str]:

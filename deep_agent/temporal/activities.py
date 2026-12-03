@@ -1,10 +1,16 @@
 """Temporal activities — invoke agent directly (same pod).
 
-Split activity pattern for granular retry and future HITL:
+  - run_agent_headless: run the agent to completion, auto-approving HITL
+    pauses by policy (shared ``deep_agent.headless`` runner). Heartbeats
+    ``(thread_id, run_id)`` so a retried attempt resumes instead of
+    starting a duplicate run.
+  - update_thread_status: PATCH thread metadata with workflow_status
+
+Legacy split activities (kept registered so in-flight workflows started
+before the ``headless-runner-v1`` patch can still replay):
   - submit_agent_invoke: POST /threads + /runs → returns thread_id + run_id
   - poll_agent_status: GET /threads/{id}/runs/{run_id} → returns status
   - get_agent_result: GET /threads/{id}/state → returns AI response
-  - update_thread_status: PATCH thread metadata with workflow_status
 
 The Worker calls the agent at localhost (same pod) with auth tokens
 so the agent can forward them to downstream services (MCP, SSO).
@@ -211,3 +217,104 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
             "Thread status update error",
             extra={"thread_id": update.thread_id, "error": str(exc)},
         )
+
+
+# ---------------------------------------------------------------------------
+# Headless runner — one long-running activity with heartbeats
+# ---------------------------------------------------------------------------
+
+_NON_RETRYABLE_HTTP = (400, 401, 403, 404)
+
+
+def _resume_point(details: object) -> tuple[str, str] | None:
+    """Return ``(thread_id, run_id)`` from a previous attempt's heartbeat."""
+    if isinstance(details, (list, tuple)) and len(details) >= 2:
+        thread_id, run_id = details[0], details[1]
+        if (
+            isinstance(thread_id, str)
+            and isinstance(run_id, str)
+            and thread_id
+            and run_id
+        ):
+            return thread_id, run_id
+    return None
+
+
+@activity.defn
+async def run_agent_headless(call: AgentCall) -> StepResponse:
+    """Run the agent to completion, auto-approving HITL pauses by policy.
+
+    Stops (without retry) on MCP login prompts, disallowed tools, unknown
+    interrupts and ``max_approvals``; the reason is returned as the step error.
+    """
+    from deep_agent.headless.client import (
+        CallableToken,
+        LoopbackClient,
+        LoopbackError,
+        NoAuthToken,
+        TokenSource,
+    )
+    from deep_agent.headless.policy import (
+        ApprovePolicy,
+        agent_policy,
+        clamp_max_approvals,
+    )
+    from deep_agent.headless.runner import (
+        HeadlessRequest,
+        HeadlessRunner,
+        build_run_body,
+    )
+    from deep_agent.src.settings import settings
+
+    auth = get_auth_provider()
+    tokens: TokenSource = (
+        CallableToken(auth.agent_headers) if auth.enabled else NoAuthToken()
+    )
+    sa_username = call.service_account or temporal_config.sa_username
+    info = activity.info()
+    requested = ApprovePolicy(**call.approve_policy) if call.approve_policy else None
+    req = HeadlessRequest(
+        run_body=build_run_body(
+            message=call.message, configurable={"user_id": sa_username}
+        ),
+        metadata={
+            "user_identity": sa_username,
+            "source": "temporal_workflow",
+            "workflow_name": call.workflow_name,
+            "workflow_run_id": info.workflow_run_id,
+        },
+        policy=agent_policy().narrow(requested),
+        auto_approve=True,
+        max_approvals=clamp_max_approvals(call.max_approvals),
+        timeout_s=call.timeout,
+    )
+    resume_from = _resume_point(list(info.heartbeat_details or []))
+
+    async with LoopbackClient(tokens) as client:
+        runner = HeadlessRunner(
+            client,
+            poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS,
+            heartbeat=lambda thread_id, run_id: activity.heartbeat(thread_id, run_id),
+        )
+        try:
+            result = await runner.run(req, resume_from=resume_from)
+        except LoopbackError as exc:
+            raise ApplicationError(
+                f"Agent call failed: {exc}",
+                non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
+            ) from exc
+
+    raw = result.as_dict()
+    if result.status == "success":
+        return StepResponse(
+            step_id=call.agent, output=result.output or "Agent completed", raw=raw
+        )
+    if result.stop_reason:
+        error = f"Stopped ({result.stop_reason.value}): {result.detail}"
+    else:
+        error = f"Agent run {result.status}: {result.detail}"
+    activity.logger.warning(
+        "Headless run did not succeed",
+        extra={"thread_id": result.thread_id, "status": result.status, "error": error},
+    )
+    return StepResponse(step_id=call.agent, output="", error=error, raw=raw)

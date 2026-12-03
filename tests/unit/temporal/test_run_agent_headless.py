@@ -1,0 +1,142 @@
+"""Tests for the run_agent_headless Temporal activity."""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from temporalio.exceptions import ApplicationError
+
+from deep_agent.headless.client import CallableToken, LoopbackError, NoAuthToken
+from deep_agent.headless.interrupts import StopReason
+from deep_agent.headless.runner import RunResult
+from deep_agent.temporal.activities import _resume_point, run_agent_headless
+from deep_agent.temporal.models import AgentCall
+
+
+class TestResumePoint:
+    @pytest.mark.parametrize(
+        ("details", "expected"),
+        [
+            (["t1", "r1"], ("t1", "r1")),
+            (("t1", "r1", "x"), ("t1", "r1")),
+            ([], None),
+            (["t1"], None),
+            (["", "r1"], None),
+            ([1, 2], None),
+            (None, None),
+        ],
+    )
+    def test_parse(self, details, expected):
+        assert _resume_point(details) == expected
+
+
+class TestRunAgentHeadless:
+    @pytest.fixture(autouse=True)
+    def _patch(self):
+        self.runner = MagicMock()
+        self.runner.run = AsyncMock(
+            return_value=RunResult("t1", "r1", "success", output="done", approvals=2)
+        )
+        self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[])
+        self.auth = MagicMock(enabled=True, agent_headers=AsyncMock(return_value={}))
+        with (
+            patch("deep_agent.temporal.activities.activity") as act,
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=self.auth,
+            ),
+            patch(
+                "deep_agent.headless.runner.HeadlessRunner", return_value=self.runner
+            ) as runner_cls,
+            patch("deep_agent.headless.client.LoopbackClient") as client_cls,
+        ):
+            act.info.return_value = self.info
+            client_cls.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
+            client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            self.activity = act
+            self.runner_cls = runner_cls
+            self.client_cls = client_cls
+            yield
+
+    def _req(self):
+        return self.runner.run.call_args.args[0]
+
+    async def test_success(self):
+        call = AgentCall(
+            agent="a", message="hi", workflow_name="wf", service_account="sa-bot"
+        )
+        resp = await run_agent_headless(call)
+        assert resp.output == "done"
+        assert resp.error is None
+        assert resp.raw["thread_id"] == "t1"
+        req = self._req()
+        assert req.auto_approve is True
+        assert req.metadata == {
+            "user_identity": "sa-bot",
+            "source": "temporal_workflow",
+            "workflow_name": "wf",
+            "workflow_run_id": "wf-run",
+        }
+        assert "interactive" not in str(req.run_body)
+        assert isinstance(self.client_cls.call_args.args[0], CallableToken)
+        assert self.runner.run.call_args.kwargs["resume_from"] is None
+
+    async def test_no_auth_uses_no_token(self):
+        self.auth.enabled = False
+        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert isinstance(self.client_cls.call_args.args[0], NoAuthToken)
+
+    async def test_resumes_from_heartbeat(self):
+        self.info.heartbeat_details = ["t1", "r3"]
+        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert self.runner.run.call_args.kwargs["resume_from"] == ("t1", "r3")
+
+    async def test_heartbeat_wired(self):
+        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        beat = self.runner_cls.call_args.kwargs["heartbeat"]
+        beat("t1", "r1")
+        self.activity.heartbeat.assert_called_with("t1", "r1")
+
+    async def test_policy_narrowed(self):
+        with patch("deep_agent.src.settings.settings") as s:
+            s.HEADLESS_APPROVE_MODE = "all"
+            s.HEADLESS_APPROVE_TOOLS = ""
+            s.HEADLESS_MAX_APPROVALS = 100
+            s.HEADLESS_POLL_INTERVAL_SECONDS = 1.0
+            await run_agent_headless(
+                AgentCall(
+                    agent="a",
+                    message="hi",
+                    approve_policy={"mode": "allowlist", "tools": ["x"]},
+                    max_approvals=5000,
+                )
+            )
+        req = self._req()
+        assert req.policy.mode == "allowlist"
+        assert req.policy.tools == ["x"]
+        assert req.max_approvals == 1000
+
+    async def test_stopped_returns_error(self):
+        self.runner.run.return_value = RunResult(
+            "t1",
+            "r1",
+            "stopped",
+            stop_reason=StopReason.MCP_AUTH_REQUIRED,
+            detail="connect jira",
+        )
+        resp = await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert resp.error == "Stopped (mcp_auth_required): connect jira"
+        assert resp.raw["stop_reason"] == "mcp_auth_required"
+
+    async def test_timeout_returns_error(self):
+        self.runner.run.return_value = RunResult(
+            "t1", "r1", "timeout", detail="run exceeded 10s"
+        )
+        resp = await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert resp.error == "Agent run timeout: run exceeded 10s"
+
+    @pytest.mark.parametrize(("status", "retryable"), [(401, False), (503, True)])
+    async def test_loopback_error(self, status, retryable):
+        self.runner.run.side_effect = LoopbackError(status, "x")
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.non_retryable is (not retryable)

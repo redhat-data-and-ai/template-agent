@@ -1,0 +1,360 @@
+"""Run an agent to completion without a human, auto-approving by policy.
+
+One implementation shared by both headless entry points:
+
+* ``POST /invoke`` (external callers, forwarded by Agent Engine)
+* the Temporal worker (scheduled runs, in-process)
+
+Loop: start (or resume) a run on the agent's own API over loopback, wait for
+it to finish or pause, and when it pauses decide — default-deny — whether
+every pending interrupt can be auto-approved (see ``interrupts.decide``).
+Approvals are sent keyed by interrupt ID. Before each resume the pending
+interrupts are re-read from the checkpoint, and a 409 from the resume guard
+("no longer pending" / "active run exists") is treated as "already resumed",
+so retries never double-approve.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import httpx
+
+from deep_agent.headless.client import LoopbackClient, LoopbackError
+from deep_agent.headless.interrupts import (
+    Decision,
+    StopReason,
+    decide,
+    extract_interrupts,
+)
+from deep_agent.headless.policy import ApprovePolicy
+from deep_agent.utils.pylogger import get_python_logger
+
+logger = get_python_logger()
+
+ASSISTANT_ID = "agent"
+_ACTIVE_STATUSES = frozenset({"pending", "running"})
+
+RunStatus = Literal["success", "error", "timeout", "stopped"]
+
+
+@dataclass
+class HeadlessRequest:
+    """What to run and how much may be auto-approved."""
+
+    run_body: dict[str, Any]
+    metadata: dict[str, Any] = field(default_factory=dict)
+    policy: ApprovePolicy = field(default_factory=ApprovePolicy)
+    auto_approve: bool = True
+    max_approvals: int = 100
+    timeout_s: int = 300
+    thread_id: str | None = None
+
+
+@dataclass
+class RunResult:
+    """Final outcome of a headless run."""
+
+    thread_id: str
+    run_id: str
+    status: RunStatus
+    output: str = ""
+    approvals: int = 0
+    stop_reason: StopReason | None = None
+    detail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable summary."""
+        return {
+            "thread_id": self.thread_id,
+            "run_id": self.run_id,
+            "status": self.status,
+            "output": self.output,
+            "approvals": self.approvals,
+            "stop_reason": self.stop_reason.value if self.stop_reason else None,
+            "detail": self.detail,
+        }
+
+
+@dataclass
+class RunEvent:
+    """Progress event yielded by :meth:`HeadlessRunner.drive`."""
+
+    kind: Literal["run_started", "approved", "finished"]
+    run_id: str
+    decision: Decision | None = None
+    result: RunResult | None = None
+
+
+def build_run_body(
+    *,
+    message: str | None = None,
+    input_: dict[str, Any] | None = None,
+    configurable: dict[str, Any] | None = None,
+    run_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a LangGraph run body for a headless run.
+
+    ``configurable.interactive`` is always removed: it is how the chat UI
+    tells tools such as ``clarify`` that a human can answer, and a headless
+    run must never pause on a question nobody will answer.
+    """
+    if input_ is None:
+        input_ = {"messages": [{"role": "human", "content": message or ""}]}
+    body: dict[str, Any] = {"assistant_id": ASSISTANT_ID, "input": input_}
+    config = {k: v for k, v in (configurable or {}).items() if k != "interactive"}
+    if config:
+        body["config"] = {"configurable": config}
+    if run_metadata:
+        body["metadata"] = run_metadata
+    return body
+
+
+def extract_output(state: dict[str, Any]) -> str:
+    """Return the text of the last AI message in a thread state."""
+    messages = (state.get("values") or {}).get("messages") or []
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("type") not in (
+            "ai",
+            "assistant",
+        ):
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            if content.strip():
+                return content.strip()
+            continue
+        if isinstance(content, list):
+            parts = [
+                str(block.get("text", "")).strip()
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ]
+            text = "\n".join(part for part in parts if part)
+            if text:
+                return text
+    return ""
+
+
+class HeadlessRunner:
+    """Drives one headless run over a :class:`LoopbackClient`."""
+
+    def __init__(
+        self,
+        client: LoopbackClient,
+        *,
+        poll_interval: float = 2.0,
+        heartbeat: Callable[[str, str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Any] = asyncio.sleep,
+    ) -> None:
+        """Create a runner; ``heartbeat(thread_id, run_id)`` runs every poll."""
+        self._client = client
+        self._poll = poll_interval
+        self._heartbeat = heartbeat
+        self._clock = clock
+        self._sleep = sleep
+
+    async def start(self, req: HeadlessRequest) -> tuple[str, str]:
+        """Create (or reuse) the thread and start the first run."""
+        if req.thread_id:
+            await self._client.get_thread(req.thread_id)
+            thread_id = req.thread_id
+        else:
+            thread = await self._client.create_thread(req.metadata)
+            thread_id = str(thread.get("thread_id") or "")
+            if not thread_id:
+                raise LoopbackError(502, "agent returned no thread_id")
+        run = await self._client.start_run(thread_id, req.run_body)
+        run_id = str(run.get("run_id") or "")
+        if not run_id:
+            raise LoopbackError(502, "agent returned no run_id")
+        logger.info("headless_run_started", thread_id=thread_id, run_id=run_id)
+        return thread_id, run_id
+
+    async def run(
+        self,
+        req: HeadlessRequest,
+        *,
+        resume_from: tuple[str, str] | None = None,
+    ) -> RunResult:
+        """Run to completion and return the final result.
+
+        ``resume_from=(thread_id, run_id)`` continues a run started earlier
+        (e.g. after a Temporal activity retry) instead of starting a new one.
+        """
+        if resume_from:
+            thread_id, run_id = resume_from
+            latest = await self._client.latest_run(thread_id)
+            if latest and latest.get("run_id"):
+                run_id = str(latest["run_id"])
+        else:
+            thread_id, run_id = await self.start(req)
+        result: RunResult | None = None
+        async for event in self.drive(req, thread_id, run_id):
+            if event.kind == "finished":
+                result = event.result
+        assert result is not None  # drive always ends with a finished event
+        return result
+
+    async def drive(
+        self, req: HeadlessRequest, thread_id: str, run_id: str
+    ) -> AsyncIterator[RunEvent]:
+        """Yield progress events until the run finishes, pauses for good, or times out.
+
+        A consumer may do work between events — e.g. stream the run that was
+        just started — before asking for the next one.
+        """
+        deadline = self._clock() + req.timeout_s
+        approvals = 0
+        current = run_id
+        yield RunEvent("run_started", current)
+        while True:
+            status = await self._wait_settled(thread_id, current, deadline)
+            if status is None:
+                await self._client.cancel_run(thread_id, current)
+                result = RunResult(
+                    thread_id,
+                    current,
+                    "timeout",
+                    approvals=approvals,
+                    detail=f"run exceeded {req.timeout_s}s",
+                )
+                break
+            if status == "success":
+                state = await self._client.get_state(thread_id)
+                result = RunResult(
+                    thread_id,
+                    current,
+                    "success",
+                    output=extract_output(state),
+                    approvals=approvals,
+                )
+                break
+            if status != "interrupted":
+                result = RunResult(
+                    thread_id,
+                    current,
+                    "error",
+                    approvals=approvals,
+                    detail=f"run ended with status '{status}'",
+                )
+                break
+
+            decision = await self._decide(req, thread_id, approvals)
+            if not decision.approve:
+                result = RunResult(
+                    thread_id,
+                    current,
+                    "stopped",
+                    approvals=approvals,
+                    stop_reason=decision.stop_reason,
+                    detail=decision.detail,
+                )
+                break
+            next_run = await self._resume(thread_id, current, decision)
+            approvals += 1
+            logger.info(
+                "headless_run_approved",
+                thread_id=thread_id,
+                run_id=next_run,
+                approval=approvals,
+                actions=decision.action_count,
+                tools=list(decision.tools),
+            )
+            yield RunEvent("approved", next_run, decision=decision)
+            current = next_run
+            yield RunEvent("run_started", current)
+
+        await self._record(result)
+        logger.info(
+            "headless_run_finished",
+            thread_id=result.thread_id,
+            run_id=result.run_id,
+            status=result.status,
+            stop_reason=result.stop_reason.value if result.stop_reason else None,
+            approvals=result.approvals,
+        )
+        yield RunEvent("finished", result.run_id, result=result)
+
+    async def _decide(
+        self, req: HeadlessRequest, thread_id: str, approvals: int
+    ) -> Decision:
+        if not req.auto_approve:
+            return Decision(
+                approve=False,
+                stop_reason=StopReason.AUTO_APPROVE_DISABLED,
+                detail="run paused for approval and auto_approve is off",
+            )
+        state = await self._client.get_state(thread_id)
+        decision = decide(extract_interrupts(state), req.policy)
+        if decision.approve and approvals >= req.max_approvals:
+            return Decision(
+                approve=False,
+                stop_reason=StopReason.MAX_APPROVALS_EXCEEDED,
+                detail=f"reached max_approvals={req.max_approvals}",
+            )
+        return decision
+
+    async def _resume(self, thread_id: str, current: str, decision: Decision) -> str:
+        """Send the approval; return the run that now carries the thread."""
+        body = {"assistant_id": ASSISTANT_ID, "command": {"resume": decision.resume}}
+        try:
+            run = await self._client.start_run(thread_id, body)
+        except LoopbackError as exc:
+            if exc.status_code != 409:
+                raise
+            # Already resumed (e.g. a retried attempt): follow the newest run.
+            latest = await self._client.latest_run(thread_id)
+            latest_id = str((latest or {}).get("run_id") or "")
+            if latest_id and latest_id != current:
+                return latest_id
+            logger.warning(
+                "headless_resume_conflict", thread_id=thread_id, detail=exc.detail
+            )
+            raise
+        run_id = str(run.get("run_id") or "")
+        if not run_id:
+            raise LoopbackError(502, "agent returned no run_id for resume")
+        return run_id
+
+    async def _wait_settled(
+        self, thread_id: str, run_id: str, deadline: float
+    ) -> str | None:
+        """Poll until the run leaves pending/running; None on timeout."""
+        while True:
+            if self._heartbeat:
+                self._heartbeat(thread_id, run_id)
+            try:
+                run = await self._client.get_run(thread_id, run_id)
+                status = str(run.get("status") or "")
+                if status and status not in _ACTIVE_STATUSES:
+                    return status
+            except LoopbackError as exc:
+                if exc.status_code < 500:
+                    raise
+                logger.warning(
+                    "headless_poll_retry", run_id=run_id, status=exc.status_code
+                )
+            except httpx.TransportError:
+                logger.warning("headless_poll_retry", run_id=run_id, status="transport")
+            if self._clock() >= deadline:
+                return None
+            await self._sleep(self._poll)
+
+    async def _record(self, result: RunResult) -> None:
+        """Store the outcome on the thread so pollers can see why it stopped."""
+        status: str = result.status
+        if result.stop_reason:
+            status = f"stopped:{result.stop_reason.value}"
+        try:
+            await self._client.patch_thread_metadata(
+                result.thread_id,
+                {"headless_status": status, "headless_approvals": result.approvals},
+            )
+        except (LoopbackError, httpx.HTTPError):
+            logger.warning("headless_record_failed", thread_id=result.thread_id)

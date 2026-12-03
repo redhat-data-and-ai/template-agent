@@ -104,6 +104,8 @@ def _mock_split_activities(
 
 
 class TestBlueprintWorkflowRun:
+    """Legacy submit/poll/get chain — still replayed by pre-patch workflows."""
+
     @pytest.fixture(autouse=True)
     def _patch_workflow(self):
         with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
@@ -111,6 +113,7 @@ class TestBlueprintWorkflowRun:
             mock_wf.run = lambda fn: fn
             mock_wf.signal = lambda fn: fn
             mock_wf.query = lambda fn: fn
+            mock_wf.patched = lambda _patch_id: False
             mock_wf.sleep = AsyncMock()
             mock_wf.execute_activity = AsyncMock(side_effect=_mock_split_activities())
             self._mock_wf = mock_wf
@@ -286,3 +289,101 @@ class TestBlueprintWorkflowRun:
 
         assert result.current_step == "completed"
         assert "success" in calls
+
+
+class TestBlueprintWorkflowHeadlessRun:
+    """Patched path: one heartbeating run_agent_headless activity per step."""
+
+    @pytest.fixture(autouse=True)
+    def _patch_workflow(self):
+        from deep_agent.temporal.activities import (
+            run_agent_headless,
+            update_thread_status,
+        )
+
+        self.calls: list[tuple[object, object, dict]] = []
+        self.step_response = StepResponse(
+            step_id="agent", output="AI response", raw={"thread_id": "t1"}
+        )
+
+        async def side_effect(activity_fn, arg, **kwargs):
+            self.calls.append((activity_fn, arg, kwargs))
+            if activity_fn is run_agent_headless:
+                return self.step_response
+            if activity_fn is update_thread_status:
+                return None
+            raise AssertionError(f"unexpected activity {activity_fn}")
+
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.defn = lambda cls: cls
+            mock_wf.run = lambda fn: fn
+            mock_wf.signal = lambda fn: fn
+            mock_wf.query = lambda fn: fn
+            mock_wf.patched = lambda _patch_id: True
+            mock_wf.execute_activity = AsyncMock(side_effect=side_effect)
+            self._run_activity = run_agent_headless
+            self._status_activity = update_thread_status
+            yield
+
+    async def test_success_uses_single_activity_and_marks_success(self):
+        wf = BlueprintWorkflow()
+        result = await wf.run({"name": "wf", "prompt": "hello", "timeout_minutes": 2})
+
+        assert result.current_step == "completed"
+        assert result.step_outputs["invoke"] == "AI response"
+        run_calls = [c for c in self.calls if c[0] is self._run_activity]
+        assert len(run_calls) == 1
+        _fn, call, kwargs = run_calls[0]
+        assert call.timeout == 120
+        assert kwargs["heartbeat_timeout"].total_seconds() == 60
+        assert kwargs["start_to_close_timeout"].total_seconds() == 240
+        status_calls = [c for c in self.calls if c[0] is self._status_activity]
+        assert status_calls[0][1].workflow_status == "success"
+
+    async def test_stop_reason_fails_workflow_and_marks_failed(self):
+        self.step_response = StepResponse(
+            step_id="agent",
+            output="",
+            error="Stopped (mcp_auth_required): connect it first",
+            raw={"thread_id": "t1"},
+        )
+        wf = BlueprintWorkflow()
+        result = await wf.run({"name": "wf", "prompt": "hello"})
+
+        assert result.current_step == "failed"
+        assert "mcp_auth_required" in result.error
+        status_calls = [c for c in self.calls if c[0] is self._status_activity]
+        assert status_calls[0][1].workflow_status == "failed"
+
+    async def test_blueprint_approve_policy_reaches_activity(self):
+        wf = BlueprintWorkflow()
+        await wf.run(
+            {
+                "name": "wf",
+                "prompt": "hello",
+                "approve_policy": {"mode": "allowlist", "tools": ["search"]},
+                "max_approvals": 7,
+            }
+        )
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.approve_policy == {"mode": "allowlist", "tools": ["search"]}
+        assert call.max_approvals == 7
+
+    async def test_step_level_policy_overrides_blueprint(self):
+        wf = BlueprintWorkflow()
+        await wf.run(
+            {
+                "name": "wf",
+                "approve_policy": {"mode": "all"},
+                "steps": [
+                    {
+                        "id": "s1",
+                        "type": "agent",
+                        "prompt": "go",
+                        "approve_policy": {"mode": "none"},
+                    }
+                ],
+            }
+        )
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.approve_policy == {"mode": "none"}

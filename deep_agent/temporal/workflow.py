@@ -1,7 +1,8 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke the agent directly (split activities)
+  - agent: invoke the agent directly (same pod) via the headless runner,
+    which auto-approves HITL pauses by policy
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
@@ -17,6 +18,7 @@ with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
         get_agent_result,
         poll_agent_status,
+        run_agent_headless,
         submit_agent_invoke,
         update_thread_status,
     )
@@ -36,6 +38,13 @@ DEFAULT_RETRY = RetryPolicy(
     backoff_coefficient=2.0,
     maximum_interval=timedelta(minutes=1),
 )
+
+# Patch marker for the headless-runner path. Workflows started before it keep
+# replaying the legacy submit/poll/get activity chain.
+HEADLESS_RUNNER_PATCH = "headless-runner-v1"
+# Headroom beyond the agent timeout for cancel + bookkeeping.
+_HEADLESS_TIMEOUT_BUFFER_S = 120
+_HEADLESS_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
 
 
 @workflow.defn
@@ -80,6 +89,8 @@ class BlueprintWorkflow:
                 timeout=timeout_s,
                 service_account=blueprint.get("service_account", ""),
                 workflow_name=self._state.workflow_name,
+                approve_policy=blueprint.get("approve_policy"),
+                max_approvals=blueprint.get("max_approvals"),
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
@@ -116,6 +127,12 @@ class BlueprintWorkflow:
                         blueprint.get("service_account", ""),
                     ),
                     workflow_name=self._state.workflow_name,
+                    approve_policy=step.get(
+                        "approve_policy", blueprint.get("approve_policy")
+                    ),
+                    max_approvals=step.get(
+                        "max_approvals", blueprint.get("max_approvals")
+                    ),
                 )
                 resp = await self._invoke_agent(call, retry)
                 if resp.error:
@@ -180,7 +197,39 @@ class BlueprintWorkflow:
     async def _invoke_agent_inner(
         self, call: AgentCall, retry: RetryPolicy
     ) -> StepResponse:
-        """Execute the submit/poll/get activity chain."""
+        """Run the agent step (headless runner, or legacy chain on replay)."""
+        if workflow.patched(HEADLESS_RUNNER_PATCH):
+            return await self._invoke_agent_headless(call, retry)
+        return await self._invoke_agent_legacy(call, retry)
+
+    async def _invoke_agent_headless(
+        self, call: AgentCall, retry: RetryPolicy
+    ) -> StepResponse:
+        """One heartbeating activity runs the agent and auto-approves by policy.
+
+        A single long-running activity keeps the event history small
+        (versus one activity per poll) and a retried attempt resumes from
+        its last heartbeat instead of starting a duplicate run.
+        """
+        resp: StepResponse = await workflow.execute_activity(
+            run_agent_headless,
+            call,
+            start_to_close_timeout=timedelta(
+                seconds=call.timeout + _HEADLESS_TIMEOUT_BUFFER_S
+            ),
+            heartbeat_timeout=_HEADLESS_HEARTBEAT_TIMEOUT,
+            retry_policy=retry,
+        )
+        thread_id = str((resp.raw or {}).get("thread_id") or "")
+        self._last_thread_id = thread_id
+        if thread_id:
+            await self._update_status(thread_id, "failed" if resp.error else "success")
+        return resp
+
+    async def _invoke_agent_legacy(
+        self, call: AgentCall, retry: RetryPolicy
+    ) -> StepResponse:
+        """Execute the submit/poll/get activity chain (pre-patch workflows)."""
         submit = await workflow.execute_activity(
             submit_agent_invoke,
             call,

@@ -193,6 +193,12 @@ async def create_workflow(
 
     username = await memory_user_id(request)
 
+    from deep_agent.headless.preflight import unattended_blockers
+
+    blocker = unattended_blockers()
+    if blocker:
+        raise HTTPException(status_code=422, detail=blocker)
+
     limit = temporal_config.max_workflows_per_user
     if limit > 0:
         used = await count_user_workflows(username)
