@@ -1,7 +1,7 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke AIF agent directly (split activities)
+  - agent: invoke the agent directly (split activities)
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
@@ -104,7 +104,7 @@ class BlueprintWorkflow:
                 step_timeout = step.get("timeout", timeout_s)
                 call = AgentCall(
                     agent=step.get("agent", blueprint.get("agent", "local-agent")),
-                    org=step.get("org", blueprint.get("org", "aurora")),
+                    org=step.get("org", blueprint.get("org", "")),
                     environment=step.get(
                         "environment",
                         blueprint.get("environment", "preprod"),
