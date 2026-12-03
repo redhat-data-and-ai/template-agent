@@ -27,10 +27,10 @@ def container():
     c.authorizer.developer = AsyncMock(return_value=Caller(ALICE, "builders"))
     c.broker.register = AsyncMock(return_value=ServiceAccountRecord("team-bot", "ct"))
     c.broker.update = AsyncMock()
-    c.broker.list_usable = MagicMock(
+    c.broker.list_usable = AsyncMock(
         return_value=[ServiceAccountRecord("team-bot", "ct")]
     )
-    c.broker.remove = MagicMock()
+    c.broker.remove = AsyncMock()
     return c
 
 
@@ -52,7 +52,7 @@ class TestServiceAccountRoutes:
 
     def test_list_returns_names_only(self, client, container):
         assert client.get(BASE).json() == [{"sa_name": "team-bot"}]
-        container.broker.list_usable.assert_called_once_with(ALICE)
+        container.broker.list_usable.assert_awaited_once_with(ALICE)
 
     def test_rotate(self, client, container):
         resp = client.put(f"{BASE}/team-bot", json={"ciphertext": "new"})
@@ -62,7 +62,7 @@ class TestServiceAccountRoutes:
     def test_delete(self, client, container):
         resp = client.delete(f"{BASE}/team-bot")
         assert resp.json() == {"sa_name": "team-bot", "status": "deleted"}
-        container.broker.remove.assert_called_once_with("team-bot", ALICE)
+        container.broker.remove.assert_awaited_once_with("team-bot", ALICE)
 
     @pytest.mark.parametrize(
         ("error", "status"),

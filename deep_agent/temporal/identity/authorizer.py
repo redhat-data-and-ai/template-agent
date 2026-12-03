@@ -85,14 +85,14 @@ class ScheduleAuthorizer:
     async def authorize_schedule(self, request: Request, sa_name: str | None) -> Owner:
         """Developer with a usable SA. Returns the owner to store."""
         caller = await self.developer(request)
-        self.authorize_sa_for(caller.owner, sa_name)
+        await self.authorize_sa_for(caller.owner, sa_name)
         return caller.owner
 
-    def authorize_sa_for(self, owner: Owner, sa_name: str | None) -> None:
+    async def authorize_sa_for(self, owner: Owner, sa_name: str | None) -> None:
         """``sa_name`` is required and must be in the owner's folder."""
         if not sa_name:
             raise ServiceAccountRequired()
-        self._broker.ensure_can_use(sa_name, owner)
+        await self._broker.ensure_can_use(sa_name, owner)
 
     async def authorize_manage(
         self, request: Request, schedule_owner_sub: str

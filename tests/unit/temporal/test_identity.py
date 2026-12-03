@@ -293,21 +293,21 @@ class TestManagement:
 
     async def test_others_cannot_see_or_use(self, broker, cipher):
         await self._registered(broker, cipher)
-        assert [r.sa_name for r in broker.list_usable(ALICE)] == ["team-bot"]
-        assert broker.list_usable(BOB) == []
+        assert [r.sa_name for r in await broker.list_usable(ALICE)] == ["team-bot"]
+        assert await broker.list_usable(BOB) == []
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("team-bot", BOB)
+            await broker.ensure_can_use("team-bot", BOB)
 
     async def test_others_cannot_rotate_or_remove(self, broker, cipher):
         await self._registered(broker, cipher)
         with pytest.raises(ServiceAccountForbidden):
             await broker.update("team-bot", cipher.encrypt(CREDS), BOB)
         with pytest.raises(ServiceAccountForbidden):
-            broker.remove("team-bot", BOB)
+            await broker.remove("team-bot", BOB)
 
     async def test_unknown_sa_is_forbidden(self, broker):
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("ghost", ALICE)
+            await broker.ensure_can_use("ghost", ALICE)
 
     async def test_rotate_evicts_only_callers_cached_token(self, broker, cipher, sso):
         await self._registered(broker, cipher)
@@ -324,7 +324,7 @@ class TestManagement:
 
     async def test_remove(self, broker, cipher, vault):
         await self._registered(broker, cipher)
-        broker.remove("team-bot", ALICE)
+        await broker.remove("team-bot", ALICE)
         assert vault.read("alice", "team-bot") is None
 
 
@@ -428,9 +428,9 @@ class TestScheduleAuthorizer:
     async def test_sa_checked_in_given_owners_folder(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         authorizer = self._authorizer(broker, Caller(ALICE, None))
-        authorizer.authorize_sa_for(ALICE, "team-bot")
+        await authorizer.authorize_sa_for(ALICE, "team-bot")
         with pytest.raises(ServiceAccountForbidden):
-            authorizer.authorize_sa_for(BOB, "team-bot")
+            await authorizer.authorize_sa_for(BOB, "team-bot")
 
     async def test_cannot_use_someone_elses_sa(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
@@ -1240,9 +1240,9 @@ class TestSubFolders:
     async def test_reused_username_cannot_see_or_use(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         new_alice = Owner(sub="new-sub", preferred_username="alice")  # same username
-        assert broker.list_usable(new_alice) == []
+        assert await broker.list_usable(new_alice) == []
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("team-bot", new_alice)
+            await broker.ensure_can_use("team-bot", new_alice)
         with pytest.raises(SALoginFailed) as exc:
             await broker.get_token(new_alice, "team-bot")
         assert "alice" not in str(exc.value)  # generic message, no username
@@ -1250,7 +1250,7 @@ class TestSubFolders:
     async def test_renamed_user_keeps_their_service_accounts(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         renamed = Owner(sub=ALICE.sub, preferred_username="alice.smith")
-        assert [r.sa_name for r in broker.list_usable(renamed)] == ["team-bot"]
+        assert [r.sa_name for r in await broker.list_usable(renamed)] == ["team-bot"]
 
     @pytest.mark.parametrize(
         "sub", ["3f2a9c1e-7d4b-4a77-b0aa-1c2d3e4f5a6b", "auth0|1234", "Mixed-Case-ID"]
@@ -1442,7 +1442,7 @@ class TestConcurrentChanges:
         await self._registered(broker, cipher, sso)
 
         async def login_then_removed(_creds):
-            broker.remove("team-bot", ALICE)  # deleted while verifying
+            await broker.remove("team-bot", ALICE)  # deleted while verifying
             return _bundle()
 
         sso.login.side_effect = login_then_removed
@@ -1454,7 +1454,7 @@ class TestConcurrentChanges:
         await self._registered(broker, cipher, sso)
 
         async def login_then_removed(_creds):
-            broker.remove("team-bot", ALICE)
+            await broker.remove("team-bot", ALICE)
             return _bundle()
 
         sso.login.side_effect = login_then_removed
@@ -1586,3 +1586,39 @@ class TestStoredLeftovers:
 
         with patch.object(vault, "records", side_effect=alice_fails):
             assert broker.reencrypt_all() == 1  # bob still rotated
+
+
+class TestOffEventLoop:
+    """Store calls run in a worker thread, never on the event loop thread."""
+
+    async def test_store_calls_run_in_worker_threads(self, broker, cipher, vault):
+        import threading
+
+        loop_thread = threading.get_ident()
+        seen: set[int] = set()
+        for name in ("read", "create", "replace", "delete", "records"):
+            real = getattr(vault, name)
+
+            def spy(*args, _real=real, **kwargs):
+                seen.add(threading.get_ident())
+                return _real(*args, **kwargs)
+
+            setattr(vault, name, spy)
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        await broker.list_usable(ALICE)
+        await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        await broker.get_token(ALICE, "team-bot")
+        await broker.remove("team-bot", ALICE)
+        assert seen and loop_thread not in seen
+
+    async def test_rotation_during_login_is_not_cached(self, broker, cipher, sso):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+
+        async def login_then_rotated(_creds):
+            broker._invalidate((ALICE.sub, "team-bot"))  # update() finished meanwhile
+            return _bundle()
+
+        sso.login.side_effect = login_then_rotated
+        with pytest.raises(SALoginFailed):
+            await broker.get_token(ALICE, "team-bot")
+        assert broker._cache == {}

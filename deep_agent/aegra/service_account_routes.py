@@ -55,7 +55,8 @@ async def register_service_account(
 async def list_service_accounts(request: Request) -> list[dict[str, Any]]:
     """Caller's SA names."""
     caller = await identity.authorizer.developer(request)
-    return [{"sa_name": r.sa_name} for r in identity.broker.list_usable(caller.owner)]
+    records = await identity.broker.list_usable(caller.owner)
+    return [{"sa_name": r.sa_name} for r in records]
 
 
 @router.put("/{sa_name}")
@@ -72,5 +73,5 @@ async def rotate_service_account(
 async def delete_service_account(request: Request, sa_name: str) -> dict[str, str]:
     """Delete one of the caller's SAs."""
     caller = await identity.authorizer.developer(request)
-    identity.broker.remove(sa_name, caller.owner)
+    await identity.broker.remove(sa_name, caller.owner)
     return {"sa_name": sa_name, "status": "deleted"}
