@@ -29,8 +29,8 @@ class TestTemporalConfig:
     def test_namespace_derived_from_org_agent(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_NAMESPACE", None)
-            os.environ.pop("AIF_AGENT_ORG", None)
-            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
@@ -39,7 +39,7 @@ class TestTemporalConfig:
     def test_namespace_from_env_vars(self):
         with patch.dict(
             os.environ,
-            {"AIF_AGENT_ORG": "acme", "AIF_AGENT_NAME": "sales-agent"},
+            {"DEPLOYED_AGENT_ORG": "acme", "DEPLOYED_AGENT_NAME": "sales-agent"},
             clear=False,
         ):
             os.environ.pop("TEMPORAL_NAMESPACE", None)
@@ -55,8 +55,8 @@ class TestTemporalConfig:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             os.environ.pop("TEMPORAL_NAMESPACE", None)
-            os.environ.pop("AIF_AGENT_ORG", None)
-            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
@@ -68,18 +68,18 @@ class TestTemporalConfig:
             assert cfg.task_queue == "custom-q"
 
     def test_agent_name_from_env(self):
-        with patch.dict(os.environ, {"AIF_AGENT_NAME": "my-agent"}, clear=False):
+        with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "my-agent"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.agent_name == "my-agent"
 
-    def test_agent_name_fallback(self):
-        with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "dep-agent"}, clear=False):
-            os.environ.pop("AIF_AGENT_NAME", None)
+    def test_agent_name_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.agent_name == "dep-agent"
+            assert cfg.agent_name == "local-agent"
 
     def test_agent_org_from_env(self):
-        with patch.dict(os.environ, {"AIF_AGENT_ORG": "globex"}, clear=False):
+        with patch.dict(os.environ, {"DEPLOYED_AGENT_ORG": "globex"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.agent_org == "globex"
 
@@ -121,29 +121,29 @@ class TestTemporalConfig:
             assert cfg.agent_base_url == "http://localhost:6000"
 
     def test_sa_username_from_env(self):
-        with patch.dict(os.environ, {"AIF_AUTH_USERNAME": "my-sa"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_AUTH_USERNAME": "my-sa"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.sa_username == "my-sa"
 
     def test_sa_username_default_empty(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_AUTH_USERNAME", None)
+            os.environ.pop("AGENT_AUTH_USERNAME", None)
             cfg = TemporalConfig()
             assert cfg.sa_username == ""
 
     def test_ssl_verify_default_true(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_SSL_VERIFY", None)
+            os.environ.pop("AGENT_SSL_VERIFY", None)
             cfg = TemporalConfig()
             assert cfg.ssl_verify is True
 
     def test_ssl_verify_false(self):
-        with patch.dict(os.environ, {"AIF_SSL_VERIFY": "false"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_SSL_VERIFY": "false"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 
     def test_ssl_verify_zero(self):
-        with patch.dict(os.environ, {"AIF_SSL_VERIFY": "0"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_SSL_VERIFY": "0"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 
