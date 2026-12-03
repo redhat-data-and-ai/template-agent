@@ -45,13 +45,13 @@ from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 VAULT_TOKEN = "vault-token"
 NAMESPACE = AgentNamespace(agent="agent", org="aurora")
 ALICE = Owner(
-    sub="alice-sub", email="alice@redhat.com", preferred_username="alice", name="Alice"
+    sub="alice-sub", email="alice@example.com", preferred_username="alice", name="Alice"
 )
-BOB = Owner(sub="bob-sub", email="bob@redhat.com", preferred_username="bob")
+BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 SA_CLAIMS = {
     "sub": "sa-sub",
     "preferred_username": "team+bot",
-    "email": "team+bot@redhat.com",
+    "email": "team+bot@example.com",
     "sn": "service account",
 }
 
@@ -248,7 +248,7 @@ class TestRegistration:
         assert vault.read("alice", "team-bot") is None
 
     async def test_personal_account_stores_nothing(self, broker, vault, cipher):
-        broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@redhat.com"}
+        broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@example.com"}
         with pytest.raises(PersonalAccountRejected):
             await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         assert vault.read("alice", "team-bot") is None
@@ -311,11 +311,16 @@ class TestManagement:
 
     async def test_rotate_evicts_only_callers_cached_token(self, broker, cipher, sso):
         await self._registered(broker, cipher)
+        await broker.register("team-bot", cipher.encrypt(CREDS), BOB)
         await broker.get_token(ALICE, "team-bot")
+        await broker.get_token(BOB, "team-bot")
         await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        assert (BOB.sub, "team-bot") in broker._cache
         sso.login.reset_mock()
+        await broker.get_token(BOB, "team-bot")
+        sso.login.assert_not_awaited()  # Bob served from cache
         await broker.get_token(ALICE, "team-bot")
-        sso.login.assert_awaited_once()
+        sso.login.assert_awaited_once()  # Alice logs in again
 
     async def test_remove(self, broker, cipher, vault):
         await self._registered(broker, cipher)
@@ -371,7 +376,7 @@ class TestGetToken:
 
     async def test_fresh_login_reverifies_account(self, broker, cipher, sso):
         await self._registered(broker, cipher, sso)
-        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@redhat.com"}
+        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@example.com"}
         with pytest.raises(PersonalAccountRejected):
             await broker.get_token(ALICE, "team-bot")
 
