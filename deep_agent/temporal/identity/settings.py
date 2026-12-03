@@ -66,14 +66,8 @@ def parse_roles(raw: str, setting: str) -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def role_policy() -> RolePolicy:
-    """Developer and admin roles from settings, validated once."""
+    """Developer roles from settings, validated once."""
     from deep_agent.src.settings import settings as app
 
     developers = parse_roles(app.SCHEDULE_DEVELOPER_ROLES, "SCHEDULE_DEVELOPER_ROLES")
-    admins = parse_roles(app.SCHEDULE_ADMIN_ROLES, "SCHEDULE_ADMIN_ROLES")
-    if not admins <= developers:
-        raise ValueError(
-            "SCHEDULE_ADMIN_ROLES must be a subset of SCHEDULE_DEVELOPER_ROLES "
-            f"(not developers: {sorted(admins - developers)})"
-        )
-    return RolePolicy(developer_roles=developers, admin_roles=admins)
+    return RolePolicy(developer_roles=developers)

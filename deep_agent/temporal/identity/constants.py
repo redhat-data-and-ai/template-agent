@@ -39,5 +39,5 @@ VAULT_USER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$"
 
 # ── LDAP roles ───────────────────────────────────────────────────────────────
 ROLE_DENIED = "denied"
-# Which roles are developers / admins is configured: SCHEDULE_DEVELOPER_ROLES,
-# SCHEDULE_ADMIN_ROLES (see settings.role_policy).
+# Which roles are developers is configured: SCHEDULE_DEVELOPER_ROLES
+# (see settings.role_policy).

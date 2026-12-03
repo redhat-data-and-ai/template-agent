@@ -298,10 +298,6 @@ class Settings(BaseSettings):
         default="owners,admins,builders",
         description="LDAP roles that may add service accounts and schedule workflows.",
     )
-    SCHEDULE_ADMIN_ROLES: str = Field(
-        default="owners,admins",
-        description="Developer roles that may also manage other users' schedules.",
-    )
     SCHEDULE_VAULT_TOKEN: Optional[str] = Field(default=None)
     SA_CREDENTIAL_ENCRYPTION_KEY: Optional[str] = Field(
         default=None,

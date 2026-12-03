@@ -131,18 +131,13 @@ class ServiceAccountRecord:
 
 @dataclass(frozen=True)
 class RolePolicy:
-    """Which LDAP roles are developers, and which developers are admins."""
+    """Which LDAP roles are developers (may add SAs and schedule workflows)."""
 
     developer_roles: frozenset[str]
-    admin_roles: frozenset[str]
 
     def is_developer(self, role: str | None) -> bool:
         """``None`` (auth disabled, local dev) is allowed."""
         return role is None or role in self.developer_roles
-
-    def is_admin(self, role: str | None) -> bool:
-        """May manage other users' schedules."""
-        return role in self.admin_roles
 
 
 def _configured_policy() -> RolePolicy:
@@ -163,11 +158,6 @@ class Caller:
     def is_developer(self) -> bool:
         """Role is in ``SCHEDULE_DEVELOPER_ROLES`` (or auth is disabled)."""
         return self.policy.is_developer(self.ldap_role)
-
-    @property
-    def is_schedule_admin(self) -> bool:
-        """Role is in ``SCHEDULE_ADMIN_ROLES``."""
-        return self.policy.is_admin(self.ldap_role)
 
 
 @dataclass(frozen=True)

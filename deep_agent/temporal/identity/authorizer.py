@@ -97,10 +97,8 @@ class ScheduleAuthorizer:
     async def authorize_manage(
         self, request: Request, schedule_owner_sub: str
     ) -> Caller:
-        """Schedule owner (developer) or an admin."""
+        """Only the schedule's owner, who must still be a developer."""
         caller = await self.developer(request)
-        if caller.owner.sub != schedule_owner_sub and not caller.is_schedule_admin:
-            raise ServiceAccountForbidden(
-                "Only the schedule owner or agent admins may do this"
-            )
+        if caller.owner.sub != schedule_owner_sub:
+            raise ServiceAccountForbidden("Only the schedule owner may do this")
         return caller

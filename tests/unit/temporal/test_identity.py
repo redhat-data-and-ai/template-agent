@@ -409,9 +409,9 @@ class TestScheduleAuthorizer:
         )
         assert owner == ALICE
 
-    async def test_admin_edit_checks_schedule_owners_folder(self, broker, cipher):
+    async def test_sa_checked_in_given_owners_folder(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
-        authorizer = self._authorizer(broker, Caller(BOB, "admins"))
+        authorizer = self._authorizer(broker, Caller(ALICE, None))
         authorizer.authorize_sa_for(ALICE, "team-bot")
         with pytest.raises(ServiceAccountForbidden):
             authorizer.authorize_sa_for(BOB, "team-bot")
@@ -423,16 +423,22 @@ class TestScheduleAuthorizer:
                 MagicMock(), "team-bot"
             )
 
-    async def test_manage_owner_or_admin(self, broker):
-        await self._authorizer(broker, Caller(ALICE, None)).authorize_manage(
+    async def test_owner_manages_own_schedule(self, broker):
+        await self._authorizer(broker, Caller(ALICE, "builders")).authorize_manage(
             MagicMock(), "alice-sub"
         )
-        await self._authorizer(broker, Caller(BOB, "owners")).authorize_manage(
-            MagicMock(), "alice-sub"
-        )
+
+    @pytest.mark.parametrize("role", ["owners", "admins", "builders"])
+    async def test_nobody_manages_someone_elses_schedule(self, broker, role):
         with pytest.raises(ServiceAccountForbidden):
-            await self._authorizer(broker, Caller(BOB, "builders")).authorize_manage(
+            await self._authorizer(broker, Caller(BOB, role)).authorize_manage(
                 MagicMock(), "alice-sub"
+            )
+
+    async def test_schedule_without_owner_cannot_be_managed(self, broker):
+        with pytest.raises(ServiceAccountForbidden):
+            await self._authorizer(broker, Caller(ALICE, "owners")).authorize_manage(
+                MagicMock(), ""
             )
 
     @pytest.mark.parametrize("role", ["owners", "admins", "builders", None])
@@ -625,59 +631,45 @@ class TestRolePolicy:
         yield
         role_policy.cache_clear()
 
-    def _load(self, developers, admins):
+    def _load(self, developers):
         from deep_agent.temporal.identity.settings import role_policy
 
-        app = MagicMock(
-            SCHEDULE_DEVELOPER_ROLES=developers, SCHEDULE_ADMIN_ROLES=admins
-        )
+        app = MagicMock(SCHEDULE_DEVELOPER_ROLES=developers)
         with patch("deep_agent.src.settings.settings", app):
             return role_policy()
 
-    def test_defaults(self):
-        policy = self._load("owners,admins,builders", "owners,admins")
+    def test_default(self):
+        policy = self._load("owners,admins,builders")
         assert policy.developer_roles == {"owners", "admins", "builders"}
-        assert policy.admin_roles == {"owners", "admins"}
 
     def test_spaces_and_case_ignored(self):
-        policy = self._load(" Owners , ADMINS ", "owners")
-        assert policy.developer_roles == {"owners", "admins"}
+        assert self._load(" Owners , ADMINS ").developer_roles == {"owners", "admins"}
 
     @pytest.mark.parametrize(
-        ("developers", "admins", "message"),
-        [
-            ("owners,maintainers", "owners", "unknown role"),
-            ("", "owners", "at least one role"),
-            ("owners", "owners,admins", "subset"),
-        ],
+        ("developers", "message"),
+        [("owners,maintainers", "unknown role"), ("", "at least one role")],
     )
-    def test_invalid_config_raises(self, developers, admins, message):
+    def test_invalid_config_raises(self, developers, message):
         with pytest.raises(ValueError, match=message):
-            self._load(developers, admins)
+            self._load(developers)
 
     def test_custom_policy_changes_who_is_a_developer(self):
-        strict = RolePolicy(
-            developer_roles=frozenset({"owners"}), admin_roles=frozenset({"owners"})
-        )
+        strict = RolePolicy(developer_roles=frozenset({"owners"}))
         assert not Caller(ALICE, "builders", strict).is_developer
         assert Caller(ALICE, "owners", strict).is_developer
         assert Caller(ALICE, None, strict).is_developer  # auth disabled
 
     def test_users_can_be_developers_if_configured(self):
-        open_policy = RolePolicy(
-            developer_roles=frozenset({"owners", "admins", "builders", "users"}),
-            admin_roles=frozenset({"owners"}),
+        everyone = RolePolicy(
+            developer_roles=frozenset({"owners", "admins", "builders", "users"})
         )
-        assert Caller(ALICE, "users", open_policy).is_developer
-        assert not Caller(ALICE, "admins", open_policy).is_schedule_admin
+        assert Caller(ALICE, "users", everyone).is_developer
 
     async def test_authorizer_uses_policy(self, broker):
         from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
         from deep_agent.temporal.identity.errors import DeveloperAccessRequired
 
-        strict = RolePolicy(
-            developer_roles=frozenset({"owners"}), admin_roles=frozenset({"owners"})
-        )
+        strict = RolePolicy(developer_roles=frozenset({"owners"}))
         resolver = MagicMock()
         resolver.resolve = AsyncMock(return_value=Caller(ALICE, "builders", strict))
         with pytest.raises(DeveloperAccessRequired):
@@ -686,9 +678,7 @@ class TestRolePolicy:
     def test_startup_check_fails_on_bad_config(self):
         from deep_agent.temporal.identity import IdentityContainer
 
-        app = MagicMock(
-            SCHEDULE_DEVELOPER_ROLES="owners,typo", SCHEDULE_ADMIN_ROLES="owners"
-        )
+        app = MagicMock(SCHEDULE_DEVELOPER_ROLES="owners,typo")
         with (
             patch("deep_agent.src.settings.settings", app),
             pytest.raises(ValueError, match="unknown role"),
