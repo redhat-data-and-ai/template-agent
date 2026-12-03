@@ -30,6 +30,8 @@ class FakeVault:
         self.valid_tokens = {token}
         self.kv: dict[str, dict] = {}
         self.versions: dict[str, int] = {}
+        self.soft_deleted: set[str] = set()  # latest version deleted, metadata kept
+        self.mount_missing = False
         self.logins = 0
         self.requests: list[httpx.Request] = []
 
@@ -45,9 +47,11 @@ class FakeVault:
             )
         if request.headers.get("X-Vault-Token") not in self.valid_tokens:
             return httpx.Response(403, json={"errors": ["permission denied"]})
+        if self.mount_missing:
+            return httpx.Response(404, json={"errors": ["no handler for route"]})
         kind, _, key = path.removeprefix("/v1/secret/").partition("/")
         if kind == "data" and request.method == "GET":
-            if key not in self.kv:
+            if key not in self.kv or key in self.soft_deleted:
                 return httpx.Response(404)
             return httpx.Response(
                 200,
@@ -64,11 +68,19 @@ class FakeVault:
             if cas is not None and cas != self.versions.get(key, 0):
                 return httpx.Response(400, json={"errors": ["check-and-set mismatch"]})
             self.kv[key] = body["data"]
+            self.soft_deleted.discard(key)
             self.versions[key] = self.versions.get(key, 0) + 1
             return httpx.Response(200, json={"data": {"version": self.versions[key]}})
+        if kind == "metadata" and request.method == "GET":
+            if key not in self.versions:
+                return httpx.Response(404)
+            return httpx.Response(
+                200, json={"data": {"current_version": self.versions[key]}}
+            )
         if kind == "metadata" and request.method == "DELETE":
             self.kv.pop(key, None)
             self.versions.pop(key, None)
+            self.soft_deleted.discard(key)
             return httpx.Response(204)
         if kind == "metadata" and request.method == "LIST":
             children = {
@@ -271,9 +283,114 @@ class TestReviewFixes:
 
     def test_delete_of_corrupted_entry_still_works(self):
         fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "x"))
         fake.kv[f"{PREFIX}/alice/team-bot"] = {"wrong": "shape"}
-        assert _store(fake).delete("alice", "team-bot") is True
+        assert store.delete("alice", "team-bot") is True
         assert fake.kv == {}
+
+
+KEY = f"{PREFIX}/alice/team-bot"
+
+
+class TestSoftDeleted:
+    """Latest version deleted outside the app; metadata (and version) remain."""
+
+    def _soft_deleted(self) -> tuple[FakeVault, HashiCorpVaultStore]:
+        fake = FakeVault()
+        store = _store(fake)
+        store.write("alice", ServiceAccountRecord("team-bot", "old"))
+        fake.soft_deleted.add(KEY)
+        return fake, store
+
+    def test_read_is_none(self):
+        _, store = self._soft_deleted()
+        assert store.read("alice", "team-bot") is None
+        assert store.records("alice") == []
+
+    def test_delete_purges_metadata_and_reports_absent(self):
+        fake, store = self._soft_deleted()
+        assert store.delete("alice", "team-bot") is False
+        assert KEY not in fake.versions  # purged
+        assert store.create("alice", ServiceAccountRecord("team-bot", "new")) is True
+
+    def test_create_overwrites_soft_deleted_key(self):
+        fake, store = self._soft_deleted()
+        assert store.create("alice", ServiceAccountRecord("team-bot", "new")) is True
+        assert store.read("alice", "team-bot").ciphertext == "new"
+        assert fake.versions[KEY] == 2
+
+    def test_create_still_refuses_live_record(self):
+        fake, store = self._soft_deleted()
+        fake.soft_deleted.clear()
+        assert store.create("alice", ServiceAccountRecord("team-bot", "new")) is False
+        assert fake.kv[KEY]["ciphertext"] == "old"
+
+    def test_create_loses_to_concurrent_write(self):
+        fake, store = self._soft_deleted()
+        real_request = store._request
+
+        def racing_request(method, path, allow=(), **kwargs):
+            resp = real_request(method, path, allow=allow, **kwargs)
+            if method == "GET" and "/metadata/" in path:
+                fake.versions[KEY] += 1  # someone writes after we read metadata
+            return resp
+
+        store._request = racing_request
+        assert store.create("alice", ServiceAccountRecord("team-bot", "new")) is False
+
+    def test_create_after_concurrent_purge_is_false(self):
+        fake, store = self._soft_deleted()
+        fake.soft_deleted.clear()
+        real_request = store._request
+
+        def purge_first(method, path, allow=(), **kwargs):
+            if method == "GET" and "/metadata/" in path:
+                fake.versions.pop(KEY)  # purged right after our cas: 0 failed
+            return real_request(method, path, allow=allow, **kwargs)
+
+        store._request = purge_first
+        assert store.create("alice", ServiceAccountRecord("team-bot", "new")) is False
+
+    def test_replace_is_false(self):
+        _, store = self._soft_deleted()
+        assert store.replace("alice", ServiceAccountRecord("team-bot", "x")) is False
+
+    def test_malformed_metadata_is_503(self):
+        fake, store = self._soft_deleted()
+        real_request = store._request
+
+        def bad_metadata(method, path, allow=(), **kwargs):
+            if method == "GET" and "/metadata/" in path:
+                return httpx.Response(200, json={"data": {}})
+            return real_request(method, path, allow=allow, **kwargs)
+
+        store._request = bad_metadata
+        with pytest.raises(StoredRecordInvalid):
+            store.create("alice", ServiceAccountRecord("team-bot", "new"))
+
+
+class TestMissingMount:
+    """Vault returns 404 for every path when the KV mount does not exist."""
+
+    def _store(self) -> HashiCorpVaultStore:
+        fake = FakeVault()
+        fake.mount_missing = True
+        return _store(fake)
+
+    def test_write_is_503(self):
+        with pytest.raises(VaultAccessDenied):
+            self._store().write("alice", ServiceAccountRecord("team-bot", "x"))
+
+    def test_create_is_503_not_success(self):
+        with pytest.raises(VaultAccessDenied):
+            self._store().create("alice", ServiceAccountRecord("team-bot", "x"))
+
+    def test_reads_treat_404_as_absent(self):
+        store = self._store()
+        assert store.read("alice", "team-bot") is None
+        assert store.records("alice") == []
+        assert store.delete("alice", "team-bot") is False
 
 
 class TestReplace:
