@@ -12,7 +12,7 @@ class TemporalConfig:
     def agent_name(self) -> str:
         """Agent name from deployment metadata."""
         return os.environ.get(
-            "AIF_AGENT_NAME",
+            "TEMPORAL_AGENT_NAME",
             os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
         )
 
@@ -20,14 +20,14 @@ class TemporalConfig:
     def agent_org(self) -> str:
         """Agent organization from deployment metadata."""
         return os.environ.get(
-            "AIF_AGENT_ORG",
+            "TEMPORAL_AGENT_ORG",
             os.environ.get("DEPLOYED_AGENT_ORG", ""),
         )
 
     @property
     def agent_env(self) -> str:
         """Agent environment from deployment metadata."""
-        return os.environ.get("AIF_AGENT_ENV", "preprod")
+        return os.environ.get("TEMPORAL_AGENT_ENV", "preprod")
 
     @property
     def host(self) -> str:
@@ -42,7 +42,7 @@ class TemporalConfig:
     @property
     def task_queue(self) -> str:
         """Task queue the Worker polls."""
-        return os.environ.get("TEMPORAL_TASK_QUEUE", "aif-workflows")
+        return os.environ.get("TEMPORAL_TASK_QUEUE", "durable-workflows")
 
     @property
     def enabled(self) -> bool:
@@ -52,12 +52,13 @@ class TemporalConfig:
     @property
     def sa_username(self) -> str:
         """Service account username for headless invocation."""
-        return os.environ.get("AIF_AUTH_USERNAME", "")
+        return os.environ.get("TEMPORAL_AUTH_USERNAME", "")
 
     @property
     def ssl_verify(self) -> bool:
         """Whether to verify SSL certificates on outbound HTTP calls."""
-        return os.environ.get("AIF_SSL_VERIFY", "true").lower() not in ("false", "0")
+        value = os.environ.get("TEMPORAL_SSL_VERIFY", "true")
+        return value.lower() not in ("false", "0")
 
     @property
     def tls_enabled(self) -> bool:
