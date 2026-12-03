@@ -1,0 +1,104 @@
+"""Identity settings, taken from the template's settings and SSO config."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+from deep_agent.src.ldap.prompt_config import ROLE_HIERARCHY
+from deep_agent.temporal.identity.constants import (
+    DEFAULT_AGENT_NAME,
+    SSO_TOKEN_URL_ENV,
+    VAULT_BACKEND_HASHICORP,
+    VAULT_BACKEND_LOCAL,
+)
+from deep_agent.temporal.identity.entities import AgentNamespace, RolePolicy
+from deep_agent.temporal.identity.hashicorp_vault import VaultConfig
+
+
+@dataclass(frozen=True)
+class IdentitySettings:
+    """Resolved identity settings."""
+
+    sso_issuer_url: str
+    sso_client_id: str
+    sso_client_secret: str = field(repr=False)
+    vault_path: Path
+    vault_token: str = field(repr=False)
+    encryption_key: str = field(repr=False)
+    encryption_key_previous: str = field(repr=False)
+    namespace: AgentNamespace
+    agent_port: int
+    sso_token_url: str = ""  # optional override; empty → OIDC discovery
+    vault_backend: str = VAULT_BACKEND_LOCAL
+    vault_config: VaultConfig | None = None
+
+    @classmethod
+    def load(cls) -> IdentitySettings:
+        """Read from ``deep_agent.src.settings`` and ``auth.py`` (same SSO realm)."""
+        from deep_agent.aegra import auth
+        from deep_agent.src.settings import settings as app
+
+        namespace = AgentNamespace(
+            agent=app.DEPLOYED_AGENT_NAME or DEFAULT_AGENT_NAME,
+            org=app.DEPLOYED_AGENT_ORG.strip(),
+        )
+        backend = app.SCHEDULE_VAULT_BACKEND.strip().lower()
+        if backend not in (VAULT_BACKEND_LOCAL, VAULT_BACKEND_HASHICORP):
+            raise ValueError(
+                f"SCHEDULE_VAULT_BACKEND must be '{VAULT_BACKEND_LOCAL}' or "
+                f"'{VAULT_BACKEND_HASHICORP}', got {backend!r}"
+            )
+        return cls(
+            sso_issuer_url=auth.SSO_ISSUER_URL,
+            sso_token_url=os.environ.get(SSO_TOKEN_URL_ENV, "").strip(),
+            sso_client_id=auth.SSO_CLIENT_ID,
+            sso_client_secret=auth.SSO_CLIENT_SECRET,
+            vault_path=Path(app.SCHEDULE_VAULT_PATH),
+            vault_token=app.SCHEDULE_VAULT_TOKEN or "",
+            encryption_key=(app.SA_CREDENTIAL_ENCRYPTION_KEY or "").strip(),
+            encryption_key_previous=(
+                app.SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS or ""
+            ).strip(),
+            namespace=namespace,
+            agent_port=app.AGENT_PORT,
+            vault_backend=backend,
+            vault_config=VaultConfig(
+                addr=app.SCHEDULE_VAULT_ADDR.strip(),
+                mount=app.SCHEDULE_VAULT_KV_MOUNT.strip().strip("/"),
+                prefix=(
+                    app.SCHEDULE_VAULT_PATH_PREFIX.strip().strip("/")
+                    or "/".join((*namespace.storage_parts, "sa"))
+                ),
+                token=app.SCHEDULE_VAULT_TOKEN or "",
+                k8s_role=app.SCHEDULE_VAULT_K8S_ROLE.strip(),
+                k8s_auth_mount=app.SCHEDULE_VAULT_K8S_AUTH_MOUNT.strip().strip("/"),
+                namespace=app.SCHEDULE_VAULT_NAMESPACE.strip(),
+                tls_verify=app.SCHEDULE_VAULT_TLS_VERIFY,
+            ),
+        )
+
+
+def parse_roles(raw: str, setting: str) -> frozenset[str]:
+    """Comma-separated role names → set. Raises ``ValueError`` on unknown names."""
+    roles = frozenset(r.strip().lower() for r in raw.split(",") if r.strip())
+    if not roles:
+        raise ValueError(f"{setting} must list at least one role")
+    unknown = roles - set(ROLE_HIERARCHY)
+    if unknown:
+        raise ValueError(
+            f"{setting} has unknown role(s) {sorted(unknown)}; "
+            f"valid roles: {sorted(ROLE_HIERARCHY)}"
+        )
+    return roles
+
+
+@lru_cache(maxsize=1)
+def role_policy() -> RolePolicy:
+    """Developer roles from settings, validated once."""
+    from deep_agent.src.settings import settings as app
+
+    developers = parse_roles(app.SCHEDULE_DEVELOPER_ROLES, "SCHEDULE_DEVELOPER_ROLES")
+    return RolePolicy(developer_roles=developers)

@@ -248,3 +248,6 @@ docker-compose.override.yml
 # Aegra-generated scaffolding (conflicts with existing compose.yaml + k8s deployment)
 Dockerfile
 docker-compose.yml
+
+# Local stand-in for the environment Vault (SA ciphertext) — never commit
+.vault/
