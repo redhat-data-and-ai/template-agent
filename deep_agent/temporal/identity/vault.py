@@ -53,14 +53,14 @@ _USER_RE = re.compile(VAULT_USER_PATTERN)
 
 def validate_sa_name(sa_name: str) -> str:
     """Reject SA names that are not path-safe."""
-    if not _SA_NAME_RE.match(sa_name or ""):
+    if not _SA_NAME_RE.fullmatch(sa_name or ""):
         raise InvalidServiceAccountName()
     return sa_name
 
 
 def validate_user(user: str) -> str:
     """Reject usernames that are not path-safe (``..``, ``/``)."""
-    if not _USER_RE.match(user or ""):
+    if not _USER_RE.fullmatch(user or ""):
         raise InvalidVaultUser()
     return user
 

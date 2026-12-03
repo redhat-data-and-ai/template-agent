@@ -151,12 +151,12 @@ class TestLocalVault:
         with pytest.raises(VaultAccessDenied):
             LocalVault(tmp_path / "nope", VAULT_TOKEN, NAMESPACE).records("alice")
 
-    @pytest.mark.parametrize("bad", ["../escape", "a/b", "", "UPPER"])
+    @pytest.mark.parametrize("bad", ["../escape", "a/b", "", "UPPER", "team-bot\n"])
     def test_rejects_unsafe_sa_names(self, vault, bad):
         with pytest.raises(InvalidServiceAccountName):
             vault.read("alice", bad)
 
-    @pytest.mark.parametrize("bad", ["..", ".", "a/b", "", "../alice"])
+    @pytest.mark.parametrize("bad", ["..", ".", "a/b", "", "../alice", "alice\n"])
     def test_rejects_unsafe_usernames(self, vault, bad):
         with pytest.raises(InvalidVaultUser):
             vault.read(bad, "team-bot")
