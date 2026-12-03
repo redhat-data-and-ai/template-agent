@@ -60,9 +60,10 @@ class IdentityContainer:
             store=self._store(s),
             cipher=CredentialCipher(s.encryption_key, s.encryption_key_previous),
             sso=SSOClient(
-                s.sso_token_url,
+                s.sso_issuer_url,
                 s.sso_client_id,
                 s.sso_client_secret,
+                token_url=s.sso_token_url,
                 verify_ssl=temporal_config.ssl_verify,
             ),
             verifier=ServiceAccountVerifier(ldap_lookup=is_service_account),

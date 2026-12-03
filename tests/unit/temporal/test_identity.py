@@ -536,9 +536,16 @@ class TestIdentitySettings:
             self._load(SCHEDULE_VAULT_BACKEND="s3")
 
     def test_reuses_template_sso_config(self):
-        s = self._load()
-        assert s.sso_token_url == "https://sso/realms/x/protocol/openid-connect/token"
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("SSO_TOKEN_URL", None)
+            s = self._load()
+        assert s.sso_issuer_url == "https://sso/realms/x/"
+        assert s.sso_token_url == ""  # → OIDC discovery
         assert s.sso_client_id == "agent-client"
+
+    def test_sso_token_url_override(self):
+        with patch.dict("os.environ", {"SSO_TOKEN_URL": " https://idp/token "}):
+            assert self._load().sso_token_url == "https://idp/token"
 
     def test_reuses_template_agent_settings(self):
         s = self._load()
@@ -732,9 +739,10 @@ class TestSSOClient:
             side_effect=lambda **_: real(transport=transport),
         )
         return SSOClient(
-            kwargs.get("url", "https://sso/token"),
+            kwargs.get("issuer", "https://sso/realms/x"),
             kwargs.get("client_id", "agent"),
             kwargs.get("secret", "s"),
+            token_url=kwargs.get("token_url", "https://sso/token"),
         ), patcher
 
     async def test_login_posts_password_grant(self):
@@ -795,11 +803,77 @@ class TestSSOClient:
             await sso.login(CREDS)
         assert "s3cret" not in str(exc.value)
 
-    async def test_not_configured(self):
+    @pytest.mark.parametrize(
+        ("issuer", "client_id"), [("", ""), ("", "agent"), ("https://sso", "")]
+    )
+    async def test_not_configured(self, issuer, client_id):
         from deep_agent.temporal.identity.sso import SSOClient
 
         with pytest.raises(SALoginFailed, match="not configured"):
-            await SSOClient("", "").login(CREDS)
+            await SSOClient(issuer, client_id).login(CREDS)
+
+    async def test_discovery_finds_token_endpoint_once(self):
+        import httpx
+
+        calls = {"discovery": 0, "token": []}
+
+        def handler(request):
+            if request.url.path.endswith("/.well-known/openid-configuration"):
+                calls["discovery"] += 1
+                return httpx.Response(
+                    200, json={"token_endpoint": "https://idp.example.com/oauth2/token"}
+                )
+            calls["token"].append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://idp.example.com/", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)
+            await sso.refresh("rt")
+        assert calls["discovery"] == 1  # cached after the first lookup
+        assert calls["token"] == ["https://idp.example.com/oauth2/token"] * 2
+
+    @pytest.mark.parametrize(
+        "discovery",
+        [
+            {"status_code": 404},
+            {"status_code": 200, "json": {"issuer": "x"}},  # no token_endpoint
+            {"status_code": 200, "text": "not json"},
+        ],
+    )
+    async def test_discovery_failure_falls_back_to_keycloak_path(self, discovery):
+        import httpx
+
+        posted = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(**discovery)
+            posted.append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://sso/realms/x", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)
+        assert posted == ["https://sso/realms/x/protocol/openid-connect/token"]
+
+    async def test_override_skips_discovery(self):
+        import httpx
+
+        methods = []
+
+        def handler(request):
+            methods.append(request.method)
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(handler, token_url="https://override/token")
+        with patcher:
+            await sso.login(CREDS)
+        assert methods == ["POST"]
 
 
 # ── Coverage: entities, cipher, vault, broker, container, authorizer ─────────
@@ -889,7 +963,7 @@ class TestContainerWiring:
 
         container = IdentityContainer()
         container.__dict__["settings"] = IdentitySettings(
-            sso_token_url="https://sso/token",
+            sso_issuer_url="https://sso",
             sso_client_id="agent",
             sso_client_secret="",
             vault_path=tmp_path,
@@ -1041,7 +1115,7 @@ class TestStoreSelection:
         from deep_agent.temporal.identity.settings import IdentitySettings
 
         return IdentitySettings(
-            sso_token_url="",
+            sso_issuer_url="",
             sso_client_id="",
             sso_client_secret="",
             vault_path=tmp_path,

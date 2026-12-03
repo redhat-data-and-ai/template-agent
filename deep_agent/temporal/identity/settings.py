@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 from deep_agent.src.ldap.prompt_config import ROLE_HIERARCHY
 from deep_agent.temporal.identity.constants import (
     DEFAULT_AGENT_NAME,
-    SSO_TOKEN_PATH,
+    SSO_TOKEN_URL_ENV,
     VAULT_BACKEND_HASHICORP,
     VAULT_BACKEND_LOCAL,
 )
@@ -21,7 +22,7 @@ from deep_agent.temporal.identity.hashicorp_vault import VaultConfig
 class IdentitySettings:
     """Resolved identity settings."""
 
-    sso_token_url: str
+    sso_issuer_url: str
     sso_client_id: str
     sso_client_secret: str
     vault_path: Path
@@ -30,6 +31,7 @@ class IdentitySettings:
     encryption_key_previous: str
     namespace: AgentNamespace
     agent_port: int
+    sso_token_url: str = ""  # optional override; empty → OIDC discovery
     vault_backend: str = VAULT_BACKEND_LOCAL
     vault_config: VaultConfig | None = None
 
@@ -39,7 +41,6 @@ class IdentitySettings:
         from deep_agent.aegra import auth
         from deep_agent.src.settings import settings as app
 
-        issuer = auth.SSO_ISSUER_URL.rstrip("/")
         namespace = AgentNamespace(
             agent=app.DEPLOYED_AGENT_NAME or DEFAULT_AGENT_NAME,
             org=app.DEPLOYED_AGENT_ORG.strip(),
@@ -51,7 +52,8 @@ class IdentitySettings:
                 f"'{VAULT_BACKEND_HASHICORP}', got {backend!r}"
             )
         return cls(
-            sso_token_url=f"{issuer}{SSO_TOKEN_PATH}" if issuer else "",
+            sso_issuer_url=auth.SSO_ISSUER_URL,
+            sso_token_url=os.environ.get(SSO_TOKEN_URL_ENV, "").strip(),
             sso_client_id=auth.SSO_CLIENT_ID,
             sso_client_secret=auth.SSO_CLIENT_SECRET,
             vault_path=Path(app.SCHEDULE_VAULT_PATH),

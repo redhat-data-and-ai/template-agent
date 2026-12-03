@@ -6,7 +6,11 @@ from __future__ import annotations
 DEFAULT_AGENT_NAME = "local-agent"  # when DEPLOYED_AGENT_NAME is unset
 DEFAULT_TOKEN_TTL_SECONDS = 300
 DEFAULT_SSO_SCOPE = "openid email profile"
-SSO_TOKEN_PATH = "/protocol/openid-connect/token"  # appended to SSO_ISSUER_URL
+SSO_DISCOVERY_PATH = "/.well-known/openid-configuration"
+SSO_TOKEN_PATH = (
+    "/protocol/openid-connect/token"  # Keycloak fallback if discovery fails
+)
+SSO_TOKEN_URL_ENV = "SSO_TOKEN_URL"  # optional override
 
 # ── Limits ───────────────────────────────────────────────────────────────────
 SA_REGISTRATION_MAX_ATTEMPTS = 5
