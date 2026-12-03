@@ -35,22 +35,6 @@ class TemporalConfig:
         return os.environ.get("TEMPORAL_HOST", os.environ.get("TEMPORAL_ADDRESS", ""))
 
     @property
-    def agent_name(self) -> str:
-        """Agent name from deployment config."""
-        return os.environ.get(
-            "AIF_AGENT_NAME",
-            os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
-        )
-
-    @property
-    def agent_org(self) -> str:
-        """Agent org from deployment config."""
-        return os.environ.get(
-            "AIF_AGENT_ORG",
-            os.environ.get("DEPLOYED_AGENT_ORG", "aurora"),
-        )
-
-    @property
     def namespace(self) -> str:
         """Temporal namespace scoped to this agent.
 

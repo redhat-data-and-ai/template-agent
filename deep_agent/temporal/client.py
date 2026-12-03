@@ -44,7 +44,8 @@ async def _ensure_namespace(client: Client, namespace: str) -> None:
         logger.info("temporal_namespace_created", namespace=namespace)
         _namespace_ensured.add(namespace)
     except Exception as exc:
-        if "already registered" in str(exc).lower():
+        msg = str(exc).lower()
+        if "already registered" in msg or "already exists" in msg:
             logger.info("temporal_namespace_exists", namespace=namespace)
             _namespace_ensured.add(namespace)
         else:
