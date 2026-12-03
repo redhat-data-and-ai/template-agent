@@ -14,6 +14,7 @@ class AgentCall(BaseModel):
     message: str
     timeout: int = 300
     service_account: str = ""
+    auto_approve: bool = False
 
 
 class StepResponse(BaseModel):
@@ -65,6 +66,24 @@ class StatusUpdateInput(BaseModel):
 
     thread_id: str
     workflow_status: str
+
+
+class AutoApproveInput(BaseModel):
+    """Input for auto-approving HITL interrupts."""
+
+    agent: str
+    org: str = "aurora"
+    environment: str = "preprod"
+    thread_id: str
+    run_id: str
+
+
+class AutoApproveResult(BaseModel):
+    """Result from auto-approving HITL interrupts."""
+
+    new_run_id: str
+    actions_approved: int = 0
+    is_mcp_auth: bool = False
 
 
 class ApprovalDecision(BaseModel):

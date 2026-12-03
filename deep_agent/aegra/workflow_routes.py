@@ -18,12 +18,13 @@ Routes:
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from deep_agent.aegra.auth_helpers import authenticated_user_id
+from deep_agent.aegra.auth_helpers import authenticated_user_id, memory_user_id
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.tools.workflow_tools import (
@@ -93,6 +94,14 @@ class CreateWorkflowRequest(BaseModel):
     metadata: dict = {}
     timeout_minutes: int = Field(default=30, gt=0)
     retries: int = Field(default=3, ge=1)
+    auto_approve: bool = Field(
+        default=False,
+        description="Auto-approve HITL tool interrupts during headless execution",
+    )
+    consent_accepted: bool = Field(
+        default=False,
+        description="User must accept responsibility for automated execution",
+    )
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -134,6 +143,21 @@ async def create_workflow(
     await _require_auth(request)
     _check_temporal()
     _validate_name(req.name)
+    errors: list[str] = []
+    if not req.consent_accepted:
+        errors.append(
+            "You must accept the consent to use agent by SA triggering this workflow."
+        )
+    if req.auto_approve and not req.consent_accepted:
+        errors.append("Consent is required when auto-approve is enabled.")
+    if errors:
+        raise HTTPException(status_code=400, detail=" ".join(errors))
+    username = await memory_user_id(request)
+    consent = {
+        "accepted_by": username,
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+        "auto_approve": req.auto_approve,
+    }
     result = await _create_wf(
         req.name,
         req.prompt,
@@ -142,6 +166,8 @@ async def create_workflow(
         req.metadata,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
+        auto_approve=req.auto_approve,
+        consent=consent,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -208,6 +234,7 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         "service_account": blueprint.get("service_account", ""),
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
+        "auto_approve": blueprint.get("auto_approve", False),
         "paused": (desc.schedule.state.paused if desc.schedule.state else False),
         "num_actions": desc.info.num_actions,
         "next_action_times": [str(t) for t in (desc.info.next_action_times or [])],

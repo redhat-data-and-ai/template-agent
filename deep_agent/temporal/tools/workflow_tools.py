@@ -73,6 +73,8 @@ async def create_workflow(
     metadata: dict[str, Any] | None = None,
     timeout_minutes: int = 30,
     retries: int = 3,
+    auto_approve: bool = False,
+    consent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a scheduled workflow that runs the agent on a cron schedule.
 
@@ -84,6 +86,8 @@ async def create_workflow(
         metadata: Optional key-value pairs passed to the Worker at runtime
         timeout_minutes: Max execution time in minutes (default 30)
         retries: Max retry attempts (default 3)
+        auto_approve: Auto-approve HITL tool interrupts (default False)
+        consent: Audit record of who accepted consent and when
     """
     try:
         client = await get_temporal_client()
@@ -113,6 +117,8 @@ async def create_workflow(
                         "metadata": metadata or {},
                         "timeout_minutes": timeout_minutes,
                         "retries": retries,
+                        "auto_approve": auto_approve,
+                        "consent": consent or {},
                     },
                     id=(f"wf-{name}-{{{{.ScheduledTime.Format `20060102-150405`}}}}"),
                     task_queue=temporal_config.task_queue,
