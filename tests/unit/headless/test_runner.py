@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import asyncio
 import pytest
 
 from deep_agent.headless.client import LoopbackError
@@ -580,3 +581,66 @@ class TestIdempotentStart:
         client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
         await _runner(client).run(_req())
         assert client.created_thread_id is None
+
+
+class TestInFlightResume:
+    """drive() cancelled while the resume POST is in flight (caller left)."""
+
+    @staticmethod
+    def _slow_resume_client():
+        class SlowResume(FakeClient):
+            def __init__(self):
+                super().__init__(
+                    {"r1": ["interrupted"], "r2": ["running"]},
+                    {"r1": _interrupt_state("t"), "r2": DONE_STATE},
+                )
+                self.resume_sent = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def start_run(self, thread_id, body):
+                if "command" in body:
+                    self.resume_sent.set()
+                    await self.release.wait()  # agent still handling it
+                return await super().start_run(thread_id, body)
+
+        return SlowResume()
+
+    async def _cancel_mid_resume(self, client):
+        runner = _runner(client)
+        events = runner.drive(_req(), "t1", "r1")
+
+        async def consume():
+            async for _ in events:
+                pass
+
+        task = asyncio.create_task(consume())
+        await client.resume_sent.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return runner
+
+    async def test_reports_run_created_after_cancel(self):
+        client = self._slow_resume_client()
+        runner = await self._cancel_mid_resume(client)
+        assert client.current == "r1"  # not created yet when drive stopped
+        client.release.set()  # the agent finishes the resume afterwards
+        assert await runner.in_flight_resume(1) == "r2"
+        assert await runner.in_flight_resume(1) == ""  # reported once
+
+    async def test_failed_resume_reports_nothing(self):
+        client = self._slow_resume_client()
+        client.resume_error = LoopbackError(409, "active run exists")
+        runner = await self._cancel_mid_resume(client)
+        client.release.set()
+        assert await runner.in_flight_resume(1) == ""
+
+    async def test_slow_resume_times_out(self):
+        client = self._slow_resume_client()
+        runner = await self._cancel_mid_resume(client)
+        assert await runner.in_flight_resume(0.05) == ""
+
+    async def test_nothing_in_flight(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+        runner = _runner(client)
+        await runner.run(_req())
+        assert await runner.in_flight_resume(1) == ""

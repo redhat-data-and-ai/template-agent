@@ -18,7 +18,14 @@ from deep_agent.headless.runner import RunEvent, RunResult
 M = "deep_agent.aegra.invoke_routes"
 
 
-class FakeRunner:
+class _NoResume:
+    """No resume was in flight when the stream was abandoned."""
+
+    async def in_flight_resume(self, timeout):
+        return ""
+
+
+class FakeRunner(_NoResume):
     def __init__(self, events, start_error=None):
         self.events = events
         self.start_error = start_error
@@ -438,7 +445,7 @@ class TestInvokeCoverage:
     async def test_stream_skips_runs_after_deadline_and_reports_errors(self):
         from deep_agent.aegra.invoke_routes import _stream
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 raise LoopbackError(503, "agent down")
@@ -467,7 +474,7 @@ class TestInvokeCoverage:
 
         result = RunResult("t1", "r1", "timeout", detail="run exceeded 1s")
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 yield RunEvent("finished", "r1", result=result)
@@ -492,7 +499,7 @@ class TestInvokeCoverage:
 
         result = RunResult("t1", "r1", "timeout", detail="run exceeded 0.1s")
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 yield RunEvent("finished", "r1", result=result)
@@ -521,7 +528,7 @@ class TestInvokeCoverage:
         result = RunResult("t1", "r1", "timeout", detail="run exceeded 0.1s")
         reached = asyncio.Event()
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 reached.set()  # the runner got control back at the deadline
@@ -540,10 +547,10 @@ class TestInvokeCoverage:
         from deep_agent.aegra.invoke_routes import _abandon
 
         client = FakeClient()
-        driver, *_, state, reason = _abandon_args(client, "r1")
+        driver, runner, _, _, state, reason = _abandon_args(client, "r1")
         driver.cancel()
         state.finished = True  # finished while the disconnect was handled
-        await _abandon(driver, client, "t1", state, reason)
+        await _abandon(driver, runner, client, "t1", state, reason)
         assert client.cancelled == [] and client.patched == []
         assert client.closed
 
@@ -576,7 +583,7 @@ class TestInvokeCoverage:
 
         result = RunResult("t1", "r1", "success", output="ok")
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 yield RunEvent("finished", "r1", result=result)
@@ -604,7 +611,14 @@ def _abandon_args(client, run_id):
     from deep_agent.aegra.invoke_routes import _DriveState
 
     driver = asyncio.ensure_future(asyncio.sleep(10))
-    return driver, client, "t1", _DriveState(run_id), "client_disconnected"
+    return (
+        driver,
+        _NoResume(),
+        client,
+        "t1",
+        _DriveState(run_id),
+        "client_disconnected",
+    )
 
 
 class TestSyncAbandon:
@@ -614,7 +628,7 @@ class TestSyncAbandon:
     def _runner(block=True):
         result = RunResult("t1", "r2", "success", output="ok")
 
-        class Runner:
+        class Runner(_NoResume):
             def __init__(self):
                 self.closed = False
 
@@ -652,7 +666,7 @@ class TestSyncAbandon:
     async def test_disconnect_after_approval_cancels_resumed_run(self):
         from deep_agent.aegra.invoke_routes import _stream
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 decision = MagicMock(action_count=1, tools=("write_file",))
                 yield RunEvent("approved", "r2", decision=decision)
@@ -725,7 +739,7 @@ class TestSyncAbandon:
     async def test_unexpected_runner_error_is_a_stream_error(self):
         from deep_agent.aegra.invoke_routes import _stream
 
-        class Runner:
+        class Runner(_NoResume):
             async def drive(self, req, thread_id, run_id):
                 yield RunEvent("run_started", "r1")
                 raise RuntimeError("bug")
@@ -781,6 +795,91 @@ class TestSyncAbandon:
                 "headless_run_id": "r2",
             }
         ]
+
+    async def test_abandon_cancels_run_from_in_flight_resume(self):
+        """The resume POST answered after the disconnect: cancel that run,
+        even though the thread doesn't list it yet when abandon starts."""
+        from deep_agent.aegra.invoke_routes import _abandon
+
+        class Resuming:
+            async def in_flight_resume(self, timeout):
+                client.latest = {"run_id": "r2"}  # created server-side late
+                return "r2"
+
+        client = FakeClient()
+        driver, _, _, _, state, reason = _abandon_args(client, "r1")
+        await _abandon(driver, Resuming(), client, "t1", state, reason)
+        assert client.cancelled == ["r2"]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r2",
+            }
+        ]
+
+    async def test_disconnect_mid_resume_cancels_run_created_later(self):
+        """Real runner: the caller leaves while the approval's resume POST is
+        in flight, and the agent creates the resumed run only afterwards."""
+        from deep_agent.aegra.invoke_routes import _stream
+        from deep_agent.headless.runner import HeadlessRequest, HeadlessRunner
+
+        interrupt = {
+            "tasks": [
+                {
+                    "interrupts": [
+                        {
+                            "id": "a" * 32,
+                            "value": {
+                                "action_requests": [{"name": "ls", "args": {}}],
+                                "review_configs": [
+                                    {
+                                        "action_name": "ls",
+                                        "allowed_decisions": ["approve"],
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+
+        class Agent(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.latest = {"run_id": "r1"}
+                self.resume_sent = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def get_run(self, thread_id, run_id):
+                return {"run_id": run_id, "status": "interrupted"}
+
+            async def get_state(self, thread_id):
+                return interrupt
+
+            async def start_run(self, thread_id, body):
+                self.resume_sent.set()
+                await self.release.wait()
+                self.latest = {"run_id": "r2"}  # created only now
+                return {"run_id": "r2"}
+
+        client = Agent()
+        req = HeadlessRequest(run_body={"input": {}}, auto_approve=True, timeout_s=60)
+        runner = HeadlessRunner(client, poll_interval=0.01)
+        gen = _stream(runner, client, req, "t1", "r1")
+        assert b"event: values" in await gen.__anext__()
+        await asyncio.wait_for(client.resume_sent.wait(), timeout=2)
+        await gen.aclose()  # caller hung up mid-resume
+        client.release.set()  # the agent finishes creating r2
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert client.cancelled == ["r2"]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r2",
+            }
+        ]
+        assert client.closed
 
     async def test_abandon_leaves_unrelated_newer_run_alone(self):
         from deep_agent.aegra.invoke_routes import _abandon

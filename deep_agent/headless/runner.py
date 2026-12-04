@@ -190,6 +190,9 @@ class HeadlessRunner:
         # The thread being worked on, set as soon as it exists, so a caller
         # can report it even if starting the run fails.
         self.thread_id = ""
+        # A resume POST still in flight when drive() was cancelled (see
+        # in_flight_resume).
+        self._resume_task: asyncio.Future[dict[str, Any]] | None = None
         self._poll = poll_interval
         self._heartbeat = heartbeat
         self._clock = clock
@@ -408,9 +411,16 @@ class HeadlessRunner:
             "command": {"resume": decision.resume},
             "config": {"tags": [f"{_RESUME_TAG}{current}"]},
         }
+        # Shielded: if drive() is cancelled mid-request the agent may still
+        # create the resumed run, so let the POST finish and keep it for
+        # in_flight_resume() to report which run that is.
+        task = asyncio.ensure_future(self._client.start_run(thread_id, body))
+        self._resume_task = task
         try:
-            run = await self._client.start_run(thread_id, body)
+            run = await asyncio.shield(task)
+            self._resume_task = None
         except LoopbackError as exc:
+            self._resume_task = None
             if exc.status_code != 409:
                 raise
             # Already resumed (e.g. by a retried attempt): follow the newer
@@ -427,6 +437,25 @@ class HeadlessRunner:
         if not run_id:
             raise LoopbackError(502, "agent returned no run_id for resume")
         return run_id
+
+    async def in_flight_resume(self, timeout: float) -> str:
+        """Return the run a resume interrupted by cancellation created, or ``""``.
+
+        Cancelling ``drive()`` doesn't stop the agent from handling a resume
+        it already received. Waits up to ``timeout`` for that request so the
+        caller can cancel the resumed run instead of missing it. ``""`` when
+        no resume was in flight or it failed.
+        """
+        task, self._resume_task = self._resume_task, None
+        if task is None:
+            return ""
+        try:
+            async with asyncio.timeout(timeout):
+                run = await task
+        except (LoopbackError, httpx.HTTPError, TimeoutError):
+            logger.warning("headless_in_flight_resume_failed", exc_info=True)
+            return ""
+        return str(run.get("run_id") or "")
 
     async def _wait_settled(
         self, thread_id: str, run_id: str, deadline: float, approvals: int = 0

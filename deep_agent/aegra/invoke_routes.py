@@ -56,6 +56,8 @@ logger = get_python_logger()
 router = APIRouter(tags=["headless"])
 
 _background_tasks: set[asyncio.Task[None]] = set()
+# How long abandon waits for an interrupted resume POST to answer.
+_RESUME_SETTLE_TIMEOUT_S = 30.0
 
 
 def _spawn(coro: Coroutine[Any, Any, None]) -> None:
@@ -407,7 +409,7 @@ async def _stream(
             # finished: stop the run and say why, instead of leaving it
             # running or paused with no status. Runs as a task because a
             # disconnect cancels this generator.
-            _spawn(_abandon(driver, client, thread_id, state, state.reason))
+            _spawn(_abandon(driver, runner, client, thread_id, state, state.reason))
 
 
 async def _record_cleanup(
@@ -460,6 +462,7 @@ async def _active_run(client: LoopbackClient, thread_id: str, run_id: str) -> st
 
 async def _abandon(
     driver: asyncio.Task[None],
+    runner: HeadlessRunner,
     client: LoopbackClient,
     thread_id: str,
     state: _DriveState,
@@ -472,7 +475,12 @@ async def _abandon(
         if state.finished:
             # The driver finished the run while we were stopping it.
             return
-        run_id = await _active_run(client, thread_id, state.current)
+        # A resume the driver was sending when cancelled may still create a
+        # run; wait for it so that run is the one cancelled. Otherwise look
+        # it up by resume tag (e.g. the resume got a 409).
+        run_id = await runner.in_flight_resume(
+            _RESUME_SETTLE_TIMEOUT_S
+        ) or await _active_run(client, thread_id, state.current)
         # Only say "cancelled" if the agent accepted the cancel; otherwise
         # the run may still be going, so say the cancel failed.
         cancelled = await client.cancel_run(thread_id, run_id)
