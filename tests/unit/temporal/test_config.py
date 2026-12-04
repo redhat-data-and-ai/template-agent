@@ -28,39 +28,39 @@ class TestSlugify:
 
 class TestTemporalConfig:
     def test_agent_name_from_aif_agent_name(self):
-        with patch.dict(os.environ, {"AIF_AGENT_NAME": "hr-bot"}, clear=False):
+        with patch.dict(os.environ, {"TEMPORAL_AGENT_NAME": "hr-bot"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.agent_name == "hr-bot"
 
     def test_agent_name_fallback_to_deployed(self):
         env = {"DEPLOYED_AGENT_NAME": "sales-agent"}
         with patch.dict(os.environ, env, clear=False):
-            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
             cfg = TemporalConfig()
             assert cfg.agent_name == "sales-agent"
 
     def test_agent_name_default(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_AGENT_NAME", None)
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
             os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
             assert cfg.agent_name == "local-agent"
 
     def test_agent_org_from_env(self):
-        with patch.dict(os.environ, {"AIF_AGENT_ORG": "nebula"}, clear=False):
+        with patch.dict(os.environ, {"TEMPORAL_AGENT_ORG": "nebula"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.agent_org == "nebula"
 
     def test_agent_org_fallback_to_deployed(self):
         env = {"DEPLOYED_AGENT_ORG": "galaxy"}
         with patch.dict(os.environ, env, clear=False):
-            os.environ.pop("AIF_AGENT_ORG", None)
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
             cfg = TemporalConfig()
             assert cfg.agent_org == "galaxy"
 
     def test_agent_org_default(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("AIF_AGENT_ORG", None)
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
             os.environ.pop("DEPLOYED_AGENT_ORG", None)
             cfg = TemporalConfig()
             assert cfg.agent_org == ""
