@@ -28,8 +28,8 @@ class TemporalAuthProvider:
         ).lower() in ("true", "1")
         self._agent_grant_type = os.environ.get("AGENT_AUTH_GRANT_TYPE", "password")
         self._token_url = os.environ.get("AUTH_TOKEN_URL", "")
-        self._client_id = os.environ.get("AGENT_AUTH_CLIENT_ID", "")
-        self._client_secret = os.environ.get("AGENT_AUTH_CLIENT_SECRET", "")
+        self._client_id = os.environ.get("SSO_CLIENT_ID", "")
+        self._client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
         self._username = os.environ.get("AGENT_AUTH_USERNAME", "")
         self._password = os.environ.get("AGENT_AUTH_PASSWORD", "")
         self._scope = os.environ.get(
@@ -42,8 +42,8 @@ class TemporalAuthProvider:
         self._temporal_grant_type = os.environ.get(
             "TEMPORAL_AUTH_GRANT_TYPE", "client_credentials"
         )
-        self._temporal_client_id = os.environ.get("TEMPORAL_AUTH_CLIENT_ID", "")
-        self._temporal_client_secret = os.environ.get("TEMPORAL_AUTH_CLIENT_SECRET", "")
+        self._temporal_client_id = os.environ.get("SSO_CLIENT_ID", "")
+        self._temporal_client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
         self._temporal_username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
         self._temporal_password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
 

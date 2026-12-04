@@ -12,23 +12,21 @@ from deep_agent.temporal.auth import TemporalAuthProvider
 def _auth_env(monkeypatch):
     monkeypatch.setenv("AGENT_AUTH_ENABLED", "true")
     monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso.example/token")
-    monkeypatch.setenv("AGENT_AUTH_CLIENT_ID", "test-client")
-    monkeypatch.setenv("AGENT_AUTH_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("SSO_CLIENT_ID", "test-client")
+    monkeypatch.setenv("SSO_CLIENT_SECRET", "test-secret")
     monkeypatch.setenv("AGENT_AUTH_USERNAME", "sa-user")
     monkeypatch.setenv("AGENT_AUTH_PASSWORD", "sa-pass")
     monkeypatch.setenv("TEMPORAL_AUTH_ENABLED", "true")
-    monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_ID", "temporal-client")
-    monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_SECRET", "temporal-secret")
 
 
 @pytest.fixture()
 def _no_auth_env(monkeypatch):
     for key in [
         "AUTH_TOKEN_URL",
-        "AGENT_AUTH_CLIENT_ID",
-        "AGENT_AUTH_CLIENT_SECRET",
-        "TEMPORAL_AUTH_CLIENT_ID",
-        "TEMPORAL_AUTH_CLIENT_SECRET",
+        "SSO_CLIENT_ID",
+        "SSO_CLIENT_SECRET",
+        "SSO_CLIENT_ID",
+        "SSO_CLIENT_SECRET",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -44,8 +42,8 @@ class TestEnabled:
 
     def test_disabled_when_no_client_id(self, monkeypatch):
         monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso/token")
-        monkeypatch.delenv("AGENT_AUTH_CLIENT_ID", raising=False)
-        monkeypatch.delenv("AGENT_AUTH_CLIENT_ID", raising=False)
+        monkeypatch.delenv("SSO_CLIENT_ID", raising=False)
+        monkeypatch.delenv("SSO_CLIENT_ID", raising=False)
         auth = TemporalAuthProvider()
         assert auth.enabled is False
 
@@ -72,11 +70,11 @@ class TestTemporalAuthEnabled:
         assert auth.temporal_auth_enabled is False
 
     def test_reads_temporal_creds_from_env(self, monkeypatch):
-        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_ID", "temporal-client")
-        monkeypatch.setenv("TEMPORAL_AUTH_CLIENT_SECRET", "temporal-secret")
+        monkeypatch.setenv("SSO_CLIENT_ID", "test-client")
+        monkeypatch.setenv("SSO_CLIENT_SECRET", "test-secret")
         auth = TemporalAuthProvider()
-        assert auth._temporal_client_id == "temporal-client"
-        assert auth._temporal_client_secret == "temporal-secret"
+        assert auth._temporal_client_id == "test-client"
+        assert auth._temporal_client_secret == "test-secret"
 
 
 class TestAgentHeaders:
@@ -151,8 +149,8 @@ class TestTemporalMetadata:
     async def test_returns_bearer_when_enabled(self, monkeypatch):
         monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso/token")
         monkeypatch.setenv("TEMPORAL_AUTH_ENABLED", "true")
-        monkeypatch.setenv("AGENT_AUTH_CLIENT_ID", "same")
-        monkeypatch.setenv("AGENT_AUTH_CLIENT_SECRET", "same")
+        monkeypatch.setenv("SSO_CLIENT_ID", "same")
+        monkeypatch.setenv("SSO_CLIENT_SECRET", "same")
         auth = TemporalAuthProvider()
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"access_token": "jwt-tok", "expires_in": 300}
@@ -244,7 +242,7 @@ class TestClientCredentialsGrant:
         call_args = mock_client.post.call_args
         data = call_args[1]["data"]
         assert data["grant_type"] == "client_credentials"
-        assert data["client_id"] == "temporal-client"
+        assert data["client_id"] == "test-client"
         assert "username" not in data
         assert auth._temporal_token == "jwt"
 
