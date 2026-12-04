@@ -17,7 +17,7 @@ from deep_agent.temporal.identity.constants import (
     ROLE_DENIED,
     THREAD_SOURCE_SCHEDULE,
 )
-from deep_agent.temporal.identity.delegation import DelegationRegistry
+from deep_agent.temporal.identity.delegation import DelegationStore
 from deep_agent.temporal.identity.entities import (
     Caller,
     Owner,
@@ -32,10 +32,10 @@ _THREAD_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "template-agent:scheduled-
 class ScheduledRunIdentity:
     """Builds the owner + SA context and per-activity auth headers."""
 
-    def __init__(self, broker: CredentialBroker, registry: DelegationRegistry) -> None:
-        """Inject the broker and ticket registry."""
+    def __init__(self, broker: CredentialBroker, store: DelegationStore) -> None:
+        """Inject the broker and the ticket store."""
         self._broker = broker
-        self._registry = registry
+        self._store = store
 
     @asynccontextmanager
     async def headers(
@@ -44,7 +44,7 @@ class ScheduledRunIdentity:
         """Headers for calls to this pod's Aegra. The ticket is revoked on exit."""
         token = await self._broker.get_token(owner, sa_name)
         user = await self.build_user(owner, sa_name, token)
-        ticket = self._registry.issue(user)
+        ticket = await self._store.issue(user)
         try:
             yield {
                 DELEGATION_HEADER: ticket,
@@ -52,7 +52,7 @@ class ScheduledRunIdentity:
                 "Content-Type": "application/json",
             }
         finally:
-            self._registry.revoke(ticket)
+            await self._store.revoke(ticket)
 
     @staticmethod
     async def build_user(

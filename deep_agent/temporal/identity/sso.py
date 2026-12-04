@@ -26,7 +26,7 @@ from deep_agent.temporal.identity.constants import (
     SSO_TOKEN_PATH,
 )
 from deep_agent.temporal.identity.entities import SACredentials, TokenBundle
-from deep_agent.temporal.identity.errors import SALoginFailed
+from deep_agent.temporal.identity.errors import SALoginFailed, SSOUnavailable
 
 logger = structlog.get_logger()
 
@@ -117,9 +117,15 @@ class SSOClient:
                 resp = await client.post(token_url, data=form)
                 resp.raise_for_status()
                 data: dict[str, Any] = resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPStatusError as exc:
             # Never include the body: it may echo the password.
-            raise SALoginFailed(f"SSO grant failed: {type(exc).__name__}") from None
+            code = exc.response.status_code
+            if code >= 500:
+                raise SSOUnavailable(f"SSO grant failed: HTTP {code}") from None
+            raise SALoginFailed(f"SSO grant failed: HTTP {code}") from None
+        except (httpx.HTTPError, ValueError) as exc:
+            # Network error, timeout or unreadable response: SSO's side.
+            raise SSOUnavailable(f"SSO grant failed: {type(exc).__name__}") from None
         if "access_token" not in data:
             raise SALoginFailed("SSO response missing access_token")
         return TokenBundle.from_sso_response(data, DEFAULT_TOKEN_TTL_SECONDS)

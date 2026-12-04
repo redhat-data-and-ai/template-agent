@@ -131,3 +131,18 @@ class TestRunWorker:
         ):
             await worker_mod._run_worker()
         client.assert_not_awaited()
+
+
+class TestLocalVaultWarning:
+    @pytest.mark.parametrize(
+        ("backend", "warned"), [("local", True), ("hashicorp", False)]
+    )
+    def test_warns_only_for_local_vault(self, backend, warned):
+        container = MagicMock()
+        container.settings.vault_backend = backend
+        with (
+            patch.object(worker_mod, "identity", container),
+            patch.object(worker_mod, "logger") as log,
+        ):
+            worker_mod._warn_if_local_vault()
+        assert log.warning.called is warned

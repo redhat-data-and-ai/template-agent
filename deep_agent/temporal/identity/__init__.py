@@ -26,7 +26,7 @@ from deep_agent.temporal.identity.constants import (
     TOKEN_REFRESH_SKEW_SECONDS,
     VAULT_BACKEND_HASHICORP,
 )
-from deep_agent.temporal.identity.delegation import delegation_registry
+from deep_agent.temporal.identity.delegation import delegation_store
 from deep_agent.temporal.identity.errors import SchedulingDisabled
 from deep_agent.temporal.identity.hashicorp_vault import HashiCorpVaultStore
 from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
@@ -118,9 +118,9 @@ class IdentityContainer:
     @cached_property
     def run_identity(self) -> ScheduledRunIdentity:
         """Run identity used by activities."""
-        return ScheduledRunIdentity(self.broker, delegation_registry)
+        return ScheduledRunIdentity(self.broker, delegation_store)
 
 
 identity = IdentityContainer()
 
-__all__ = ["IdentityContainer", "identity", "delegation_registry"]
+__all__ = ["IdentityContainer", "identity", "delegation_store"]

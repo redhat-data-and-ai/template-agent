@@ -29,6 +29,7 @@ from deep_agent.temporal.identity.errors import (
     SALoginFailed,
     ServiceAccountExists,
     ServiceAccountForbidden,
+    SSOUnavailable,
     TestConnectionFailed,
 )
 from deep_agent.temporal.identity.sso import SSOClient
@@ -247,6 +248,8 @@ class CredentialBroker:
         credentials = self._cipher.decrypt(ciphertext).credentials
         try:
             bundle = await self._sso.login(credentials)
+        except SSOUnavailable:
+            raise  # SSO's problem, not the credentials: 503, try again later
         except SALoginFailed:
             logger.warning(
                 "sa_test_connection_failed", sa_name=sa_name, caller=caller.sub

@@ -103,6 +103,16 @@ class SALoginFailed(IdentityError):
     default_message = "Service account login failed"
 
 
+class SSOUnavailable(SALoginFailed):
+    """SSO could not be reached or failed on its side (network error, 5xx).
+
+    Temporary: the run is retried and the schedule is not paused.
+    """
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    default_message = "SSO is unavailable"
+
+
 class CredentialDecryptionFailed(IdentityError):
     """Neither the current nor the previous key could decrypt."""
 
@@ -122,6 +132,13 @@ class SchedulingDisabled(IdentityError):
 
     status_code = HTTPStatus.SERVICE_UNAVAILABLE
     default_message = "Scheduled runs are disabled: invalid configuration"
+
+
+class DelegationUnavailable(IdentityError):
+    """Can't hand the run's user to the agent: Redis down or key not set."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    default_message = "Scheduled run handoff unavailable (Redis)"
 
 
 class StoredRecordInvalid(IdentityError):

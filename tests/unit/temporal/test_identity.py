@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +19,7 @@ from deep_agent.temporal.identity.cipher import CredentialCipher
 from deep_agent.temporal.identity.constants import (
     DELEGATION_HEADER,
 )
-from deep_agent.temporal.identity.delegation import DelegationRegistry
+from deep_agent.temporal.identity.delegation import DelegationStore
 from deep_agent.temporal.identity.entities import (
     AgentNamespace,
     Caller,
@@ -252,6 +253,17 @@ class TestRegistration:
         with pytest.raises(TestConnectionFailed):
             await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         assert vault.read("alice", "team-bot") is None
+
+    async def test_sso_down_is_503_not_bad_credentials(
+        self, broker, vault, cipher, sso
+    ):
+        from deep_agent.temporal.identity.errors import SSOUnavailable
+
+        sso.login.side_effect = SSOUnavailable("SSO grant failed: ConnectTimeout")
+        with pytest.raises(SSOUnavailable) as exc:
+            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        assert exc.value.status_code == 503
+        assert vault.read("alice-sub", "team-bot") is None
 
     async def test_personal_account_stores_nothing(self, broker, vault, cipher):
         broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@example.com"}
@@ -509,28 +521,113 @@ class TestScheduleAuthorizer:
 # ── Delegation ───────────────────────────────────────────────────────────────
 
 
-class TestDelegationRegistry:
-    def test_issue_resolve_revoke(self):
-        registry = DelegationRegistry()
-        ticket = registry.issue({"identity": "alice-sub"})
-        assert registry.resolve(ticket) == {"identity": "alice-sub"}
-        registry.revoke(ticket)
-        with pytest.raises(PermissionError):
-            registry.resolve(ticket)
+class FakeRedis:
+    """In-memory stand-in for the ``cache_*`` helpers, with TTL and outages."""
 
-    def test_unknown_and_expired_tickets_rejected(self):
-        registry = DelegationRegistry(ttl_seconds=0)
-        ticket = registry.issue({"identity": "alice-sub"})
-        with pytest.raises(PermissionError):
-            registry.resolve(ticket)
-        with pytest.raises(PermissionError):
-            registry.resolve("forged")
+    def __init__(self) -> None:
+        self.data: dict[str, tuple[str, float]] = {}
+        self.down = False
 
-    def test_resolve_returns_copy(self):
-        registry = DelegationRegistry()
-        ticket = registry.issue({"identity": "alice-sub"})
-        registry.resolve(ticket)["identity"] = "mallory"
-        assert registry.resolve(ticket)["identity"] == "alice-sub"
+    def set(self, key: str, value: str, ttl: int) -> bool:
+        if self.down:
+            return False
+        self.data[key] = (value, time.time() + ttl)
+        return True
+
+    def get(self, key: str) -> str | None:
+        if self.down:
+            return None
+        value, expires = self.data.get(key, ("", 0.0))
+        return value if value and time.time() < expires else None
+
+    def delete(self, key: str) -> bool:
+        if self.down:
+            return False
+        self.data.pop(key, None)
+        return True
+
+
+def _store(redis: FakeRedis, ttl: int = 300, **kwargs) -> DelegationStore:
+    kwargs.setdefault("encrypt", lambda text: "enc:" + text[::-1])
+    kwargs.setdefault("decrypt", lambda text: text.removeprefix("enc:")[::-1])
+    return DelegationStore(
+        ttl,
+        cache_set=redis.set,
+        cache_get=redis.get,
+        cache_delete=redis.delete,
+        **kwargs,
+    )
+
+
+class TestDelegationStore:
+    async def test_issue_resolve_revoke(self):
+        store = _store(FakeRedis())
+        ticket = await store.issue({"identity": "alice-sub"})
+        assert await store.resolve(ticket) == {"identity": "alice-sub"}
+        await store.revoke(ticket)
+        with pytest.raises(PermissionError):
+            await store.resolve(ticket)
+
+    async def test_redis_holds_hashed_key_and_encrypted_value(self):
+        redis = FakeRedis()
+        ticket = await _store(redis).issue(
+            {"identity": "alice-sub", "access_token": "sa-at"}
+        )
+        ((key, (value, _)),) = redis.data.items()
+        assert key == "sched_delegation:" + hashlib.sha256(ticket.encode()).hexdigest()
+        assert ticket not in key
+        assert "sa-at" not in value and value.startswith("enc:")
+
+    async def test_unknown_expired_and_tampered_tickets_rejected(self):
+        redis = FakeRedis()
+        expired = await _store(redis, ttl=0).issue({"identity": "alice-sub"})
+        store = _store(redis)
+        for ticket in (expired, "forged"):
+            with pytest.raises(PermissionError):
+                await store.resolve(ticket)
+        good = await store.issue({"identity": "alice-sub"})
+        redis.data = {k: ("garbage", e) for k, (_, e) in redis.data.items()}
+        with pytest.raises(PermissionError):
+            await store.resolve(good)
+
+    async def test_works_across_processes(self):
+        """A ticket issued by one process resolves in another (shared Redis)."""
+        redis = FakeRedis()
+        ticket = await _store(redis).issue({"identity": "alice-sub"})
+        assert (await _store(redis).resolve(ticket))["identity"] == "alice-sub"
+
+    async def test_redis_down_on_issue_is_temporary(self):
+        from deep_agent.temporal.identity.errors import DelegationUnavailable
+
+        redis = FakeRedis()
+        redis.down = True
+        with pytest.raises(DelegationUnavailable) as exc:
+            await _store(redis).issue({"identity": "alice-sub"})
+        assert exc.value.status_code == 503
+
+    async def test_missing_encryption_key_is_temporary(self):
+        from deep_agent.temporal.identity.errors import DelegationUnavailable
+
+        def no_key(_: str) -> str:
+            raise ValueError("MCP_TOKEN_ENCRYPTION_KEY not set")
+
+        with pytest.raises(DelegationUnavailable, match="MCP_TOKEN_ENCRYPTION_KEY"):
+            await _store(FakeRedis(), encrypt=no_key).issue({"identity": "a"})
+
+    async def test_redis_down_on_resolve_fails_closed(self):
+        redis = FakeRedis()
+        store = _store(redis)
+        ticket = await store.issue({"identity": "alice-sub"})
+        redis.down = True
+        with pytest.raises(PermissionError):
+            await store.resolve(ticket)
+
+    async def test_revoke_never_raises(self):
+        redis = FakeRedis()
+        store = _store(redis)
+        ticket = await store.issue({"identity": "alice-sub"})
+        redis.down = True
+        await store.revoke(ticket)  # left to expire
 
 
 class TestScheduledRunIdentity:
@@ -569,18 +666,18 @@ class TestScheduledRunIdentity:
             await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
 
     async def test_headers_ticket_revoked_after_block(self):
-        registry = DelegationRegistry()
+        store = _store(FakeRedis())
         broker = MagicMock()
         broker.get_token = AsyncMock(return_value=_bundle())
-        run_identity = ScheduledRunIdentity(broker, registry)
+        run_identity = ScheduledRunIdentity(broker, store)
         with patch(
             "deep_agent.aegra.auth._resolve_ldap_role", AsyncMock(return_value=None)
         ):
             async with run_identity.headers(ALICE, "team-bot") as headers:
                 ticket = headers[DELEGATION_HEADER]
-                assert registry.resolve(ticket)["identity"] == "alice-sub"
+                assert (await store.resolve(ticket))["identity"] == "alice-sub"
         with pytest.raises(PermissionError):
-            registry.resolve(ticket)
+            await store.resolve(ticket)
 
     def test_thread_id_is_deterministic_per_run_and_step(self):
         ref = RunReference("sched-a", "wf-a", "run-1", "invoke")
@@ -605,23 +702,22 @@ class TestScheduledRunIdentity:
 
 class TestAuthPyDelegationBranch:
     async def test_ticket_resolves_to_owner_user(self):
-        from deep_agent.aegra.auth import authenticate
-        from deep_agent.temporal.identity.delegation import delegation_registry
+        from deep_agent.aegra import auth
 
-        ticket = delegation_registry.issue(
-            {"identity": "alice-sub", "actor": "team-bot"}
-        )
-        try:
-            user = await authenticate({DELEGATION_HEADER: ticket})
-        finally:
-            delegation_registry.revoke(ticket)
+        store = _store(FakeRedis())
+        ticket = await store.issue({"identity": "alice-sub", "actor": "team-bot"})
+        with patch.object(auth, "delegation_store", store):
+            user = await auth.authenticate({DELEGATION_HEADER: ticket})
         assert user["identity"] == "alice-sub"
 
     async def test_forged_ticket_rejected(self):
-        from deep_agent.aegra.auth import authenticate
+        from deep_agent.aegra import auth
 
-        with pytest.raises(PermissionError):
-            await authenticate({DELEGATION_HEADER: "forged"})
+        with (
+            patch.object(auth, "delegation_store", _store(FakeRedis())),
+            pytest.raises(PermissionError),
+        ):
+            await auth.authenticate({DELEGATION_HEADER: "forged"})
 
 
 class TestIdentitySettings:
@@ -954,6 +1050,27 @@ class TestSSOClient:
         with patcher, pytest.raises(SALoginFailed) as exc:
             await sso.login(CREDS)
         assert "s3cret" not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        ("handler_kind", "temporary"),
+        [("401", False), ("400", False), ("503", True), ("timeout", True)],
+    )
+    async def test_sso_side_failures_are_temporary(self, handler_kind, temporary):
+        """4xx = bad credentials (permanent); 5xx / network = SSO down (temporary)."""
+        import httpx
+
+        from deep_agent.temporal.identity.errors import SSOUnavailable
+
+        def handler(request):
+            if handler_kind == "timeout":
+                raise httpx.ConnectTimeout("slow", request=request)
+            return httpx.Response(int(handler_kind), text="nope")
+
+        sso, patcher = self._client(handler)
+        with patcher, pytest.raises(SALoginFailed) as exc:
+            await sso.login(CREDS)
+        assert isinstance(exc.value, SSOUnavailable) is temporary
+        assert (exc.value.status_code >= 500) is temporary
 
     @pytest.mark.parametrize(
         ("issuer", "client_id"), [("", ""), ("", "agent"), ("https://sso", "")]
@@ -1340,11 +1457,12 @@ class TestRunIdentityWiring:
         container.__dict__["broker"] = MagicMock()
         assert isinstance(container.run_identity, ScheduledRunIdentity)
 
-    def test_expired_tickets_are_evicted_on_issue(self):
-        registry = DelegationRegistry(ttl_seconds=0)
-        registry.issue({"identity": "old"})
-        registry.issue({"identity": "new"})
-        assert len(registry._grants) == 1
+    def test_container_uses_the_shared_redis_store(self):
+        from deep_agent.temporal.identity import IdentityContainer, delegation_store
+
+        container = IdentityContainer()
+        container.__dict__["broker"] = MagicMock()
+        assert container.run_identity._store is delegation_store
 
 
 class TestStoreSelection:

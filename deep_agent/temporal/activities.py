@@ -17,7 +17,7 @@ from temporalio.exceptions import ApplicationError
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.constants import LOOPBACK_HTTP_TIMEOUT_SECONDS
 from deep_agent.temporal.identity.entities import RunReference
-from deep_agent.temporal.identity.errors import IdentityError, SchedulingDisabled
+from deep_agent.temporal.identity.errors import IdentityError
 from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
@@ -41,19 +41,33 @@ def _loopback_url() -> str:
 
 
 async def _pause_schedule(schedule_id: str, reason: str) -> None:
-    """Pause the schedule so it stops failing on every tick."""
+    """Pause the schedule so it stops failing on every tick.
+
+    Keeps the schedule's note (``name | cron | created_by``); the reason is
+    logged instead.
+    """
     if not schedule_id:
         return
-    from deep_agent.temporal.client import get_temporal_client
+    from deep_agent.temporal.tools.workflow_tools import pause_workflow
 
-    try:
-        client = await get_temporal_client()
-        await client.get_schedule_handle(schedule_id).pause(note=reason)
+    result = await pause_workflow(schedule_id)
+    if result.get("status") == "success":
         logger.warning(
             "schedule_paused_auth_failure", schedule_id=schedule_id, reason=reason
         )
-    except Exception:
-        logger.exception("schedule_pause_failed", schedule_id=schedule_id)
+    else:
+        logger.error("schedule_pause_failed", schedule_id=schedule_id, reason=reason)
+
+
+def _is_temporary(exc: IdentityError) -> bool:
+    """Not the owner's fault and may recover by itself.
+
+    5xx identity errors: scheduling disabled (config), SSO, Vault or Redis
+    unavailable. These fail the run and are retried; the schedule stays
+    active. Everything else (owner lost access, SA removed or rejected) is
+    permanent and pauses the schedule.
+    """
+    return int(exc.status_code) >= 500
 
 
 @asynccontextmanager
@@ -71,12 +85,11 @@ async def _agent(
                 yield client
     except IdentityError as exc:
         reason = f"{type(exc).__name__}: {exc}"
-        # A deployment misconfiguration is not the owner's fault: fail this run
-        # but keep the schedule active so it recovers once the config is fixed.
-        if not isinstance(exc, SchedulingDisabled):
+        temporary = _is_temporary(exc)
+        if not temporary:
             await _pause_schedule(auth.schedule_id, reason)
         raise ApplicationError(
-            reason, type=type(exc).__name__, non_retryable=True
+            reason, type=type(exc).__name__, non_retryable=not temporary
         ) from None
 
 

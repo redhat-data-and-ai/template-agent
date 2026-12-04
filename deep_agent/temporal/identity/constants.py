@@ -27,7 +27,8 @@ SA_SURNAME_CLAIMS = ("sn", "family_name")
 # ── Delegation ───────────────────────────────────────────────────────────────
 DELEGATION_HEADER = "x-delegation-ticket"
 DELEGATION_TICKET_BYTES = 32
-DELEGATION_TICKET_TTL_SECONDS = 600
+DELEGATION_TICKET_TTL_SECONDS = 300  # upper bound; revoked when the call ends
+DELEGATION_KEY_PREFIX = "sched_delegation:"  # + sha256(ticket)
 
 # ── Thread metadata ──────────────────────────────────────────────────────────
 THREAD_SOURCE_SCHEDULE = "temporal_workflow"  # value the UI groups on

@@ -10,6 +10,7 @@ import pytest
 from temporalio.exceptions import ApplicationError
 
 from deep_agent.temporal import activities
+from deep_agent.temporal.identity import errors
 from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.identity.errors import AccessDenied
 from deep_agent.temporal.models import (
@@ -196,18 +197,12 @@ class TestHelpers:
             await activities._pause_schedule("", "reason")
         get_client.assert_not_awaited()
 
-    async def test_pause_schedule_pauses_with_reason(self):
-        handle = MagicMock()
-        handle.pause = AsyncMock()
-        temporal = MagicMock()
-        temporal.get_schedule_handle.return_value = handle
-        with patch(
-            "deep_agent.temporal.client.get_temporal_client",
-            AsyncMock(return_value=temporal),
-        ):
+    async def test_pause_schedule_keeps_the_note(self):
+        """Pauses via pause_workflow (keeps ``name | cron | created_by``)."""
+        pause = AsyncMock(return_value={"status": "success"})
+        with patch("deep_agent.temporal.tools.workflow_tools.pause_workflow", pause):
             await activities._pause_schedule("sched-daily", "AccessDenied: gone")
-        temporal.get_schedule_handle.assert_called_once_with("sched-daily")
-        handle.pause.assert_awaited_once_with(note="AccessDenied: gone")
+        pause.assert_awaited_once_with("sched-daily")
 
     async def test_pause_failure_is_logged_not_raised(self):
         with patch(
@@ -259,21 +254,57 @@ class TestDirectInvokeBehaviour:
         assert result.output == "Agent completed"
 
 
-class TestSchedulingDisabledDoesNotPause:
-    async def test_config_error_fails_run_without_pausing(self):
-        from deep_agent.temporal.identity.errors import SchedulingDisabled
+def _failing_identity(error: Exception) -> MagicMock:
+    run_identity = MagicMock()
 
-        run_identity = MagicMock()
+    @asynccontextmanager
+    async def fail(_owner, _sa):
+        raise error
+        yield  # pragma: no cover
 
-        @asynccontextmanager
-        async def disabled(_owner, _sa):
-            raise SchedulingDisabled("Scheduled runs are disabled: not configured")
-            yield  # pragma: no cover
+    run_identity.headers = fail
+    return MagicMock(run_identity=run_identity)
 
-        run_identity.headers = disabled
+
+class TestWhichFailuresPause:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            errors.SchedulingDisabled("Scheduled runs are disabled: not configured"),
+            errors.SSOUnavailable("SSO grant failed: ConnectTimeout"),
+            errors.DelegationUnavailable(),
+            errors.VaultAccessDenied(),
+        ],
+        ids=lambda e: type(e).__name__,
+    )
+    async def test_temporary_failure_retries_without_pausing(self, error):
         pause = AsyncMock()
         with (
-            patch.object(activities, "identity", MagicMock(run_identity=run_identity)),
+            patch.object(activities, "identity", _failing_identity(error)),
+            patch.object(activities, "_pause_schedule", pause),
+            pytest.raises(ApplicationError) as exc,
+        ):
+            await activities.poll_agent_status(
+                PollInput(auth=AUTH, thread_id="t", run_id="r")
+            )
+        assert not exc.value.non_retryable  # Temporal retries it
+        assert exc.value.type == type(error).__name__
+        pause.assert_not_awaited()  # schedule stays active
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            errors.AccessDenied("Schedule owner 'alice' no longer has access"),
+            errors.DeveloperAccessRequired(),
+            errors.SALoginFailed("Service account is not registered"),
+            errors.PersonalAccountRejected(),
+        ],
+        ids=lambda e: type(e).__name__,
+    )
+    async def test_permanent_failure_pauses_and_stops(self, error):
+        pause = AsyncMock()
+        with (
+            patch.object(activities, "identity", _failing_identity(error)),
             patch.object(activities, "_pause_schedule", pause),
             pytest.raises(ApplicationError) as exc,
         ):
@@ -281,5 +312,4 @@ class TestSchedulingDisabledDoesNotPause:
                 PollInput(auth=AUTH, thread_id="t", run_id="r")
             )
         assert exc.value.non_retryable
-        assert exc.value.type == "SchedulingDisabled"
-        pause.assert_not_awaited()  # schedule stays active
+        pause.assert_awaited_once()
