@@ -20,6 +20,7 @@ from deep_agent.temporal.client import get_auth_provider
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.models import (
     AgentCall,
+    NotificationInput,
     PollInput,
     PollResult,
     ResultInput,
@@ -211,3 +212,29 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
             "Thread status update error",
             extra={"thread_id": update.thread_id, "error": str(exc)},
         )
+
+
+@activity.defn
+async def send_notification(notification: NotificationInput) -> None:
+    """Send email notification for workflow status change.
+
+    Runs the blocking SMTP call in a thread to avoid stalling the
+    Worker event loop during slow/unreachable SMTP connections.
+    """
+    import asyncio
+
+    from deep_agent.temporal.notifications import send_workflow_notification
+
+    config = notification.notification_config or {}
+    email_config = config.get("email", {})
+
+    await asyncio.to_thread(
+        send_workflow_notification,
+        workflow_name=notification.workflow_name,
+        status=notification.status,
+        thread_id=notification.thread_id,
+        run_id=notification.run_id,
+        error_message=notification.error_message,
+        output_preview=notification.output_preview,
+        smtp_to=email_config.get("recipients", ""),
+    )

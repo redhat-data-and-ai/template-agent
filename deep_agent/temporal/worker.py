@@ -16,6 +16,7 @@ from temporalio.worker import Worker
 from deep_agent.temporal.activities import (
     get_agent_result,
     poll_agent_status,
+    send_notification,
     submit_agent_invoke,
     update_thread_status,
 )
@@ -61,6 +62,7 @@ async def _run_worker() -> None:
                     poll_agent_status,
                     get_agent_result,
                     update_thread_status,
+                    send_notification,
                 ],
                 graceful_shutdown_timeout=timedelta(
                     seconds=_GRACEFUL_SHUTDOWN_TIMEOUT_S

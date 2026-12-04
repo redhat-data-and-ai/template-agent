@@ -68,6 +68,18 @@ class StatusUpdateInput(BaseModel):
     workflow_status: str
 
 
+class NotificationInput(BaseModel):
+    """Input for sending a workflow status notification."""
+
+    workflow_name: str
+    status: str
+    thread_id: str = ""
+    run_id: str = ""
+    error_message: str = ""
+    output_preview: str = ""
+    notification_config: dict | None = None
+
+
 class ApprovalDecision(BaseModel):
     """Human approval decision sent via Temporal Signal."""
 
