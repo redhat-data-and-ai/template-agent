@@ -1112,3 +1112,246 @@ class TestSearchRetryLogLevels:
         ]
         assert len(recovered) == 1
         assert recovered[0].levelno == logging.INFO
+
+
+# ── is_service_account ──────────────────────────────────────────────────────
+
+
+def _sa_entry(object_class=None, subtype=None):
+    entry = MagicMock(spec=["objectClass", "exampleAccountType"])
+    entry.objectClass = MagicMock(values=object_class or ["inetOrgPerson"])
+    entry.exampleAccountType = (
+        MagicMock(values=[subtype]) if subtype is not None else None
+    )
+    return entry
+
+
+MARKERS = ("exampleserviceaccount", "exampleAccountType", "service")
+
+
+@contextmanager
+def _sa_ldap(
+    conn,
+    base="cn=users,cn=accounts,dc=example,dc=com",
+    markers=MARKERS,
+    url="ldaps://ldap.example.com",
+):
+    with (
+        patch.object(svc.ldap_settings, "LDAP_URL", url),
+        patch.object(
+            type(svc.ldap_settings), "get_user_search_base", return_value=base
+        ),
+        patch.object(svc, "_ensure_bound", return_value=conn),
+        patch.object(svc, "_sa_markers", return_value=markers),
+    ):
+        yield
+
+
+class TestIsServiceAccount:
+    def _conn(self, entries, ok=True, code=0):
+        conn = MagicMock()
+        conn.search.return_value = ok
+        conn.entries = entries
+        conn.result = {"result": code}
+        return conn
+
+    def test_object_class_marks_service_account(self):
+        conn = self._conn([_sa_entry(["inetOrgPerson", "exampleServiceAccount"])])
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot") is svc.ServiceAccountCheck.YES
+            )
+
+    def test_employee_subtype_marks_service_account(self):
+        conn = self._conn([_sa_entry(subtype="Service")])
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot") is svc.ServiceAccountCheck.YES
+            )
+
+    def test_human_is_false(self):
+        conn = self._conn([_sa_entry(subtype="Employee")])
+        with _sa_ldap(conn):
+            assert svc._is_service_account_sync("alice") is svc.ServiceAccountCheck.NO
+
+    def test_no_entry_is_no(self):
+        with _sa_ldap(self._conn([], ok=False)):
+            assert svc._is_service_account_sync("ghost") is svc.ServiceAccountCheck.NO
+
+    @pytest.mark.parametrize("code", [51, 52, 53, 3, 11])  # busy, unavailable, ...
+    def test_server_error_is_retried_then_unavailable(self, code):
+        conn = self._conn([], ok=False, code=code)
+        with _sa_ldap(conn):
+            result = svc._is_service_account_sync("svc-bot")
+        assert result is svc.ServiceAccountCheck.UNAVAILABLE  # → token fallback
+        assert conn.search.call_count == 2  # retried once with a fresh bind
+
+    def test_server_busy_then_found_on_retry(self):
+        conn = MagicMock()
+        responses = [
+            (False, {"result": 51}, []),  # first try: server busy
+            (True, {"result": 0}, [_sa_entry(["exampleServiceAccount"])]),  # retry
+        ]
+
+        def search(*_args, **_kwargs):
+            found, result, entries = responses.pop(0)
+            conn.result, conn.entries = result, entries
+            return found
+
+        conn.search.side_effect = search
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot") is svc.ServiceAccountCheck.YES
+            )
+
+    @pytest.mark.parametrize("code", [32, 34])  # noSuchObject, invalidDNSyntax
+    def test_bad_search_base_is_not_configured(self, code):
+        conn = self._conn([], ok=False, code=code)
+        with _sa_ldap(conn):
+            result = svc._is_service_account_sync("svc-bot")
+        assert result is svc.ServiceAccountCheck.NOT_CONFIGURED
+        assert conn.search.call_count == 1  # config error: no retry
+
+    def test_missing_result_is_treated_as_transient(self):
+        conn = self._conn([], ok=False)
+        conn.result = None
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot")
+                is svc.ServiceAccountCheck.UNAVAILABLE
+            )
+
+    def test_empty_uid_is_no(self):
+        conn = self._conn([_sa_entry(["exampleServiceAccount"])])
+        with _sa_ldap(conn):
+            assert svc._is_service_account_sync("") is svc.ServiceAccountCheck.NO
+        conn.search.assert_not_called()
+
+    def test_bind_failure_is_unavailable(self):
+        with _sa_ldap(None):
+            assert (
+                svc._is_service_account_sync("alice")
+                is svc.ServiceAccountCheck.UNAVAILABLE
+            )
+
+    @pytest.mark.parametrize(
+        ("base", "url"),
+        [
+            ("", "ldaps://ldap.example.com"),  # no search base
+            ("cn=users,dc=example,dc=com", ""),  # no LDAP_URL
+            ("cn=users,dc=example,dc=com", "ldap://ldap.example.com"),  # not ldaps
+        ],
+    )
+    def test_not_configured(self, base, url):
+        conn = MagicMock()
+        with _sa_ldap(conn, base=base, url=url):
+            assert (
+                svc._is_service_account_sync("alice")
+                is svc.ServiceAccountCheck.NOT_CONFIGURED
+            )
+        conn.search.assert_not_called()
+
+    def test_search_error_retries_then_cannot_answer(self):
+        conn = MagicMock()
+        conn.search.side_effect = RuntimeError("socket closed")
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("alice")
+                is svc.ServiceAccountCheck.UNAVAILABLE
+            )
+        assert conn.search.call_count == 2
+
+    def test_search_error_recovers_on_retry(self):
+        conn = MagicMock()
+        conn.search.side_effect = [RuntimeError("socket closed"), True]
+        conn.entries = [_sa_entry(subtype="Service")]
+        with _sa_ldap(conn):
+            assert svc._is_service_account_sync("bot") is svc.ServiceAccountCheck.YES
+
+    def test_uid_is_escaped_and_searched_under_users(self):
+        conn = self._conn([_sa_entry(subtype="Service")])
+        with _sa_ldap(conn):
+            svc._is_service_account_sync("bot*")
+        base, flt = conn.search.call_args.args[:2]
+        assert base == "cn=users,cn=accounts,dc=example,dc=com"
+        assert flt == "(uid=bot\\2a)"
+
+    def test_no_markers_is_not_configured(self):
+        conn = self._conn([_sa_entry(["exampleServiceAccount"])])
+        with _sa_ldap(conn, markers=("", "", "")):
+            assert (
+                svc._is_service_account_sync("bot")
+                is svc.ServiceAccountCheck.NOT_CONFIGURED
+            )
+        conn.search.assert_not_called()
+
+    def test_object_class_only(self):
+        markers = ("acmeserviceaccount", "", "")
+        sa = self._conn([_sa_entry(["acmeServiceAccount"])])
+        human = self._conn([_sa_entry(["inetOrgPerson"], subtype="Service")])
+        with _sa_ldap(sa, markers=markers):
+            assert svc._is_service_account_sync("bot") is svc.ServiceAccountCheck.YES
+        with _sa_ldap(human, markers=markers):
+            assert svc._is_service_account_sync("alice") is svc.ServiceAccountCheck.NO
+
+    def test_attribute_only(self):
+        markers = ("", "exampleAccountType", "service")
+        conn = self._conn([_sa_entry(["exampleServiceAccount"], subtype="Employee")])
+        with _sa_ldap(conn, markers=markers):
+            assert svc._is_service_account_sync("alice") is svc.ServiceAccountCheck.NO
+        assert conn.search.call_args.kwargs["attributes"] == [
+            "objectClass",
+            "exampleAccountType",
+        ]
+
+    def test_markers_read_from_settings(self):
+        with (
+            patch.object(
+                svc.ldap_settings, "LDAP_SA_OBJECT_CLASS", " ExampleServiceAccount "
+            ),
+            patch.object(svc.ldap_settings, "LDAP_SA_ATTRIBUTE", "exampleAccountType"),
+            patch.object(svc.ldap_settings, "LDAP_SA_ATTRIBUTE_VALUE", "Service"),
+        ):
+            assert svc._sa_markers() == (
+                "exampleserviceaccount",
+                "exampleAccountType",
+                "service",
+            )
+
+    async def test_async_wrapper(self):
+        yes = svc.ServiceAccountCheck.YES
+        with patch.object(svc, "_is_service_account_sync", return_value=yes):
+            assert await svc.is_service_account("bot") is yes
+
+
+class TestUserSearchBase:
+    def test_default_from_url(self):
+        from deep_agent.src.ldap.config import LdapSettings
+
+        s = LdapSettings(LDAP_URL="ldaps://ldap.example.com")
+        assert s.get_user_search_base() == "cn=users,cn=accounts,dc=example,dc=com"
+
+    def test_override(self):
+        from deep_agent.src.ldap.config import LdapSettings
+
+        s = LdapSettings(LDAP_URL="ldaps://x.y", LDAP_USER_SEARCH_BASE="ou=people")
+        assert s.get_user_search_base() == "ou=people"
+
+
+class TestServiceAccountLookupEdges:
+    def test_missing_attribute_and_scalar_value(self):
+        from types import SimpleNamespace
+
+        entry = SimpleNamespace(objectClass="exampleServiceAccount")  # single value
+        assert svc._attr_values(entry, "exampleAccountType") == []
+        assert svc._attr_values(entry, "objectClass") == ["exampleserviceaccount"]
+
+    def test_unbind_failure_during_retry_is_ignored(self):
+        conn = MagicMock()
+        conn.search.side_effect = RuntimeError("socket closed")
+        conn.unbind.side_effect = RuntimeError("already closed")
+        with _sa_ldap(conn):
+            assert (
+                svc._is_service_account_sync("svc-bot")
+                is svc.ServiceAccountCheck.UNAVAILABLE
+            )

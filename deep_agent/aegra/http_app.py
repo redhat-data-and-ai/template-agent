@@ -97,8 +97,10 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     setup_otel_traces(_app, settings, logger)
     _verify_custom_thread_delete(_app)
 
+    from deep_agent.temporal.identity import identity
     from deep_agent.temporal.worker import start_worker, stop_worker
 
+    await identity.reencrypt_on_startup()
     start_worker()
 
     yield
@@ -252,9 +254,18 @@ app.include_router(eval_router)
 app.include_router(eval_mgmt_router)
 app.include_router(upload_router)
 
+from deep_agent.aegra.service_account_routes import (  # noqa: E402
+    identity_error_handler,
+)
+from deep_agent.aegra.service_account_routes import (  # noqa: E402
+    router as service_account_router,
+)
 from deep_agent.aegra.workflow_routes import router as workflow_router  # noqa: E402
+from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
 
+app.include_router(service_account_router)
 app.include_router(workflow_router)
+app.add_exception_handler(IdentityError, identity_error_handler)
 
 from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
 
