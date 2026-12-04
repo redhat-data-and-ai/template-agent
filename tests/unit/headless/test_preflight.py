@@ -6,8 +6,10 @@ import pytest
 from fastapi import HTTPException
 
 from deep_agent.headless.preflight import unattended_blockers
+from deep_agent.temporal.identity.entities import Owner
 
 _SERVERS = "deep_agent.aegra.mcp_oauth_handlers._interactive_oauth_servers"
+ALICE = Owner(sub="alice-sub", preferred_username="alice")
 
 
 class TestUnattendedBlockers:
@@ -32,7 +34,7 @@ class TestEnforcement:
                 new_callable=AsyncMock,
             ) as client,
         ):
-            result = await create_workflow("wf", "hi", "0 9 * * *")
+            result = await create_workflow("wf", "hi", "0 9 * * *", "team-bot", ALICE)
         assert result["status"] == "error"
         assert "jira" in result["message"]
         client.assert_not_called()
@@ -45,13 +47,17 @@ class TestEnforcement:
 
         request = MagicMock()
         request.headers = {"authorization": "Bearer x"}
-        req = CreateWorkflowRequest(name="wf", prompt="hi", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            name="wf", prompt="hi", cron="0 9 * * *", service_account="team-bot"
+        )
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch("deep_agent.aegra.workflow_routes.identity") as identity,
             patch(_SERVERS, return_value=[("jira", {})]),
             pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
+            identity.authorizer.authorize_schedule = AsyncMock(return_value=ALICE)
             await create_workflow(request, req)
         assert exc.value.status_code == 422
