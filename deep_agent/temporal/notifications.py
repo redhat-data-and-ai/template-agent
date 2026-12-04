@@ -1,8 +1,10 @@
 """Workflow notification sender — SMTP email for workflow status changes.
 
 Sends email when workflow completes, fails, or times out.
-SMTP host, port, from address and credentials come from env vars only
-(SMTP_HOST, SMTP_PORT, SMTP_FROM, SMTP_TO, SMTP_USER, SMTP_PASSWORD).
+SMTP host, port and from address come from env vars only
+(SMTP_HOST, SMTP_PORT, SMTP_FROM, SMTP_TO).
+Internal SMTP relays typically need no auth. For external SMTP,
+set SMTP_USER and SMTP_PASSWORD.
 The blueprint controls only on_success, on_failure and recipients.
 """
 
