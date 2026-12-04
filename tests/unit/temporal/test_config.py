@@ -3,10 +3,68 @@
 import os
 from unittest.mock import patch
 
-from deep_agent.temporal.config import TemporalConfig
+from deep_agent.temporal.config import TemporalConfig, _slugify
+
+
+class TestSlugify:
+    def test_basic(self):
+        assert _slugify("aurora-dva-test") == "aurora-dva-test"
+
+    def test_uppercase(self):
+        assert _slugify("Aurora-DVA-Test") == "aurora-dva-test"
+
+    def test_special_chars(self):
+        assert _slugify("my_agent.v2!") == "my-agent-v2"
+
+    def test_multiple_hyphens(self):
+        assert _slugify("a--b---c") == "a-b-c"
+
+    def test_leading_trailing(self):
+        assert _slugify("--hello--") == "hello"
+
+    def test_spaces(self):
+        assert _slugify("my agent name") == "my-agent-name"
 
 
 class TestTemporalConfig:
+    def test_agent_name_from_aif_agent_name(self):
+        with patch.dict(os.environ, {"TEMPORAL_AGENT_NAME": "hr-bot"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "hr-bot"
+
+    def test_agent_name_fallback_to_deployed(self):
+        env = {"DEPLOYED_AGENT_NAME": "sales-agent"}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "sales-agent"
+
+    def test_agent_name_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "local-agent"
+
+    def test_agent_org_from_env(self):
+        with patch.dict(os.environ, {"TEMPORAL_AGENT_ORG": "nebula"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_org == "nebula"
+
+    def test_agent_org_fallback_to_deployed(self):
+        env = {"DEPLOYED_AGENT_ORG": "galaxy"}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_org == "galaxy"
+
+    def test_agent_org_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_org == ""
+
     def test_host_from_temporal_host(self):
         with patch.dict(os.environ, {"TEMPORAL_HOST": "localhost:7233"}, clear=False):
             cfg = TemporalConfig()
@@ -37,16 +95,40 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.namespace == "my-ns"
 
-    def test_task_queue_default(self):
-        with patch.dict(os.environ, {}, clear=False):
+    def test_task_queue_derived_from_agent(self):
+        env = {"TEMPORAL_AGENT_ORG": "aurora", "TEMPORAL_AGENT_NAME": "dva-test"}
+        with patch.dict(os.environ, env, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "durable-workflows"
+            assert cfg.task_queue == "aurora--dva-test-tq"
 
-    def test_task_queue_from_env(self):
+    def test_task_queue_explicit_override(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.task_queue == "custom-q"
+
+    def test_task_queue_default_local(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            cfg = TemporalConfig()
+            assert cfg.task_queue == "--local-agent-tq"
+
+    def test_task_queue_no_collision_hyphenated_names(self):
+        env1 = {"TEMPORAL_AGENT_ORG": "aurora", "TEMPORAL_AGENT_NAME": "hr-bot"}
+        env2 = {"TEMPORAL_AGENT_ORG": "aurora-hr", "TEMPORAL_AGENT_NAME": "bot"}
+        with patch.dict(os.environ, env1, clear=False):
+            os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            q1 = TemporalConfig().task_queue
+        with patch.dict(os.environ, env2, clear=False):
+            os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            q2 = TemporalConfig().task_queue
+        assert q1 == "aurora--hr-bot-tq"
+        assert q2 == "aurora-hr--bot-tq"
+        assert q1 != q2
 
     def test_enabled_true_when_host_set(self):
         with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
@@ -113,3 +195,19 @@ class TestTemporalConfig:
         with patch.dict(os.environ, {"TEMPORAL_TLS": "1"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.tls_enabled is True
+
+    def test_agent_port_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_PORT", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_port == "5002"
+
+    def test_agent_port_from_env(self):
+        with patch.dict(os.environ, {"AGENT_PORT": "9999"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_port == "9999"
+
+    def test_agent_base_url(self):
+        with patch.dict(os.environ, {"AGENT_PORT": "5002"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_base_url == "http://localhost:5002"
