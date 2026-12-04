@@ -2,16 +2,47 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
 from deep_agent.aegra.workflow_routes import create_workflow, get_quota
+from deep_agent.temporal.identity.entities import AgentNamespace, Caller, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _parse_note,
     count_user_workflows,
 )
+
+OWNER = Owner(sub="u-1", email="test-user@example.com", preferred_username="test-user")
+
+
+@pytest.fixture(autouse=True)
+def authorized_developer():
+    """A developer with a usable service account (auth is tested elsewhere)."""
+    container = MagicMock()
+    container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
+    container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
+    with patch("deep_agent.aegra.workflow_routes.identity", container):
+        yield container
+
+
+ALICE = Owner(sub="alice-sub", preferred_username="alice")
+BOB = Owner(sub="bob-sub", preferred_username="bob")
+SALES_MEMO = {"agent": "sales-agent", "org": "", "owner": "alice-sub"}
+
+
+@pytest.fixture(autouse=True)
+def sales_agent():
+    """Every test runs as ``sales-agent`` (no org)."""
+    container = MagicMock()
+    container.settings.namespace = AgentNamespace(agent="sales-agent")
+    with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+        yield
+
+
+def sid(name: str, user: str = "alice") -> str:
+    return f"sched-:sales-agent:{user}:{name}"
 
 
 class TestParseNote:
@@ -38,6 +69,7 @@ class TestCountUserWorkflows:
         mock_sched = AsyncMock()
         mock_sched.id = sched_id
         mock_sched.schedule.state.note = note
+        mock_sched.memo = AsyncMock(return_value=SALES_MEMO)
         return mock_sched
 
     def _make_client(self, schedules: list):
@@ -50,24 +82,24 @@ class TestCountUserWorkflows:
 
     @pytest.mark.asyncio
     async def test_counts_matching_user(self):
-        sched = self._make_sched("sched-wf1", "wf1 | 0 9 * * * | alice")
+        sched = self._make_sched(sid("wf1"), "wf1 | 0 9 * * * | alice")
         client = self._make_client([sched])
         with patch(
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 1
 
     @pytest.mark.asyncio
     async def test_does_not_count_other_user(self):
-        sched = self._make_sched("sched-wf1", "wf1 | 0 9 * * * | alice")
+        sched = self._make_sched(sid("wf1"), "wf1 | 0 9 * * * | alice")
         client = self._make_client([sched])
         with patch(
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("bob")
+            count = await count_user_workflows(BOB)
         assert count == 0
 
     @pytest.mark.asyncio
@@ -79,7 +111,7 @@ class TestCountUserWorkflows:
             ),
             pytest.raises(Exception, match="connection failed"),
         ):
-            await count_user_workflows("alice")
+            await count_user_workflows(ALICE)
 
     @pytest.mark.asyncio
     async def test_skips_non_sched_prefix(self):
@@ -89,20 +121,20 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 0
 
     @pytest.mark.asyncio
     async def test_counts_multiple_for_same_user(self):
-        s1 = self._make_sched("sched-wf1", "wf1 | 0 9 * * * | alice")
-        s2 = self._make_sched("sched-wf2", "wf2 | 0 10 * * * | alice")
-        s3 = self._make_sched("sched-wf3", "wf3 | 0 11 * * * | bob")
+        s1 = self._make_sched(sid("wf1"), "wf1 | 0 9 * * * | alice")
+        s2 = self._make_sched(sid("wf2"), "wf2 | 0 10 * * * | alice")
+        s3 = self._make_sched(sid("wf3", "bob"), "wf3 | 0 11 * * * | bob")
         client = self._make_client([s1, s2, s3])
         with patch(
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 2
 
     @pytest.mark.asyncio
@@ -113,7 +145,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 0
 
 
@@ -269,3 +301,19 @@ class TestGetQuota:
 
         assert result["remaining"] == -1
         assert result["can_create"] is True
+
+    @pytest.mark.asyncio
+    async def test_counts_callers_own_schedules(self):
+        with (
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as mock_cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes.count_user_workflows",
+                new_callable=AsyncMock,
+                return_value=1,
+            ) as count,
+        ):
+            mock_cfg.enabled = True
+            mock_cfg.max_workflows_per_user = 2
+            await get_quota(self._make_request())
+
+        count.assert_awaited_once_with(OWNER)

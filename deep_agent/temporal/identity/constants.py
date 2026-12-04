@@ -52,6 +52,8 @@ VAULT_USER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@|:+-]{0,254}$"
 # Storage folder used in place of the org when the agent has none. Can never be
 # an org name (must start alphanumeric), so "acme" and "acme/foo" never overlap.
 NO_ORG_DIR = "_"
+# Separates org, agent, user and name in schedule IDs and task queue names.
+ID_SEPARATOR = ":"
 
 # ── LDAP roles ───────────────────────────────────────────────────────────────
 ROLE_DENIED = "denied"

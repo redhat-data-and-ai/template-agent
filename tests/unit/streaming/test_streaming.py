@@ -83,13 +83,20 @@ class TestMessageDeduplicator:
 
     def test_message_without_id_always_unseen(self, deduplicator):
         """Test that messages without stable IDs are never marked as seen."""
-        msg_no_id = AIMessage(content="No ID")
+        # Explicit None: langchain-core >= 1.9 otherwise assigns an lc_<uuid4> id.
+        msg_no_id = AIMessage(content="No ID", id=None)
 
         # Should always be unseen since no stable ID
         assert not deduplicator.is_seen(msg_no_id)
         deduplicator.mark_seen(msg_no_id)
         # Still not seen because no ID to track
         assert not deduplicator.is_seen(msg_no_id)
+
+    def test_replayed_auto_generated_id_is_deduplicated(self, deduplicator):
+        """A replay keeps langchain-core's ``lc_<uuid4>`` id, so it is filtered."""
+        msg = AIMessage(content="x", id="lc_30702d87-7ad8-4515-8512-1f8a946d0825")
+        deduplicator.mark_seen(msg)
+        assert deduplicator.is_seen(msg.model_copy())
 
     def test_reset_clears_seen_messages(self, deduplicator):
         """Test that reset clears all seen message IDs."""
