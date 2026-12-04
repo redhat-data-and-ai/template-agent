@@ -178,7 +178,7 @@ class HeadlessRunner:
         self,
         client: LoopbackClient,
         *,
-        poll_interval: float = 2.0,
+        poll_interval: float = 5.0,
         heartbeat: Callable[[str, str, int], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Any] = asyncio.sleep,

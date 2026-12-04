@@ -73,7 +73,12 @@ async def _run_worker() -> None:
                 backoff = _INITIAL_BACKOFF_S
                 while True:
                     await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
-                    await get_temporal_client()
+                    # A brief Keycloak/network failure must not stop the
+                    # running Worker; the next tick tries again.
+                    try:
+                        await get_temporal_client()
+                    except Exception:
+                        logger.warning("temporal_token_refresh_failed", exc_info=True)
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
             return

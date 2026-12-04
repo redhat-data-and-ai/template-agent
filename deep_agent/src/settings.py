@@ -266,7 +266,7 @@ class Settings(BaseSettings):
     HEADLESS_APPROVE_TOOLS: str = Field(default="")
     HEADLESS_MAX_APPROVALS: int = Field(default=100, ge=1, le=1000)
     HEADLESS_TIMEOUT_SECONDS: int = Field(default=300, ge=10, le=3600)
-    HEADLESS_POLL_INTERVAL_SECONDS: float = Field(default=2.0, gt=0, le=30)
+    HEADLESS_POLL_INTERVAL_SECONDS: float = Field(default=5.0, gt=0, le=30)
 
     # ── Lifecycle Persistence ─────────────────────────────────────────
     LIFECYCLE_PERSISTENCE_ENABLED: bool = Field(default=True)
