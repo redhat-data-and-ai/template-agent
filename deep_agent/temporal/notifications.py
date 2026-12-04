@@ -41,13 +41,17 @@ def send_workflow_notification(
     control outbound host/port). Recipients can be overridden per-workflow.
     Returns True if sent, False if skipped or failed.
     """
-    host = _env("SMTP_HOST")
-    port = int(_env("SMTP_PORT", "25"))
-    sender = _env("SMTP_FROM")
-    recipients = smtp_to or _env("SMTP_TO")
-    user = _env("SMTP_USER")
-    password = _env("SMTP_PASSWORD")
-    use_tls = _env("SMTP_USE_TLS").lower() in ("true", "1")
+    try:
+        host = _env("SMTP_HOST")
+        port = int(_env("SMTP_PORT", "25"))
+        sender = _env("SMTP_FROM")
+        recipients = smtp_to or _env("SMTP_TO")
+        user = _env("SMTP_USER")
+        password = _env("SMTP_PASSWORD")
+        use_tls = _env("SMTP_USE_TLS").lower() in ("true", "1")
+    except (ValueError, TypeError) as exc:
+        logger.warning("notification_config_error", error=str(exc))
+        return False
 
     if not host or not sender or not recipients:
         logger.info(
@@ -69,7 +73,7 @@ def send_workflow_notification(
         "started": "Started",
     }.get(status, status.title())
 
-    subject = f"[Temporal] Workflow {html.escape(workflow_name)} - {status_label}"
+    subject = f"[Temporal] Workflow {workflow_name} - {status_label}"
 
     text_body = f"Workflow: {workflow_name}\nStatus: {status_label}\n"
     if thread_id:
@@ -118,7 +122,14 @@ def send_workflow_notification(
                 smtp.starttls()
             if user and password:
                 smtp.login(user, password)
-            smtp.sendmail(sender, recipient_list, msg.as_string())
+            refused = smtp.sendmail(sender, recipient_list, msg.as_string())
+
+        if refused:
+            logger.warning(
+                "notification_partially_refused",
+                workflow_name=workflow_name,
+                refused=list(refused.keys()),
+            )
 
         logger.info(
             "notification_sent",

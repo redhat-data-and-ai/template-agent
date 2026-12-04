@@ -48,6 +48,8 @@ class BlueprintWorkflow:
         """Initialize workflow state."""
         self._state = WorkflowState(workflow_name="", current_step="initializing")
         self._approval: ApprovalDecision | None = None
+        self._last_thread_id: str = ""
+        self._blueprint: dict = {}
 
     @workflow.signal
     async def approve(self, decision: ApprovalDecision) -> None:
