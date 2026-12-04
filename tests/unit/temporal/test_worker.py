@@ -106,3 +106,28 @@ class TestRunWorker:
             side_effect=asyncio.CancelledError,
         ):
             await worker_mod._run_worker()
+
+    async def test_polls_only_this_agents_task_queue(self, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        worker_cls = MagicMock(side_effect=asyncio.CancelledError)
+        with (
+            patch.object(worker_mod, "agent_task_queue", return_value="q:acme:sales"),
+            patch.object(worker_mod, "get_temporal_client", AsyncMock()),
+            patch.object(worker_mod, "Worker", worker_cls),
+        ):
+            await worker_mod._run_worker()
+        assert worker_cls.call_args.kwargs["task_queue"] == "q:acme:sales"
+
+    async def test_does_not_start_when_scheduling_disabled(self, monkeypatch):
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        client = AsyncMock()
+        with (
+            patch.object(
+                worker_mod, "agent_task_queue", side_effect=SchedulingDisabled("bad")
+            ),
+            patch.object(worker_mod, "get_temporal_client", client),
+        ):
+            await worker_mod._run_worker()
+        client.assert_not_awaited()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -13,6 +13,19 @@ from deep_agent.aegra.workflow_routes import (
     ScheduleConfig,
     create_workflow,
 )
+from deep_agent.temporal.identity.entities import Caller, Owner
+
+OWNER = Owner(sub="u-1", email="test-user@example.com", preferred_username="test-user")
+
+
+@pytest.fixture(autouse=True)
+def authorized_developer():
+    """A developer with a usable service account (auth is tested elsewhere)."""
+    container = MagicMock()
+    container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
+    container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
+    with patch("deep_agent.aegra.workflow_routes.identity", container):
+        yield container
 
 
 class TestCreateWorkflowValidation:
@@ -31,11 +44,6 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
-            patch(
-                "deep_agent.aegra.workflow_routes.memory_user_id",
-                new_callable=AsyncMock,
-                return_value="test-user",
-            ),
             pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
@@ -60,11 +68,6 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
-            patch(
-                "deep_agent.aegra.workflow_routes.memory_user_id",
-                new_callable=AsyncMock,
-                return_value="test-user",
-            ),
             patch(
                 "deep_agent.aegra.workflow_routes._create_wf",
                 mock_create,
@@ -91,11 +94,6 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
-            patch(
-                "deep_agent.aegra.workflow_routes.memory_user_id",
-                new_callable=AsyncMock,
-                return_value="test-user",
-            ),
             pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
@@ -136,11 +134,6 @@ class TestCreateWorkflowValidation:
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
-            patch(
-                "deep_agent.aegra.workflow_routes.memory_user_id",
-                new_callable=AsyncMock,
-                return_value="test-user",
-            ),
             patch(
                 "deep_agent.aegra.workflow_routes._create_wf",
                 side_effect=capture_create,

@@ -7,15 +7,35 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from deep_agent.temporal.identity.constants import NO_ORG_DIR
+from deep_agent.temporal.identity.constants import ID_SEPARATOR, NO_ORG_DIR
 
 
 @dataclass(frozen=True)
 class AgentNamespace:
-    """The agent this pod serves. ``org`` is optional."""
+    """The agent this pod serves. ``org`` is optional.
+
+    Both are stored trimmed and lowercase, so the vault path, schedule IDs,
+    schedule memo and task queue all match however the deployment spells them.
+    """
 
     agent: str
     org: str = ""
+
+    def __post_init__(self) -> None:
+        """Normalize to trimmed lowercase; reject ``:``.
+
+        ``:`` separates the parts of schedule IDs and task queue names, so
+        ``acme:sales`` / ``reports`` and ``acme`` / ``sales:reports`` would
+        share a queue. Raises ``ValueError``, which turns scheduling off (503)
+        and stops the Worker from starting.
+        """
+        agent = self.agent.strip().lower()
+        org = self.org.strip().lower()
+        for label, value in (("agent name", agent), ("org", org)):
+            if ID_SEPARATOR in value:
+                raise ValueError(f"The {label} must not contain '{ID_SEPARATOR}'")
+        object.__setattr__(self, "agent", agent)
+        object.__setattr__(self, "org", org)
 
     @property
     def path_parts(self) -> tuple[str, ...]:
@@ -24,8 +44,8 @@ class AgentNamespace:
 
     @property
     def storage_parts(self) -> tuple[str, str]:
-        """Lowercase ``(org, agent)`` for storage paths; ``_`` stands in for no org."""
-        return (self.org.lower() or NO_ORG_DIR, self.agent.lower())
+        """``(org, agent)`` for storage paths; ``_`` stands in for no org."""
+        return (self.org or NO_ORG_DIR, self.agent)
 
 
 @dataclass(frozen=True)
