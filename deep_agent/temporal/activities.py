@@ -159,10 +159,12 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         thread_id, run_id, approvals_used, first_started = previous
         resume_from = ResumePoint(thread_id, run_id, approvals_used)
         if first_started is not None:
-            # A retry gets only the time left, not a fresh timeout.
+            # A retry gets only the time left, not a fresh timeout. Past the
+            # deadline that is 0: the runner checks the run once and never
+            # approves again.
             started_at = first_started
             elapsed = time.time() - first_started
-            req.timeout_s = max(1, int(call.timeout - elapsed))
+            req.timeout_s = max(0, int(call.timeout - elapsed))
     # Last thread seen, so a failure can tell the workflow which thread to
     # mark failed (it only learns the thread_id from a returned response).
     seen = {"thread_id": resume_from.thread_id if resume_from else ""}

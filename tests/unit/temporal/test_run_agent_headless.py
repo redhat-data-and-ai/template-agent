@@ -115,12 +115,12 @@ class TestRunAgentHeadless:
         # The first attempt's start time is carried forward unchanged.
         self.activity.heartbeat.assert_called_with("t1", "r4", 5, 1000.0)
 
-    async def test_retry_after_timeout_gets_minimum_time(self):
+    async def test_retry_after_timeout_gets_no_new_time(self):
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 2000.0
             self.info.heartbeat_details = ["t1", "r3", 0, 1000.0]
             await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
-        assert self._req().timeout_s == 1  # runner times out and cancels
+        assert self._req().timeout_s == 0  # checked once, never approved again
 
     async def test_heartbeat_wired(self):
         with patch("deep_agent.temporal.activities.time") as clock:

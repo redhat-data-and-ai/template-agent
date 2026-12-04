@@ -50,6 +50,7 @@ class FakeClient:
 
     async def cancel_run(self, thread_id, run_id):
         self.cancelled.append(run_id)
+        return True
 
     async def patch_thread_metadata(self, thread_id, metadata):
         self.patched.append(metadata)
@@ -246,6 +247,7 @@ class TestSync:
         }
         assert payloads[1]["type"] == "finished"
         assert payloads[1]["output"] == "ok"
+        assert [p["type"] for p in payloads] == ["approved", "finished"]
 
 
 class TestEndFrameFilter:
@@ -338,6 +340,14 @@ class TestInvokeCoverage:
         client.patch_thread_metadata = AsyncMock(side_effect=RuntimeError("down"))
         _start_background(Boom(), client, MagicMock(), "t1", "r1")
         await asyncio.gather(*list(_background_tasks))
+        client.patch_thread_metadata.assert_awaited_once_with(
+            "t1",
+            {
+                "headless_status": "failed:background_error",
+                "headless_run_id": "r1",
+                "headless_error": "crash",
+            },
+        )
         assert client.closed
 
     async def test_stream_skips_runs_after_deadline_and_reports_errors(self):
@@ -383,6 +393,51 @@ class TestInvokeCoverage:
         assert b"event: values" in out
         assert b"never" not in out
         assert b'"status": "timeout"' in out
+
+    async def test_deadline_while_consumer_is_slow_does_not_cancel_it(self):
+        """The deadline passing while we're suspended at ``yield`` must not
+        cancel the consumer (Starlette's send to a slow client)."""
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class FastClient(FakeClient):
+            async def stream_run(self, thread_id, run_id):
+                for i in range(3):
+                    yield f"event: values\ndata: {i}\n\n".encode()
+
+        result = RunResult("t1", "r1", "timeout", detail="run exceeded 0.1s")
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                yield RunEvent("finished", "r1", result=result)
+
+        out = []
+        async for chunk in _stream(
+            Runner(), FastClient(), MagicMock(timeout_s=0.1), "t1", "r1"
+        ):
+            out.append(chunk)
+            await asyncio.sleep(0.15)  # slow consumer; old code: CancelledError
+        joined = b"".join(out)
+        assert b"data: 0" in joined
+        assert b"data: 1" not in joined  # deadline passed: stream ended
+        assert b'"status": "timeout"' in joined
+
+    async def test_until_deadline_closes_source(self):
+        from deep_agent.aegra.invoke_routes import _until_deadline
+
+        closed = []
+
+        async def chunks():
+            try:
+                yield b"a"
+                await asyncio.sleep(10)
+                yield b"b"
+            finally:
+                closed.append(True)
+
+        loop = asyncio.get_running_loop()
+        out = [c async for c in _until_deadline(chunks(), loop.time() + 0.1)]
+        assert out == [b"a"] and closed == [True]
 
     async def test_end_frame_filter_drops_trailing_partial_frame(self):
         async def chunks():
@@ -549,6 +604,25 @@ class TestSyncAbandon:
         assert client.cancelled == []
         assert client.patched == []
         assert client.closed
+
+    async def test_abandon_records_failed_cancel(self):
+        from deep_agent.aegra.invoke_routes import _abandon
+
+        class Refused(FakeClient):
+            async def cancel_run(self, thread_id, run_id):
+                return False  # agent returned an error (e.g. 503)
+
+        async def events():
+            yield None
+
+        client = Refused()
+        await _abandon(events(), client, "t1", "r1", "client_disconnected")
+        assert client.patched == [
+            {
+                "headless_status": "cancel_failed:client_disconnected",
+                "headless_run_id": "r1",
+            }
+        ]
 
     async def test_abandon_failure_still_closes_client(self):
         from deep_agent.aegra.invoke_routes import _abandon

@@ -243,6 +243,9 @@ class HeadlessRunner:
             latest = await self._client.latest_run(thread_id)
             if latest and resumed_from(latest) == run_id:
                 run_id = str(latest["run_id"])
+                # That approval happened after the last heartbeat (which still
+                # names the paused run), so it isn't in approvals yet.
+                approvals_used += 1
         else:
             thread_id, run_id = await self.start(req)
         result: RunResult | None = None
@@ -416,9 +419,11 @@ class HeadlessRunner:
                 )
             except httpx.TransportError:
                 logger.warning("headless_poll_retry", run_id=run_id, status="transport")
-            if self._clock() >= deadline:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
                 return None
-            await self._sleep(self._poll)
+            # Never sleep past the deadline; the next poll is the last one.
+            await self._sleep(min(self._poll, remaining))
 
     async def _record(self, result: RunResult) -> None:
         """Store the outcome on the thread so pollers can see why it stopped."""

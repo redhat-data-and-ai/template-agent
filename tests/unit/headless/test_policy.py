@@ -38,7 +38,7 @@ class TestNarrow:
     def test_allowlist_intersection(self):
         base = ApprovePolicy(mode="allowlist", tools=["a", "b"])
         out = base.narrow(ApprovePolicy(mode="allowlist", tools=["b", "c"]))
-        assert out.tools == ["b"]
+        assert out == ApprovePolicy(mode="allowlist", tools=["b"])
 
     def test_caller_none(self):
         assert ApprovePolicy().narrow(ApprovePolicy(mode="none")).mode == "none"

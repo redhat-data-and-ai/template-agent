@@ -161,7 +161,11 @@ class TestLoopbackClient:
 
     async def test_cancel_is_best_effort(self):
         async with _client(lambda r: httpx.Response(500, text="boom")) as client:
-            await client.cancel_run("t1", "r1")
+            assert await client.cancel_run("t1", "r1") is False
+
+    async def test_cancel_reports_success(self):
+        async with _client(lambda r: httpx.Response(200, json={})) as client:
+            assert await client.cancel_run("t1", "r1") is True
 
     async def test_stream_run(self):
         def handler(request):
@@ -184,7 +188,7 @@ class TestClientCoverage:
             pytest.raises(LoopbackError),
         ):
             await CallerToken("not-a-jwt", "rt").headers()
-        refresh.assert_not_awaited()
+        refresh.assert_not_called()
 
     async def test_crud_calls_hit_expected_paths(self):
         seen: list[tuple[str, str]] = []
@@ -275,7 +279,7 @@ class TestSharedSsoRefresh:
         _user_token_cache["alice"] = (fresh, "rt2")
         with patch("deep_agent.aegra.auth._oidc_refresh", new=AsyncMock()) as refresh:
             headers = await CallerToken(_token(10, sub="alice"), "rt1").headers()
-        refresh.assert_not_awaited()  # rt1 is already spent; never reuse it
+        refresh.assert_not_called()  # rt1 is already spent; never reuse it
         assert headers["Authorization"] == f"Bearer {fresh}"
         assert headers["X-User-Refresh-Token"] == "rt2"
 
@@ -311,7 +315,7 @@ class TestSharedSsoRefresh:
             fresh = _token(3600, sub="alice")
             _user_token_cache["alice"] = (fresh, "rt2")
             adopted = await CallerToken(old, "rt1").headers()
-        refresh.assert_not_awaited()
+        refresh.assert_not_called()
         assert kept["Authorization"] == f"Bearer {old}"
         assert adopted["Authorization"] == f"Bearer {fresh}"
 

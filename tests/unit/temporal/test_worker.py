@@ -110,11 +110,21 @@ class TestRunWorker:
     async def test_token_refresh_failure_keeps_worker_running(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
         # Initial connect works, the refresh fails once, then shutdown.
-        client = AsyncMock(side_effect=[MagicMock(), ConnectionError("dns"), None])
-        sleep = AsyncMock(side_effect=[None, None, asyncio.CancelledError])
         worker = MagicMock()
         worker.__aenter__ = AsyncMock(return_value=worker)
         worker.__aexit__ = AsyncMock(return_value=False)
+        exited_before_call: list[bool] = []
+        results = iter([MagicMock(), ConnectionError("dns"), None])
+
+        async def get_client():
+            exited_before_call.append(worker.__aexit__.await_count > 0)
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        client = AsyncMock(side_effect=get_client)
+        sleep = AsyncMock(side_effect=[None, None, asyncio.CancelledError])
         worker_cls = MagicMock(return_value=worker)
         with (
             patch.object(worker_mod, "agent_task_queue", return_value="q"),
@@ -126,6 +136,8 @@ class TestRunWorker:
         # One Worker for the whole time: the failed refresh did not restart it.
         assert worker_cls.call_count == 1
         assert client.await_count == 3
+        # The refresh after the failure ran inside the same live Worker.
+        assert exited_before_call == [False, False, False]
 
     async def test_polls_only_this_agents_task_queue(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")

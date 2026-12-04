@@ -81,6 +81,7 @@ class FakeClient:
 
     async def cancel_run(self, thread_id, run_id):
         self.cancelled.append(run_id)
+        return True
 
     async def patch_thread_metadata(self, thread_id, metadata):
         self.patched.append(metadata)
@@ -226,6 +227,26 @@ class TestRun:
         assert result.status == "timeout"
         assert client.cancelled == ["r1"]
 
+    async def test_poll_sleep_stops_at_deadline(self):
+        clock = Clock()
+        client = FakeClient({"r1": ["running"]}, {})
+        runner = HeadlessRunner(
+            client, poll_interval=30.0, clock=clock, sleep=clock.sleep
+        )
+        result = await runner.run(_req(timeout_s=5))
+        assert result.status == "timeout"
+        assert clock.now == 5.0  # one capped sleep, not a full 30s poll
+
+    async def test_zero_timeout_checks_once_and_never_approves(self):
+        # A Temporal retry past its deadline: look at the run, don't approve.
+        client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
+        client.latest = "r1"
+        result = await _runner(client).run(
+            _req(timeout_s=0), resume_from=ResumePoint("t1", "r1")
+        )
+        assert result.status == "timeout"
+        assert [b for b in client.started if "command" in b] == []
+
     async def test_error_status(self):
         client = FakeClient({"r1": ["error"]}, {})
         result = await _runner(client).run(_req())
@@ -311,6 +332,22 @@ class TestIdempotency:
         result = await _runner(client).run(_req(), resume_from=ResumePoint("t1", "r1"))
         assert result.run_id == "r7"
         assert client.started == []
+        # r7 exists because the previous attempt approved r1's pause.
+        assert result.approvals == 1
+
+    async def test_adopted_resume_counts_toward_cap(self):
+        # Heartbeat said r1 with 0 approvals, but r2 (its resume) exists, so
+        # one approval was already spent: with max_approvals=1, r2's own
+        # pause must not be approved.
+        client = FakeClient({"r2": ["interrupted"]}, {"r1": _interrupt_state("t1")})
+        client.latest = "r2"
+        client.run_tags["r2"] = ["headless_resume_of:r1"]
+        result = await _runner(client).run(
+            _req(max_approvals=1), resume_from=ResumePoint("t1", "r1", approvals=0)
+        )
+        assert result.status == "stopped"
+        assert result.stop_reason.value == "max_approvals_exceeded"
+        assert result.approvals == 1
 
     async def test_resume_from_ignores_unrelated_newest_run(self):
         client = FakeClient({"r1": ["success"], "r7": ["running"]}, {"r1": DONE_STATE})

@@ -169,6 +169,31 @@ async def _without_end_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[byt
         logger.warning("headless_stream_partial_frame_dropped", size=len(buffer))
 
 
+async def _until_deadline(
+    chunks: AsyncIterator[bytes], deadline: float
+) -> AsyncIterator[bytes]:
+    """Yield chunks until ``deadline`` (a ``time.monotonic()`` value).
+
+    The timeout covers only the wait for the next chunk, never the ``yield``.
+    While suspended at a yield the task is in the caller's code (e.g.
+    Starlette sending to a slow client); a timeout firing there would cancel
+    the whole response instead of ending this stream.
+    """
+    iterator = aiter(chunks)
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                async with asyncio.timeout(remaining):
+                    chunk = await anext(iterator)
+            except (StopAsyncIteration, TimeoutError):
+                return
+            yield chunk
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+
 @router.post("/invoke", response_model=None)
 async def invoke(
     body: InvokeBody, request: Request
@@ -286,17 +311,12 @@ async def _stream(
         async for event in events:
             if event.kind == "run_started":
                 current = event.run_id
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    continue
-                try:
-                    async with asyncio.timeout(remaining):
-                        async for chunk in _without_end_frames(
-                            client.stream_run(thread_id, event.run_id)
-                        ):
-                            yield chunk
-                except TimeoutError:
-                    pass  # runner sees the deadline next and cancels the run
+                async for chunk in _until_deadline(
+                    _without_end_frames(client.stream_run(thread_id, event.run_id)),
+                    deadline,
+                ):
+                    yield chunk
+                # At the deadline the runner sees it next and cancels the run.
             elif event.kind == "approved" and event.decision:
                 # event.run_id is the resumed run; track it before yielding so
                 # a disconnect here cancels the run that is actually active.
@@ -371,8 +391,11 @@ async def _abandon(
         aclose = getattr(events, "aclose", None)
         if aclose is not None:
             await aclose()
-        await client.cancel_run(thread_id, run_id)
-        await _record_cleanup(client, thread_id, run_id, f"cancelled:{reason}")
+        # Only say "cancelled" if the agent accepted the cancel; otherwise
+        # the run may still be going, so say the cancel failed.
+        cancelled = await client.cancel_run(thread_id, run_id)
+        outcome = "cancelled" if cancelled else "cancel_failed"
+        await _record_cleanup(client, thread_id, run_id, f"{outcome}:{reason}")
         logger.info("headless_run_abandoned", thread_id=thread_id, reason=reason)
     except Exception:
         logger.warning("headless_abandon_failed", thread_id=thread_id, exc_info=True)

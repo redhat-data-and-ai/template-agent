@@ -283,12 +283,14 @@ class LoopbackClient:
         )
         return result
 
-    async def cancel_run(self, thread_id: str, run_id: str) -> None:
-        """Cancel a run; best-effort."""
+    async def cancel_run(self, thread_id: str, run_id: str) -> bool:
+        """Cancel a run; best-effort. Return whether the agent accepted it."""
         try:
             await self._request("POST", f"/threads/{thread_id}/runs/{run_id}/cancel")
         except (LoopbackError, httpx.HTTPError):
             logger.warning("headless_cancel_failed", run_id=run_id)
+            return False
+        return True
 
     async def stream_run(self, thread_id: str, run_id: str) -> AsyncIterator[bytes]:
         """Yield the raw SSE bytes of a run until it ends."""
