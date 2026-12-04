@@ -98,12 +98,13 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     _verify_custom_thread_delete(_app)
 
     from deep_agent.temporal.config import temporal_config
+    from deep_agent.temporal.identity import identity
+
+    await identity.reencrypt_on_startup()
 
     if temporal_config.enabled:
-        from deep_agent.temporal.identity import identity
         from deep_agent.temporal.worker import start_worker
 
-        await identity.reencrypt_on_startup()
         start_worker()
 
     yield
