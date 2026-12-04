@@ -40,11 +40,13 @@ _HEADLESS_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
 
 
 def _thread_id_from_failure(exc: BaseException) -> str:
-    """Return the thread_id a failed headless activity attached to its error.
+    """Return the thread_id a failed headless activity left behind.
 
     ``run_agent_headless`` raises ``ApplicationError(msg, {"thread_id": ...})``;
     Temporal wraps it in an ``ActivityError`` whose ``cause`` carries the
-    details, so walk the cause chain.
+    details, so walk the cause chain. When the last attempt timed out instead
+    (no error raised), the ``TimeoutError`` cause carries the last heartbeat,
+    ``(thread_id, run_id, ...)``.
     """
     current: BaseException | None = exc
     for _ in range(5):
@@ -53,6 +55,9 @@ def _thread_id_from_failure(exc: BaseException) -> str:
         for detail in getattr(current, "details", None) or ():
             if isinstance(detail, dict) and detail.get("thread_id"):
                 return str(detail["thread_id"])
+        beat = getattr(current, "last_heartbeat_details", None) or ()
+        if beat and isinstance(beat[0], str) and beat[0]:
+            return beat[0]
         current = getattr(current, "cause", None) or current.__cause__
     return ""
 

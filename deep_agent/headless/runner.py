@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -53,6 +54,18 @@ class HeadlessRequest:
     max_approvals: int = 100
     timeout_s: int = 300
     thread_id: str | None = None
+    # Same key -> same thread. Lets a retry that never heartbeated find the
+    # run an earlier attempt already started instead of starting a second one.
+    idempotency_key: str | None = None
+
+
+@dataclass
+class ResumePoint:
+    """Where a retried attempt picks up: the run and the approvals already spent."""
+
+    thread_id: str
+    run_id: str
+    approvals: int = 0
 
 
 @dataclass
@@ -78,6 +91,24 @@ class RunResult:
             "stop_reason": self.stop_reason.value if self.stop_reason else None,
             "detail": self.detail,
         }
+
+
+_THREAD_NAMESPACE = uuid.UUID("6f1d3c52-8a4e-4b7e-9a51-2f0c6d9e4b13")
+
+# Tag on every resume run naming the paused run it continues. Lets a retry
+# or a 409 tell our own resume apart from an unrelated run on the thread.
+# Stored in ``config.tags`` (tracing tags), not ``configurable``, which Aegra
+# copies into the graph context.
+_RESUME_TAG = "headless_resume_of:"
+
+
+def resumed_from(run: dict[str, Any] | None) -> str:
+    """Return the paused run a run resumed, from its resume tag, or ``""``."""
+    tags = ((run or {}).get("config") or {}).get("tags") or []
+    for tag in tags:
+        if isinstance(tag, str) and tag.startswith(_RESUME_TAG):
+            return tag[len(_RESUME_TAG) :]
+    return ""
 
 
 @dataclass
@@ -148,11 +179,11 @@ class HeadlessRunner:
         client: LoopbackClient,
         *,
         poll_interval: float = 2.0,
-        heartbeat: Callable[[str, str], None] | None = None,
+        heartbeat: Callable[[str, str, int], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
-        """Create a runner; ``heartbeat(thread_id, run_id)`` runs every poll."""
+        """Create a runner; ``heartbeat(thread_id, run_id, approvals)`` runs every poll."""
         self._client = client
         self._poll = poll_interval
         self._heartbeat = heartbeat
@@ -165,10 +196,25 @@ class HeadlessRunner:
             await self._client.get_thread(req.thread_id)
             thread_id = req.thread_id
         else:
-            thread = await self._client.create_thread(req.metadata)
+            stable_id = (
+                str(uuid.uuid5(_THREAD_NAMESPACE, req.idempotency_key))
+                if req.idempotency_key
+                else None
+            )
+            thread = await self._client.create_thread(req.metadata, thread_id=stable_id)
             thread_id = str(thread.get("thread_id") or "")
             if not thread_id:
                 raise LoopbackError(502, "agent returned no thread_id")
+            if stable_id:
+                # An earlier attempt may have started the run and stopped
+                # before its first heartbeat: pick that run up.
+                latest = await self._client.latest_run(thread_id)
+                if latest and latest.get("run_id"):
+                    run_id = str(latest["run_id"])
+                    logger.info(
+                        "headless_run_reused", thread_id=thread_id, run_id=run_id
+                    )
+                    return thread_id, run_id
         run = await self._client.start_run(thread_id, req.run_body)
         run_id = str(run.get("run_id") or "")
         if not run_id:
@@ -180,29 +226,41 @@ class HeadlessRunner:
         self,
         req: HeadlessRequest,
         *,
-        resume_from: tuple[str, str] | None = None,
+        resume_from: ResumePoint | None = None,
     ) -> RunResult:
         """Run to completion and return the final result.
 
-        ``resume_from=(thread_id, run_id)`` continues a run started earlier
-        (e.g. after a Temporal activity retry) instead of starting a new one.
+        ``resume_from`` continues a run started earlier (e.g. after a Temporal
+        activity retry) instead of starting a new one, keeping the approvals
+        already spent so ``max_approvals`` covers the whole execution.
         """
+        approvals_used = 0
         if resume_from:
-            thread_id, run_id = resume_from
+            thread_id, run_id = resume_from.thread_id, resume_from.run_id
+            approvals_used = resume_from.approvals
+            # Follow a newer run only if it is our own resume of this run
+            # (the previous attempt approved just before it stopped).
             latest = await self._client.latest_run(thread_id)
-            if latest and latest.get("run_id"):
+            if latest and resumed_from(latest) == run_id:
                 run_id = str(latest["run_id"])
         else:
             thread_id, run_id = await self.start(req)
         result: RunResult | None = None
-        async for event in self.drive(req, thread_id, run_id):
+        async for event in self.drive(
+            req, thread_id, run_id, approvals_used=approvals_used
+        ):
             if event.kind == "finished":
                 result = event.result
         assert result is not None  # drive always ends with a finished event
         return result
 
     async def drive(
-        self, req: HeadlessRequest, thread_id: str, run_id: str
+        self,
+        req: HeadlessRequest,
+        thread_id: str,
+        run_id: str,
+        *,
+        approvals_used: int = 0,
     ) -> AsyncIterator[RunEvent]:
         """Yield progress events until the run finishes, pauses for good, or times out.
 
@@ -210,11 +268,11 @@ class HeadlessRunner:
         just started — before asking for the next one.
         """
         deadline = self._clock() + req.timeout_s
-        approvals = 0
+        approvals = approvals_used
         current = run_id
         yield RunEvent("run_started", current)
         while True:
-            status = await self._wait_settled(thread_id, current, deadline)
+            status = await self._wait_settled(thread_id, current, deadline, approvals)
             if status is None:
                 await self._client.cancel_run(thread_id, current)
                 result = RunResult(
@@ -254,6 +312,17 @@ class HeadlessRunner:
                     approvals=approvals,
                     stop_reason=decision.stop_reason,
                     detail=decision.detail,
+                )
+                break
+            if self._clock() >= deadline:
+                # The pause was seen (or decided on) after the timeout: never
+                # approve past it. The run is paused, so nothing to cancel.
+                result = RunResult(
+                    thread_id,
+                    current,
+                    "timeout",
+                    approvals=approvals,
+                    detail=f"run exceeded {req.timeout_s}s",
                 )
                 break
             next_run = await self._resume(thread_id, current, decision)
@@ -302,16 +371,21 @@ class HeadlessRunner:
 
     async def _resume(self, thread_id: str, current: str, decision: Decision) -> str:
         """Send the approval; return the run that now carries the thread."""
-        body = {"assistant_id": ASSISTANT_ID, "command": {"resume": decision.resume}}
+        body = {
+            "assistant_id": ASSISTANT_ID,
+            "command": {"resume": decision.resume},
+            "config": {"tags": [f"{_RESUME_TAG}{current}"]},
+        }
         try:
             run = await self._client.start_run(thread_id, body)
         except LoopbackError as exc:
             if exc.status_code != 409:
                 raise
-            # Already resumed (e.g. a retried attempt): follow the newest run.
+            # Already resumed (e.g. by a retried attempt): follow the newer
+            # run only if it is a resume of this run, never an unrelated one.
             latest = await self._client.latest_run(thread_id)
             latest_id = str((latest or {}).get("run_id") or "")
-            if latest_id and latest_id != current:
+            if latest_id and latest_id != current and resumed_from(latest) == current:
                 return latest_id
             logger.warning(
                 "headless_resume_conflict", thread_id=thread_id, detail=exc.detail
@@ -323,12 +397,12 @@ class HeadlessRunner:
         return run_id
 
     async def _wait_settled(
-        self, thread_id: str, run_id: str, deadline: float
+        self, thread_id: str, run_id: str, deadline: float, approvals: int = 0
     ) -> str | None:
         """Poll until the run leaves pending/running; None on timeout."""
         while True:
             if self._heartbeat:
-                self._heartbeat(thread_id, run_id)
+                self._heartbeat(thread_id, run_id, approvals)
             try:
                 run = await self._client.get_run(thread_id, run_id)
                 status = str(run.get("status") or "")
@@ -354,7 +428,11 @@ class HeadlessRunner:
         try:
             await self._client.patch_thread_metadata(
                 result.thread_id,
-                {"headless_status": status, "headless_approvals": result.approvals},
+                {
+                    "headless_status": status,
+                    "headless_run_id": result.run_id,
+                    "headless_approvals": result.approvals,
+                },
             )
         except (LoopbackError, httpx.HTTPError):
             logger.warning("headless_record_failed", thread_id=result.thread_id)

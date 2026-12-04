@@ -10,8 +10,10 @@ from deep_agent.headless.policy import ApprovePolicy
 from deep_agent.headless.runner import (
     HeadlessRequest,
     HeadlessRunner,
+    ResumePoint,
     build_run_body,
     extract_output,
+    resumed_from,
 )
 
 ID_A = "a" * 32
@@ -43,11 +45,13 @@ class FakeClient:
         self.cancelled: list[str] = []
         self.resume_error: LoopbackError | None = None
         self.latest: str | None = None
+        self.run_tags: dict[str, list] = {}  # run_id -> config.tags
         self.next_runs = iter(["r2", "r3", "r4", "r5"])
 
-    async def create_thread(self, metadata):
+    async def create_thread(self, metadata, *, thread_id=None):
         self.thread_metadata = metadata
-        return {"thread_id": "t1"}
+        self.created_thread_id = thread_id
+        return {"thread_id": thread_id or "t1"}
 
     async def get_thread(self, thread_id):
         if thread_id != "t1":
@@ -61,6 +65,7 @@ class FakeClient:
         if self.resume_error:
             raise self.resume_error
         self.current = next(self.next_runs)
+        self.run_tags[self.current] = body.get("config", {}).get("tags", [])
         return {"run_id": self.current}
 
     async def get_run(self, thread_id, run_id):
@@ -71,7 +76,8 @@ class FakeClient:
         return self.states[self.current]
 
     async def latest_run(self, thread_id):
-        return {"run_id": self.latest or self.current}
+        run_id = self.latest or self.current
+        return {"run_id": run_id, "config": {"tags": self.run_tags.get(run_id, [])}}
 
     async def cancel_run(self, thread_id, run_id):
         self.cancelled.append(run_id)
@@ -98,7 +104,9 @@ def _runner(client: Any, clock: Clock | None = None, beats: list | None = None):
         poll_interval=1.0,
         clock=clock,
         sleep=clock.sleep,
-        heartbeat=(lambda t, r: beats.append((t, r))) if beats is not None else None,
+        heartbeat=(lambda t, r, a: beats.append((t, r, a)))
+        if beats is not None
+        else None,
     )
 
 
@@ -153,9 +161,10 @@ class TestRun:
         assert result.status == "success"
         assert result.output == "final answer"
         assert client.thread_metadata == {"m": 1}
-        assert beats and beats[0] == ("t1", "r1")
+        assert beats and beats[0] == ("t1", "r1", 0)
         assert client.patched[-1] == {
             "headless_status": "success",
+            "headless_run_id": "r1",
             "headless_approvals": 0,
         }
 
@@ -193,6 +202,23 @@ class TestRun:
         result = await _runner(client).run(_req(max_approvals=1))
         assert result.stop_reason is StopReason.MAX_APPROVALS_EXCEEDED
         assert result.approvals == 1
+
+    async def test_pause_seen_after_deadline_is_not_approved(self):
+        # The poll that reports the pause returns after the timeout.
+        clock = Clock()
+        client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
+        get_run = client.get_run
+
+        async def slow_get_run(thread_id, run_id):
+            clock.now += 10
+            return await get_run(thread_id, run_id)
+
+        client.get_run = slow_get_run
+        result = await _runner(client, clock=clock).run(_req(timeout_s=5))
+        assert result.status == "timeout"
+        assert result.approvals == 0
+        assert [b for b in client.started if "command" in b] == []  # no resume
+        assert client.cancelled == []  # paused, nothing running to cancel
 
     async def test_timeout_cancels(self):
         client = FakeClient({"r1": ["running"]}, {})
@@ -245,9 +271,32 @@ class TestIdempotency:
         )
         client.resume_error = LoopbackError(409, "no longer pending")
         client.latest = "r9"
+        client.run_tags["r9"] = ["headless_resume_of:r1"]  # our earlier resume
         result = await _runner(client).run(_req())
         assert result.run_id == "r9"
         assert result.approvals == 1
+
+    async def test_409_unrelated_newer_run_is_not_adopted(self):
+        # e.g. a chat message on the same thread started r9; it is not ours.
+        client = FakeClient(
+            {"r1": ["interrupted"], "r9": ["success"]},
+            {"r1": _interrupt_state("t"), "r9": DONE_STATE},
+        )
+        client.resume_error = LoopbackError(409, "active run")
+        client.latest = "r9"
+        client.run_tags["r9"] = ["headless_resume_of:r0"]
+        with pytest.raises(LoopbackError) as exc:
+            await _runner(client).run(_req())
+        assert exc.value.status_code == 409
+
+    async def test_resume_body_is_tagged_with_paused_run(self):
+        client = FakeClient(
+            {"r1": ["interrupted"], "r2": ["success"]},
+            {"r1": _interrupt_state("t"), "r2": DONE_STATE},
+        )
+        await _runner(client).run(_req())
+        resume_body = client.started[1]
+        assert resume_body["config"] == {"tags": ["headless_resume_of:r1"]}
 
     async def test_409_same_run_raises(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
@@ -255,12 +304,44 @@ class TestIdempotency:
         with pytest.raises(LoopbackError):
             await _runner(client).run(_req())
 
-    async def test_resume_from_uses_latest_run(self):
+    async def test_resume_from_follows_own_resume(self):
         client = FakeClient({"r7": ["success"]}, {"r1": DONE_STATE})
         client.latest = "r7"
-        result = await _runner(client).run(_req(), resume_from=("t1", "r1"))
+        client.run_tags["r7"] = ["headless_resume_of:r1"]
+        result = await _runner(client).run(_req(), resume_from=ResumePoint("t1", "r1"))
         assert result.run_id == "r7"
         assert client.started == []
+
+    async def test_resume_from_ignores_unrelated_newest_run(self):
+        client = FakeClient({"r1": ["success"], "r7": ["running"]}, {"r1": DONE_STATE})
+        client.latest = "r7"  # someone else's run, no resume tag
+        result = await _runner(client).run(_req(), resume_from=ResumePoint("t1", "r1"))
+        assert result.run_id == "r1"
+
+    async def test_resume_keeps_approvals_already_spent(self):
+        # 2 of 3 approvals were used before the worker restarted.
+        client = FakeClient(
+            {"r1": ["interrupted"], "r2": ["success"]},
+            {"r1": _interrupt_state("t1"), "r2": DONE_STATE},
+        )
+        client.latest = "r1"
+        beats: list = []
+        result = await _runner(client, beats=beats).run(
+            _req(max_approvals=3), resume_from=ResumePoint("t1", "r1", approvals=2)
+        )
+        assert result.status == "success"
+        assert result.approvals == 3
+        assert beats[0] == ("t1", "r1", 2)
+
+    async def test_resume_at_cap_stops_instead_of_approving(self):
+        client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t1")})
+        client.latest = "r1"
+        result = await _runner(client).run(
+            _req(max_approvals=2), resume_from=ResumePoint("t1", "r1", approvals=2)
+        )
+        assert result.status == "stopped"
+        assert result.stop_reason.value == "max_approvals_exceeded"
+        assert result.approvals == 2
 
     async def test_resume_without_run_id_raises(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
@@ -303,7 +384,7 @@ class TestRunnerCoverage:
     async def test_missing_thread_id_raises(self):
         client = FakeClient({}, {})
 
-        async def no_thread(metadata):
+        async def no_thread(metadata, **_kw):
             return {}
 
         client.create_thread = no_thread
@@ -355,3 +436,59 @@ class TestRunnerCoverage:
         result = await _runner(client).run(_req())
         assert result.status == "success"
         assert result.output == "final answer"
+
+
+class TestResumedFrom:
+    @pytest.mark.parametrize(
+        ("run", "expected"),
+        [
+            ({"config": {"tags": ["x", "headless_resume_of:r1"]}}, "r1"),
+            ({"config": {"tags": ["x"]}}, ""),
+            ({"config": {"tags": [1, None]}}, ""),
+            ({"config": None}, ""),
+            ({}, ""),
+            (None, ""),
+        ],
+    )
+    def test_parse(self, run, expected):
+        assert resumed_from(run) == expected
+
+
+class TestIdempotentStart:
+    """A retry that never heartbeated must not start a second run."""
+
+    @staticmethod
+    def _fresh_client():
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+
+        async def no_runs(thread_id):
+            return None
+
+        client.latest_run = no_runs
+        return client
+
+    async def test_same_key_gives_same_thread(self):
+        a, b, c = self._fresh_client(), self._fresh_client(), self._fresh_client()
+        await _runner(a).start(_req(idempotency_key="k1"))
+        await _runner(b).start(_req(idempotency_key="k1"))
+        await _runner(c).start(_req(idempotency_key="k2"))
+        assert a.created_thread_id == b.created_thread_id
+        assert a.created_thread_id not in (None, c.created_thread_id)
+
+    async def test_existing_run_on_thread_is_reused(self):
+        client = FakeClient({"r5": ["success"]}, {"r5": DONE_STATE})
+        client.latest = client.current = "r5"  # started by the attempt that died
+        result = await _runner(client).run(_req(idempotency_key="k1"))
+        assert result.run_id == "r5"
+        assert client.started == []  # start_run never called again
+
+    async def test_no_run_yet_starts_one(self):
+        client = self._fresh_client()
+        result = await _runner(client).run(_req(idempotency_key="k1"))
+        assert result.run_id == "r1"
+        assert len(client.started) == 1
+
+    async def test_without_key_server_picks_thread(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+        await _runner(client).run(_req())
+        assert client.created_thread_id is None

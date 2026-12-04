@@ -24,6 +24,7 @@ import time
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -152,7 +153,9 @@ async def _without_end_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[byt
     r"""Pass SSE frames through, dropping ``event: end`` frames.
 
     Frames may end with ``\r\n\r\n`` (Aegra's heartbeat), ``\n\n`` or
-    ``\r\r``, so split on whichever blank line comes first.
+    ``\r\r``, so split on whichever blank line comes first. An unterminated
+    fragment left when the stream ends is dropped, as the SSE spec does:
+    forwarding it would merge it with the next event we send.
     """
     buffer = b""
     async for chunk in chunks:
@@ -162,8 +165,8 @@ async def _without_end_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[byt
             if frame.lstrip().startswith(b"event: end"):
                 continue
             yield frame + match.group()
-    if buffer.strip() and not buffer.lstrip().startswith(b"event: end"):
-        yield buffer
+    if buffer.strip():
+        logger.warning("headless_stream_partial_frame_dropped", size=len(buffer))
 
 
 @router.post("/invoke", response_model=None)
@@ -231,9 +234,10 @@ def _start_background(
     run_id: str,
 ) -> JSONResponse:
     async def _drive() -> None:
+        current = run_id
         try:
-            async for _event in runner.drive(req, thread_id, run_id):
-                pass
+            async for event in runner.drive(req, thread_id, run_id):
+                current = event.run_id or current
         except Exception as exc:
             logger.error(
                 "headless_background_failed", thread_id=thread_id, exc_info=True
@@ -241,12 +245,12 @@ def _start_background(
             # The runner never reached its own bookkeeping; record the
             # failure so callers polling the thread can see it stopped.
             try:
-                await client.patch_thread_metadata(
+                await _record_cleanup(
+                    client,
                     thread_id,
-                    {
-                        "headless_status": "failed:background_error",
-                        "headless_error": str(exc)[:200],
-                    },
+                    current,
+                    "failed:background_error",
+                    headless_error=str(exc)[:200],
                 )
             except Exception:
                 logger.warning("headless_background_record_failed", thread_id=thread_id)
@@ -312,6 +316,11 @@ async def _stream(
     except LoopbackError as exc:
         reason = "stream_error"
         yield _sse("error", {"detail": f"Agent run failed: {exc.detail}"})
+    except httpx.HTTPError as exc:
+        # The loopback connection broke (e.g. ReadError) while the caller is
+        # still connected; a caller disconnect cancels this generator instead.
+        reason = "stream_error"
+        yield _sse("error", {"detail": f"Agent stream failed: {type(exc).__name__}"})
     finally:
         if finished:
             await client.aclose()
@@ -321,6 +330,33 @@ async def _stream(
             # running or paused with no status. Runs as a task because a
             # disconnect cancels this generator.
             _spawn(_abandon(events, client, thread_id, current, reason))
+
+
+async def _record_cleanup(
+    client: LoopbackClient,
+    thread_id: str,
+    run_id: str,
+    status: str,
+    **extra: str,
+) -> None:
+    """Record why ``run_id`` stopped, unless a newer run owns the thread.
+
+    Cleanup can land late (e.g. after a slow cancel). If another run has
+    started on the thread since, its status wins and this write is skipped.
+    """
+    latest = await client.latest_run(thread_id)
+    latest_id = str((latest or {}).get("run_id") or "")
+    if latest_id and latest_id != run_id:
+        logger.info(
+            "headless_cleanup_skipped_newer_run",
+            thread_id=thread_id,
+            run_id=run_id,
+            newer_run_id=latest_id,
+        )
+        return
+    await client.patch_thread_metadata(
+        thread_id, {"headless_status": status, "headless_run_id": run_id, **extra}
+    )
 
 
 async def _abandon(
@@ -336,9 +372,7 @@ async def _abandon(
         if aclose is not None:
             await aclose()
         await client.cancel_run(thread_id, run_id)
-        await client.patch_thread_metadata(
-            thread_id, {"headless_status": f"cancelled:{reason}"}
-        )
+        await _record_cleanup(client, thread_id, run_id, f"cancelled:{reason}")
         logger.info("headless_run_abandoned", thread_id=thread_id, reason=reason)
     except Exception:
         logger.warning("headless_abandon_failed", thread_id=thread_id, exc_info=True)

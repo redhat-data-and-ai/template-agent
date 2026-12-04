@@ -89,17 +89,65 @@ class CallerToken:
         return headers
 
     async def _refresh_tokens(self) -> None:
-        from deep_agent.aegra.auth import _oidc_refresh
+        """Refresh under the same per-user lock and cache as the MCP SSO refresh.
 
+        With refresh-token rotation a refresh token works once, so this and
+        the MCP refresh inside the agent run (``aegra.mcp``) must not both
+        spend it. Both take the ``sso:refresh:<sub>`` lock and share
+        ``_user_token_cache``: whoever refreshes first stores the new pair,
+        and the other adopts it instead of refreshing again.
+        """
+        from deep_agent.aegra import mcp
+        from deep_agent.aegra.redis import distributed_lock
+
+        if not self._subject:
+            logger.warning("headless_caller_token_no_subject")
+            raise LoopbackError(401, "cannot refresh a token with no subject")
+        async with distributed_lock(
+            f"sso:refresh:{self._subject}", ttl_seconds=15, wait_seconds=10
+        ) as state:
+            if state == "no_redis":
+                async with mcp._sso_refresh_lock:
+                    await self._refresh_locked()
+            elif state == "timeout":
+                if not self._adopt_cached():
+                    logger.warning("headless_caller_token_refresh_lock_timeout")
+            else:
+                await self._refresh_locked()
+
+    def _adopt_cached(self) -> bool:
+        """Use a fresher token pair another refresher already stored."""
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        cached = _user_token_cache.get(self._subject)
+        if not cached or cached[0] == self._access:
+            return False
+        claims = self._claims(cached[0])
+        fresh = float(claims.get("exp") or 0) - time.time() > _REFRESH_BEFORE_EXPIRY_S
+        if not fresh or claims.get("sub") != self._subject:
+            return False
+        self._access, self._refresh = cached
+        logger.info("headless_caller_token_adopted")
+        return True
+
+    async def _refresh_locked(self) -> None:
+        from deep_agent.aegra.auth import _oidc_refresh
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        if self._adopt_cached():
+            return
+        cached = _user_token_cache.get(self._subject)
+        # The cache holds the newest refresh token if MCP rotated it.
+        refresh_token = (cached[1] if cached else "") or self._refresh
         try:
-            access, refresh = await _oidc_refresh(self._refresh)
+            access, refresh = await _oidc_refresh(refresh_token)
         except httpx.HTTPError:
             logger.warning("headless_caller_token_refresh_failed")
             return
-        subject = str(self._claims(access).get("sub") or "")
-        if not self._subject or subject != self._subject:
+        if str(self._claims(access).get("sub") or "") != self._subject:
             logger.warning("headless_caller_token_subject_mismatch")
             raise LoopbackError(401, "refreshed token belongs to a different user")
+        _user_token_cache[self._subject] = (access, refresh)
         self._access, self._refresh = access, refresh
         logger.info("headless_caller_token_refreshed")
 
@@ -151,7 +199,9 @@ class LoopbackClient:
         """Create the client; call :meth:`aclose` when done."""
         self._tokens = tokens
         self._base = (base_url or loopback_base_url()).rstrip("/")
-        self._http = httpx.AsyncClient(timeout=timeout)
+        # trust_env=False: never route loopback calls (which carry the
+        # caller's tokens) through HTTP_PROXY/ALL_PROXY or read .netrc.
+        self._http = httpx.AsyncClient(timeout=timeout, trust_env=False)
 
     async def aclose(self) -> None:
         """Close the underlying HTTP client."""
@@ -178,11 +228,18 @@ class LoopbackClient:
             return None
         return resp.json()
 
-    async def create_thread(self, metadata: dict[str, Any]) -> dict[str, Any]:
-        """Create a thread with ``metadata``."""
-        result: dict[str, Any] = await self._request(
-            "POST", "/threads", json={"metadata": metadata}
-        )
+    async def create_thread(
+        self, metadata: dict[str, Any], *, thread_id: str | None = None
+    ) -> dict[str, Any]:
+        """Create a thread with ``metadata``.
+
+        With ``thread_id`` the call is idempotent: if the caller already owns
+        a thread with that ID, it is returned instead of a 409.
+        """
+        body: dict[str, Any] = {"metadata": metadata}
+        if thread_id:
+            body.update(thread_id=thread_id, if_exists="do_nothing")
+        result: dict[str, Any] = await self._request("POST", "/threads", json=body)
         return result
 
     async def get_thread(self, thread_id: str) -> dict[str, Any]:

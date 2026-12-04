@@ -2,8 +2,8 @@
 
   - run_agent_headless: run the agent to completion, auto-approving HITL
     pauses by policy (shared ``deep_agent.headless`` runner). Heartbeats
-    ``(thread_id, run_id)`` so a retried attempt resumes instead of
-    starting a duplicate run.
+    ``(thread_id, run_id, approvals, started_at)`` so a retried attempt
+    resumes the same run and keeps the approval and time budgets.
   - update_thread_status: PATCH thread metadata with workflow_status
 
 The Worker calls the agent at localhost (same pod) with auth tokens
@@ -11,6 +11,8 @@ so the agent can forward them to downstream services (MCP, SSO).
 """
 
 from __future__ import annotations
+
+import time
 
 import httpx
 from temporalio import activity
@@ -72,8 +74,13 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
 _NON_RETRYABLE_HTTP = (400, 401, 403, 404)
 
 
-def _resume_point(details: object) -> tuple[str, str] | None:
-    """Return ``(thread_id, run_id)`` from a previous attempt's heartbeat."""
+def _resume_point(details: object) -> tuple[str, str, int, float | None] | None:
+    """Read a previous attempt's heartbeat.
+
+    Returns ``(thread_id, run_id, approvals, started_at)``. ``approvals`` and
+    ``started_at`` (wall-clock start of the first attempt) are absent in
+    heartbeats from older workers and default to ``0`` / ``None``.
+    """
     if isinstance(details, (list, tuple)) and len(details) >= 2:
         thread_id, run_id = details[0], details[1]
         if (
@@ -82,7 +89,13 @@ def _resume_point(details: object) -> tuple[str, str] | None:
             and thread_id
             and run_id
         ):
-            return thread_id, run_id
+            approvals = details[2] if len(details) > 2 else 0
+            started_at = details[3] if len(details) > 3 else None
+            if not isinstance(approvals, int) or approvals < 0:
+                approvals = 0
+            if not isinstance(started_at, (int, float)):
+                started_at = None
+            return thread_id, run_id, approvals, started_at
     return None
 
 
@@ -108,6 +121,7 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     from deep_agent.headless.runner import (
         HeadlessRequest,
         HeadlessRunner,
+        ResumePoint,
         build_run_body,
     )
     from deep_agent.src.settings import settings
@@ -133,15 +147,29 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         auto_approve=True,
         max_approvals=clamp_max_approvals(call.max_approvals),
         timeout_s=call.timeout,
+        # Stable across retries of this activity, unique per step and per run.
+        idempotency_key=(
+            f"temporal:{info.workflow_id}:{info.workflow_run_id}:{info.activity_id}"
+        ),
     )
-    resume_from = _resume_point(list(info.heartbeat_details or []))
+    previous = _resume_point(list(info.heartbeat_details or []))
+    resume_from: ResumePoint | None = None
+    started_at = time.time()
+    if previous:
+        thread_id, run_id, approvals_used, first_started = previous
+        resume_from = ResumePoint(thread_id, run_id, approvals_used)
+        if first_started is not None:
+            # A retry gets only the time left, not a fresh timeout.
+            started_at = first_started
+            elapsed = time.time() - first_started
+            req.timeout_s = max(1, int(call.timeout - elapsed))
     # Last thread seen, so a failure can tell the workflow which thread to
     # mark failed (it only learns the thread_id from a returned response).
-    seen = {"thread_id": resume_from[0] if resume_from else ""}
+    seen = {"thread_id": resume_from.thread_id if resume_from else ""}
 
-    def _heartbeat(thread_id: str, run_id: str) -> None:
+    def _heartbeat(thread_id: str, run_id: str, approvals: int) -> None:
         seen["thread_id"] = thread_id
-        activity.heartbeat(thread_id, run_id)
+        activity.heartbeat(thread_id, run_id, approvals, started_at)
 
     async with LoopbackClient(tokens) as client:
         runner = HeadlessRunner(
@@ -156,6 +184,13 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
                 f"Agent call failed: {exc}",
                 {"thread_id": seen["thread_id"]},
                 non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
+            ) from exc
+        except httpx.HTTPError as exc:
+            # Transport failure (e.g. connection reset): retryable, and still
+            # tells the workflow which thread to mark failed if retries run out.
+            raise ApplicationError(
+                f"Agent call failed: {type(exc).__name__}: {exc}",
+                {"thread_id": seen["thread_id"]},
             ) from exc
 
     raw = result.as_dict()

@@ -16,8 +16,10 @@ class TestResumePoint:
     @pytest.mark.parametrize(
         ("details", "expected"),
         [
-            (["t1", "r1"], ("t1", "r1")),
-            (("t1", "r1", "x"), ("t1", "r1")),
+            (["t1", "r1"], ("t1", "r1", 0, None)),
+            (["t1", "r1", 3, 1000.0], ("t1", "r1", 3, 1000.0)),
+            (("t1", "r1", "x", "y"), ("t1", "r1", 0, None)),
+            (["t1", "r1", -1], ("t1", "r1", 0, None)),
             ([], None),
             (["t1"], None),
             (["", "r1"], None),
@@ -36,7 +38,12 @@ class TestRunAgentHeadless:
         self.runner.run = AsyncMock(
             return_value=RunResult("t1", "r1", "success", output="done", approvals=2)
         )
-        self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[])
+        self.info = MagicMock(
+            workflow_id="wf-id",
+            workflow_run_id="wf-run",
+            activity_id="3",
+            heartbeat_details=[],
+        )
         self.auth = MagicMock(enabled=True, agent_headers=AsyncMock(return_value={}))
         with (
             patch("deep_agent.temporal.activities.activity") as act,
@@ -80,21 +87,48 @@ class TestRunAgentHeadless:
         assert isinstance(self.client_cls.call_args.args[0], CallableToken)
         assert self.runner.run.call_args.kwargs["resume_from"] is None
 
+    async def test_idempotency_key_is_stable_per_activity(self):
+        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert self._req().idempotency_key == "temporal:wf-id:wf-run:3"
+
     async def test_no_auth_uses_no_token(self):
         self.auth.enabled = False
         await run_agent_headless(AgentCall(agent="a", message="hi"))
         assert isinstance(self.client_cls.call_args.args[0], NoAuthToken)
 
-    async def test_resumes_from_heartbeat(self):
-        self.info.heartbeat_details = ["t1", "r3"]
-        await run_agent_headless(AgentCall(agent="a", message="hi"))
-        assert self.runner.run.call_args.kwargs["resume_from"] == ("t1", "r3")
+    async def test_resumes_from_old_heartbeat(self):
+        self.info.heartbeat_details = ["t1", "r3"]  # older worker format
+        await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+        resume = self.runner.run.call_args.kwargs["resume_from"]
+        assert (resume.thread_id, resume.run_id, resume.approvals) == ("t1", "r3", 0)
+        assert self._req().timeout_s == 300
+
+    async def test_retry_keeps_approvals_and_remaining_time(self):
+        with patch("deep_agent.temporal.activities.time") as clock:
+            clock.time.return_value = 1100.0
+            self.info.heartbeat_details = ["t1", "r3", 4, 1000.0]
+            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            beat = self.runner_cls.call_args.kwargs["heartbeat"]
+            beat("t1", "r4", 5)
+        assert self.runner.run.call_args.kwargs["resume_from"].approvals == 4
+        assert self._req().timeout_s == 200  # 100s of 300s already used
+        # The first attempt's start time is carried forward unchanged.
+        self.activity.heartbeat.assert_called_with("t1", "r4", 5, 1000.0)
+
+    async def test_retry_after_timeout_gets_minimum_time(self):
+        with patch("deep_agent.temporal.activities.time") as clock:
+            clock.time.return_value = 2000.0
+            self.info.heartbeat_details = ["t1", "r3", 0, 1000.0]
+            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+        assert self._req().timeout_s == 1  # runner times out and cancels
 
     async def test_heartbeat_wired(self):
-        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        with patch("deep_agent.temporal.activities.time") as clock:
+            clock.time.return_value = 1234.0
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
         beat = self.runner_cls.call_args.kwargs["heartbeat"]
-        beat("t1", "r1")
-        self.activity.heartbeat.assert_called_with("t1", "r1")
+        beat("t1", "r1", 0)
+        self.activity.heartbeat.assert_called_with("t1", "r1", 0, 1234.0)
 
     async def test_policy_narrowed(self):
         with patch("deep_agent.src.settings.settings") as s:
@@ -161,13 +195,27 @@ class TestFailureCarriesThreadId:
             self.runner_cls = runner_cls
             yield
 
-    def _runner_failing_after_heartbeat(self, thread_id: str | None):
+    def _runner_failing_after_heartbeat(
+        self, thread_id: str | None, error: Exception | None = None
+    ):
         async def run(req, resume_from=None):
             if thread_id:
-                self.runner_cls.call_args.kwargs["heartbeat"](thread_id, "r1")
-            raise LoopbackError(403, "denied")
+                self.runner_cls.call_args.kwargs["heartbeat"](thread_id, "r1", 0)
+            raise error or LoopbackError(403, "denied")
 
         self.runner_cls.return_value.run = run
+
+    async def test_transport_failure_carries_thread_and_is_retryable(self):
+        import httpx
+
+        self._runner_failing_after_heartbeat(
+            "t-live", httpx.ReadError("connection reset")
+        )
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.details == ({"thread_id": "t-live"},)
+        assert not exc.value.non_retryable
+        assert "ReadError" in str(exc.value)
 
     async def test_error_details_include_thread_seen_in_heartbeat(self):
         self._runner_failing_after_heartbeat("t-live")

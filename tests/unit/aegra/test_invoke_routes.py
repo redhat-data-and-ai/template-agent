@@ -40,6 +40,10 @@ class FakeClient:
         self.closed = False
         self.cancelled: list[str] = []
         self.patched: list[dict] = []
+        self.latest: dict | None = None  # newest run on the thread
+
+    async def latest_run(self, thread_id):
+        return self.latest
 
     async def aclose(self):
         self.closed = True
@@ -316,6 +320,7 @@ class TestInvokeCoverage:
         assert client.patched == [
             {
                 "headless_status": "failed:background_error",
+                "headless_run_id": "r1",
                 "headless_error": "HTTP 503: state unavailable",
             }
         ]
@@ -350,7 +355,9 @@ class TestInvokeCoverage:
         assert b"event: error" in out and b"agent down" in out
         await asyncio.gather(*list(invoke_routes._background_tasks))
         assert client.cancelled == ["r1"]
-        assert client.patched == [{"headless_status": "cancelled:stream_error"}]
+        assert client.patched == [
+            {"headless_status": "cancelled:stream_error", "headless_run_id": "r1"}
+        ]
         assert client.closed
 
     async def test_stream_timeout_hands_back_to_runner(self):
@@ -377,12 +384,40 @@ class TestInvokeCoverage:
         assert b"never" not in out
         assert b'"status": "timeout"' in out
 
-    async def test_end_frame_filter_flushes_trailing_partial_frame(self):
+    async def test_end_frame_filter_drops_trailing_partial_frame(self):
         async def chunks():
             yield b"event: values\ndata: 1\n\nevent: values\ndata: tail"
 
         out = b"".join([c async for c in _without_end_frames(chunks())])
-        assert out.endswith(b"event: values\ndata: tail")
+        assert out == b"event: values\ndata: 1\n\n"
+
+    async def test_finished_event_after_partial_frame_is_its_own_frame(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        result = RunResult("t1", "r1", "success", output="ok")
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                yield RunEvent("finished", "r1", result=result)
+
+        class PartialStreamClient(FakeClient):
+            async def stream_run(self, thread_id, run_id):
+                yield b"event: values\ndata: 1\n\nevent: values\ndata: cut"
+
+        out = b"".join(
+            [
+                c
+                async for c in _stream(
+                    Runner(), PartialStreamClient(), MagicMock(timeout_s=60), "t1", "r1"
+                )
+            ]
+        )
+        frames = [f for f in out.split(b"\n\n") if f]
+        assert frames[0] == b"event: values\ndata: 1"
+        assert frames[1].startswith(b"event: headless\ndata: ")
+        assert b'"type": "finished"' in frames[1]
+        assert b"cut" not in out
 
 
 class TestSyncAbandon:
@@ -416,7 +451,12 @@ class TestSyncAbandon:
         await gen.aclose()  # caller hung up mid-run
         await asyncio.gather(*list(invoke_routes._background_tasks))
         assert client.cancelled == ["r1"]
-        assert client.patched == [{"headless_status": "cancelled:client_disconnected"}]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r1",
+            }
+        ]
         assert client.closed
         assert runner.closed
 
@@ -436,6 +476,62 @@ class TestSyncAbandon:
         await gen.aclose()  # caller hung up between approval and run_started
         await asyncio.gather(*list(invoke_routes._background_tasks))
         assert client.cancelled == ["r2"]
+
+    async def test_cleanup_skips_status_when_newer_run_exists(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        client = FakeClient()
+        client.latest = {"run_id": "r-newer"}  # a later /invoke already ran
+        gen = _stream(self._runner(), client, MagicMock(timeout_s=60), "t1", "r1")
+        await gen.__anext__()
+        await gen.aclose()
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert client.cancelled == ["r1"]
+        assert client.patched == []  # the newer run's status is left alone
+        assert client.closed
+
+    async def test_cleanup_writes_when_run_is_still_newest(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        client = FakeClient()
+        client.latest = {"run_id": "r1"}
+        gen = _stream(self._runner(), client, MagicMock(timeout_s=60), "t1", "r1")
+        await gen.__anext__()
+        await gen.aclose()
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r1",
+            }
+        ]
+
+    async def test_loopback_transport_error_is_a_stream_error(self):
+        import httpx
+
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class BrokenStreamClient(FakeClient):
+            async def stream_run(self, thread_id, run_id):
+                yield b"event: values\ndata: 1\n\n"
+                raise httpx.ReadError("connection reset")
+
+        client = BrokenStreamClient()
+        out = b"".join(
+            [
+                c
+                async for c in _stream(
+                    self._runner(), client, MagicMock(timeout_s=60), "t1", "r1"
+                )
+            ]
+        )
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert b"event: error" in out
+        assert b"Agent stream failed: ReadError" in out
+        assert client.cancelled == ["r1"]
+        assert client.patched == [
+            {"headless_status": "cancelled:stream_error", "headless_run_id": "r1"}
+        ]
 
     async def test_finished_run_is_not_cancelled(self):
         from deep_agent.aegra.invoke_routes import _stream

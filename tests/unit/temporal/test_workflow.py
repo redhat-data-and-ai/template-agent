@@ -289,3 +289,32 @@ class TestThreadIdFromFailure:
             assert _thread_id_from_failure(exc) == "t2"
         assert _thread_id_from_failure(RuntimeError("plain")) == ""
         assert _thread_id_from_failure(ApplicationError("x", "not-a-dict")) == ""
+
+    def test_reads_last_heartbeat_from_timeout(self):
+        from temporalio.exceptions import TimeoutError as TemporalTimeout
+        from temporalio.exceptions import TimeoutType
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        timeout = TemporalTimeout(
+            "heartbeat timeout",
+            type=TimeoutType.HEARTBEAT,
+            last_heartbeat_details=["t-hb", "r1", 2, 1000.0],
+        )
+        outer = Exception("activity failed")
+        outer.cause = timeout  # type: ignore[attr-defined]
+        assert _thread_id_from_failure(outer) == "t-hb"
+
+    def test_timeout_without_heartbeat_has_no_thread(self):
+        from temporalio.exceptions import TimeoutError as TemporalTimeout
+        from temporalio.exceptions import TimeoutType
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        for beat in ([], ["", "r1"], [7, "r1"]):
+            timeout = TemporalTimeout(
+                "start-to-close",
+                type=TimeoutType.START_TO_CLOSE,
+                last_heartbeat_details=beat,
+            )
+            assert _thread_id_from_failure(timeout) == ""

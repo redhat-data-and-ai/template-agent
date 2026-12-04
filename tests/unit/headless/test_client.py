@@ -1,6 +1,7 @@
 """Tests for loopback token sources and the loopback HTTP client."""
 
 import time
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -20,6 +21,25 @@ def _token(exp_in: float, sub: str = "u") -> str:
     return jwt.encode(
         {"exp": time.time() + exp_in, "sub": sub}, "k" * 32, algorithm="HS256"
     )
+
+
+@pytest.fixture(autouse=True)
+def sso_lock():
+    """Shared SSO refresh lock + token cache, with a settable lock state."""
+    from deep_agent.aegra import mcp
+
+    calls: list[str] = []
+    state = {"value": "no_redis"}
+
+    @asynccontextmanager
+    async def fake_lock(name, ttl_seconds, wait_seconds):
+        calls.append(name)
+        yield state["value"]
+
+    mcp._user_token_cache.clear()
+    with patch("deep_agent.aegra.redis.distributed_lock", fake_lock):
+        yield type("SsoLock", (), {"calls": calls, "state": state})
+    mcp._user_token_cache.clear()
 
 
 class TestTokens:
@@ -93,6 +113,20 @@ def _client(handler) -> LoopbackClient:
 
 
 class TestLoopbackClient:
+    async def test_ignores_proxy_environment(self, monkeypatch):
+        # Loopback calls carry the caller's tokens; they must never be proxied.
+        monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("ALL_PROXY", "http://proxy.example:3128")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        client = LoopbackClient(NoAuthToken(), base_url="http://127.0.0.1:1")
+        try:
+            assert client._http.trust_env is False
+            assert client._http._mounts == {}  # no proxy transport mounted
+        finally:
+            await client.aclose()
+
     async def test_default_base_url_is_loopback(self):
         with patch("deep_agent.src.settings.settings") as s:
             s.AGENT_PORT = 8123
@@ -141,7 +175,7 @@ class TestLoopbackClient:
 
 class TestClientCoverage:
     async def test_undecodable_token_cannot_be_refreshed(self):
-        # No known user to bind the refresh to, so any refreshed token is refused.
+        # No known user to bind the refresh to, so it is never spent.
         with (
             patch(
                 "deep_agent.aegra.auth._oidc_refresh",
@@ -150,7 +184,7 @@ class TestClientCoverage:
             pytest.raises(LoopbackError),
         ):
             await CallerToken("not-a-jwt", "rt").headers()
-        refresh.assert_awaited_once()
+        refresh.assert_not_awaited()
 
     async def test_crud_calls_hit_expected_paths(self):
         seen: list[tuple[str, str]] = []
@@ -179,6 +213,23 @@ class TestClientCoverage:
             ("GET", "/threads/t1/state"),
         ]
 
+    async def test_create_thread_with_id_is_idempotent(self):
+        bodies: list[dict] = []
+
+        def handler(request):
+            import json
+
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"thread_id": "fixed"})
+
+        async with _client(handler) as client:
+            await client.create_thread({"a": 1}, thread_id="fixed")
+            await client.create_thread({"a": 1})
+        assert bodies == [
+            {"metadata": {"a": 1}, "thread_id": "fixed", "if_exists": "do_nothing"},
+            {"metadata": {"a": 1}},
+        ]
+
     async def test_stream_error_status_raises(self):
         async with _client(lambda r: httpx.Response(404, json={"detail": "gone"})) as c:
             with pytest.raises(LoopbackError) as exc:
@@ -200,3 +251,91 @@ class TestClientCoverage:
             with pytest.raises(LoopbackError) as exc:
                 await client.get_state("t1")
         assert exc.value.detail == detail
+
+
+class TestSharedSsoRefresh:
+    """CallerToken and the MCP SSO refresh must not both spend a rotating token."""
+
+    async def test_refresh_takes_user_lock_and_stores_pair_for_mcp(self, sso_lock):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        new = _token(3600, sub="alice")
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh",
+            new=AsyncMock(return_value=(new, "rt2")),
+        ):
+            await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        assert sso_lock.calls == ["sso:refresh:alice"]
+        assert _user_token_cache["alice"] == (new, "rt2")
+
+    async def test_adopts_pair_mcp_already_refreshed(self):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        fresh = _token(3600, sub="alice")
+        _user_token_cache["alice"] = (fresh, "rt2")
+        with patch("deep_agent.aegra.auth._oidc_refresh", new=AsyncMock()) as refresh:
+            headers = await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        refresh.assert_not_awaited()  # rt1 is already spent; never reuse it
+        assert headers["Authorization"] == f"Bearer {fresh}"
+        assert headers["X-User-Refresh-Token"] == "rt2"
+
+    async def test_uses_rotated_refresh_token_from_cache(self):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        _user_token_cache["alice"] = (_token(5, sub="alice"), "rt2")  # stale AT
+        new = _token(3600, sub="alice")
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh",
+            new=AsyncMock(return_value=(new, "rt3")),
+        ) as refresh:
+            await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        refresh.assert_awaited_once_with("rt2")
+
+    async def test_held_lock_refreshes(self, sso_lock):
+        sso_lock.state["value"] = "held"
+        new = _token(3600, sub="alice")
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh",
+            new=AsyncMock(return_value=(new, "rt2")),
+        ):
+            headers = await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        assert headers["Authorization"] == f"Bearer {new}"
+
+    async def test_lock_timeout_adopts_cache_or_keeps_token(self, sso_lock):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        sso_lock.state["value"] = "timeout"
+        old = _token(10, sub="alice")
+        with patch("deep_agent.aegra.auth._oidc_refresh", new=AsyncMock()) as refresh:
+            kept = await CallerToken(old, "rt1").headers()
+            fresh = _token(3600, sub="alice")
+            _user_token_cache["alice"] = (fresh, "rt2")
+            adopted = await CallerToken(old, "rt1").headers()
+        refresh.assert_not_awaited()
+        assert kept["Authorization"] == f"Bearer {old}"
+        assert adopted["Authorization"] == f"Bearer {fresh}"
+
+    async def test_cached_token_for_other_user_is_not_adopted(self):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        _user_token_cache["alice"] = (_token(3600, sub="mallory"), "rt-m")
+        new = _token(3600, sub="alice")
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh",
+            new=AsyncMock(return_value=(new, "rt2")),
+        ):
+            headers = await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        assert headers["Authorization"] == f"Bearer {new}"
+
+    async def test_subject_mismatch_never_reaches_shared_cache(self):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        with (
+            patch(
+                "deep_agent.aegra.auth._oidc_refresh",
+                new=AsyncMock(return_value=(_token(3600, sub="bob"), "bob-rt")),
+            ),
+            pytest.raises(LoopbackError),
+        ):
+            await CallerToken(_token(10, sub="alice"), "rt1").headers()
+        assert "alice" not in _user_token_cache
