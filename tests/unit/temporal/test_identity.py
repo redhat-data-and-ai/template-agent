@@ -1165,6 +1165,13 @@ class TestStartupHooks:
             side_effect=lambda: calls.append("reencrypt")
         )
         with (
+            patch.dict(
+                "os.environ",
+                {
+                    "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true",
+                    "TEMPORAL_HOST": "localhost:7233",
+                },
+            ),
             patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
             patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
             patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
@@ -1190,6 +1197,13 @@ class TestStartupHooks:
         start = MagicMock()
         role_policy.cache_clear()
         with (
+            patch.dict(
+                "os.environ",
+                {
+                    "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true",
+                    "TEMPORAL_HOST": "localhost:7233",
+                },
+            ),
             patch(
                 "deep_agent.src.settings.settings",
                 MagicMock(SCHEDULE_DEVELOPER_ROLES="typo"),
@@ -1440,6 +1454,13 @@ class TestInvalidSettingsDisableSchedulingOnly:
 
         start = MagicMock()
         with (
+            patch.dict(
+                "os.environ",
+                {
+                    "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true",
+                    "TEMPORAL_HOST": "localhost:7233",
+                },
+            ),
             self._bad_backend(),
             patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
             patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),

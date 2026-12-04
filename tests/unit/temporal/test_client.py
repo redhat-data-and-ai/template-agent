@@ -85,6 +85,62 @@ class TestGetTemporalClient:
         assert result.rpc_metadata == new_meta
 
 
+class TestEnsureNamespace:
+    @pytest.fixture(autouse=True)
+    def _clear_namespace_cache(self):
+        client_mod._namespace_ensured.clear()
+        yield
+        client_mod._namespace_ensured.clear()
+
+    async def test_creates_namespace(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock()
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        mock_client.workflow_service.register_namespace.assert_awaited_once()
+        assert "test-ns" in client_mod._namespace_ensured
+
+    async def test_handles_already_exists(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception('Namespace "test-ns" already exists')
+        )
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        assert "test-ns" in client_mod._namespace_ensured
+
+    async def test_handles_already_registered(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception("Namespace already registered")
+        )
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        assert "test-ns" in client_mod._namespace_ensured
+
+    async def test_skips_when_cached(self):
+        client_mod._namespace_ensured.add("cached-ns")
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock()
+
+        await client_mod._ensure_namespace(mock_client, "cached-ns")
+
+        mock_client.workflow_service.register_namespace.assert_not_awaited()
+
+    async def test_does_not_cache_on_unknown_error(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception("Permission denied")
+        )
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        assert "test-ns" not in client_mod._namespace_ensured
+
+
 class TestCloseTemporalClient:
     async def test_clears_singleton(self):
         client_mod._client = MagicMock()
