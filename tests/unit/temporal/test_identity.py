@@ -392,11 +392,52 @@ class TestGetToken:
         with pytest.raises(SALoginFailed):
             await broker.get_token(ALICE, "ghost")
 
-    async def test_fresh_login_reverifies_account(self, broker, cipher, sso):
+    async def test_run_login_does_not_recheck_ldap(self, broker, cipher, sso):
+        """The SA check runs at registration and schedule creation, not per run."""
         await self._registered(broker, cipher, sso)
-        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@example.com"}
-        with pytest.raises(PersonalAccountRejected):
+        broker._verifier = MagicMock(verify=AsyncMock(side_effect=AssertionError))
+        await broker.get_token(ALICE, "team-bot")
+
+    async def test_run_login_still_checks_realm(self, broker, cipher, sso):
+        await self._registered(broker, cipher, sso)
+
+        def wrong_realm(_t):
+            raise ValueError("bad issuer")
+
+        broker._decode_claims = wrong_realm
+        with pytest.raises(SALoginFailed, match="realm"):
             await broker.get_token(ALICE, "team-bot")
+
+    async def test_vault_is_read_on_every_call(self, broker, vault, cipher, sso):
+        await self._registered(broker, cipher, sso)
+        with patch.object(vault, "read", wraps=vault.read) as read:
+            await broker.get_token(ALICE, "team-bot")
+            await broker.get_token(ALICE, "team-bot")
+        assert read.call_count == 2
+        sso.login.assert_awaited_once()  # unchanged entry → cached token reused
+
+    async def test_removed_on_another_pod_takes_effect_at_once(
+        self, broker, vault, cipher, sso
+    ):
+        await self._registered(broker, cipher, sso)
+        await broker.get_token(ALICE, "team-bot")  # cached here
+        vault.delete("alice-sub", "team-bot")  # removed via another pod
+        with pytest.raises(SALoginFailed, match="not registered"):
+            await broker.get_token(ALICE, "team-bot")
+        assert not broker._cache
+
+    async def test_rotated_on_another_pod_forces_fresh_login(
+        self, broker, vault, cipher, sso
+    ):
+        await self._registered(broker, cipher, sso)
+        await broker.get_token(ALICE, "team-bot")
+        rotated = SACredentials(username="team+bot", password="new-password")
+        vault.write(
+            "alice-sub", ServiceAccountRecord("team-bot", cipher.encrypt(rotated))
+        )  # rotated via another pod
+        await broker.get_token(ALICE, "team-bot")
+        assert sso.login.await_count == 2
+        assert sso.login.await_args.args[0] == rotated
 
     async def test_old_key_ciphertext_reencrypted(self, vault, sso):
         old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
@@ -415,6 +456,34 @@ class TestGetToken:
         new_ct = vault.read("alice-sub", "team-bot").ciphertext
         assert new_ct != old_ct
         assert CredentialCipher(new).decrypt(new_ct).credentials == CREDS
+        # Our own re-encryption is not a rotation: the cached token is kept.
+        await broker.get_token(ALICE, "team-bot")
+        sso.login.assert_awaited_once()
+
+
+class TestVerifyUsable:
+    """Full check when a schedule is created or its SA changed."""
+
+    async def test_registered_sa_passes(self, broker, cipher):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        await broker.verify_usable("team-bot", ALICE)
+
+    async def test_not_in_owners_folder_is_403(self, broker, cipher):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        with pytest.raises(ServiceAccountForbidden):
+            await broker.verify_usable("team-bot", BOB)
+
+    async def test_credentials_no_longer_work(self, broker, cipher, sso):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        sso.login.side_effect = SALoginFailed()
+        with pytest.raises(TestConnectionFailed):
+            await broker.verify_usable("team-bot", ALICE)
+
+    async def test_no_longer_a_service_account(self, broker, cipher):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@example.com"}
+        with pytest.raises(PersonalAccountRejected):
+            await broker.verify_usable("team-bot", ALICE)
 
 
 # ── Authorization ────────────────────────────────────────────────────────────
