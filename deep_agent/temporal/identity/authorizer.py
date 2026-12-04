@@ -99,6 +99,11 @@ class ScheduleAuthorizer:
     ) -> Caller:
         """Only the schedule's owner, who must still be a developer."""
         caller = await self.developer(request)
+        self.ensure_owner(caller, schedule_owner_sub)
+        return caller
+
+    @staticmethod
+    def ensure_owner(caller: Caller, schedule_owner_sub: str) -> None:
+        """Raise 403 unless ``caller`` owns the schedule (empty owner → nobody)."""
         if caller.owner.sub != schedule_owner_sub:
             raise ServiceAccountForbidden("Only the schedule owner may do this")
-        return caller
