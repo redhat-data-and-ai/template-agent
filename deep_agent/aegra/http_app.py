@@ -266,8 +266,8 @@ from deep_agent.aegra.service_account_routes import (  # noqa: E402
 from deep_agent.aegra.service_account_routes import (  # noqa: E402
     router as service_account_router,
 )
-from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
 from deep_agent.temporal.config import temporal_config as _temporal_cfg  # noqa: E402
+from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
 
 app.include_router(service_account_router)
 app.add_exception_handler(IdentityError, identity_error_handler)
