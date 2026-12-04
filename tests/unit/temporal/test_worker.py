@@ -25,6 +25,7 @@ class TestStartWorker:
 
     def test_creates_task_when_host_set(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         mock_task = MagicMock()
         mock_task.done.return_value = False
         with patch.object(worker_mod, "asyncio") as mock_asyncio:
@@ -34,6 +35,7 @@ class TestStartWorker:
 
     def test_does_not_duplicate(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         mock_task = MagicMock()
         mock_task.done.return_value = False
         worker_mod._worker_task = mock_task
@@ -43,6 +45,7 @@ class TestStartWorker:
 
     def test_restarts_if_done(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         old_task = MagicMock()
         old_task.done.return_value = True
         worker_mod._worker_task = old_task
@@ -82,6 +85,7 @@ class TestStopWorker:
 class TestRunWorker:
     async def test_gives_up_after_max_retries(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         monkeypatch.setattr(worker_mod, "_MAX_RETRIES", 2)
         monkeypatch.setattr(worker_mod, "_INITIAL_BACKOFF_S", 0)
 
@@ -99,6 +103,7 @@ class TestRunWorker:
 
     async def test_cancelled_error_exits_cleanly(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+        monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
 
         with patch(
             "deep_agent.temporal.worker.get_temporal_client",

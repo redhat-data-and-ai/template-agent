@@ -23,10 +23,10 @@ TEMPORAL_PROFILE_IF_EXISTS = $$( { podman container exists template-agent-tempor
 ifneq ($(TEMPORAL_ON),)
 # `make local TEMPORAL=on`: runs after .env is sourced, so a TEMPORAL_HOST from
 # the shell or .env wins; otherwise point the agent at the local server.
-LOCAL_TEMPORAL_ENV = if [ -n "$${TEMPORAL_HOST:-}" ]; then echo "Note: TEMPORAL_HOST=$$TEMPORAL_HOST is set; the agent will use it, not the local Temporal server."; else TEMPORAL_HOST=localhost:7233; fi; export TEMPORAL_HOST;
+LOCAL_TEMPORAL_ENV = if [ -n "$${TEMPORAL_HOST:-}" ]; then echo "Note: TEMPORAL_HOST=$$TEMPORAL_HOST is set; the agent will use it, not the local Temporal server."; else TEMPORAL_HOST=localhost:7233; fi; export TEMPORAL_HOST; export FEATURE_ENABLE_TEMPORAL_SUPPORT=$${FEATURE_ENABLE_TEMPORAL_SUPPORT:-true};
 # `make container TEMPORAL=on`: compose reads TEMPORAL_HOST from the shell first,
 # then .env. Only export the in-network default when neither sets it.
-CONTAINER_TEMPORAL_ENV = th="$${TEMPORAL_HOST:-}"; [ -n "$$th" ] || th=$$(set -a; [ -f .env ] && . ./.env >/dev/null 2>&1; printf '%s' "$${TEMPORAL_HOST:-}"); if [ -n "$$th" ]; then echo "Note: TEMPORAL_HOST=$$th is set; the agent will use it, not the local Temporal server."; else export TEMPORAL_HOST=temporal:7233; fi;
+CONTAINER_TEMPORAL_ENV = th="$${TEMPORAL_HOST:-}"; [ -n "$$th" ] || th=$$(set -a; [ -f .env ] && . ./.env >/dev/null 2>&1; printf '%s' "$${TEMPORAL_HOST:-}"); if [ -n "$$th" ]; then echo "Note: TEMPORAL_HOST=$$th is set; the agent will use it, not the local Temporal server."; else export TEMPORAL_HOST=temporal:7233; fi; export FEATURE_ENABLE_TEMPORAL_SUPPORT=$${FEATURE_ENABLE_TEMPORAL_SUPPORT:-true};
 endif
 
 # Dependency checks

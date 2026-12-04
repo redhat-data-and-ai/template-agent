@@ -23,16 +23,33 @@ class TemporalAuthProvider:
 
     def __init__(self) -> None:
         """Load auth settings from environment variables."""
-        self._token_url = os.environ.get("TEMPORAL_AUTH_TOKEN_URL", "")
-        self._client_id = os.environ.get("TEMPORAL_AUTH_CLIENT_ID", "")
-        self._client_secret = os.environ.get("TEMPORAL_AUTH_CLIENT_SECRET", "")
-        self._username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
-        self._password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
-        self._scope = os.environ.get("TEMPORAL_AUTH_SCOPE", "openid email profile")
-        self._temporal_client_id = os.environ.get("TEMPORAL_SERVER_CLIENT_ID", "")
-        self._temporal_client_secret = os.environ.get(
-            "TEMPORAL_SERVER_CLIENT_SECRET", ""
+        self._agent_auth_enabled = os.environ.get(
+            "AGENT_AUTH_ENABLED", "false"
+        ).lower() in ("true", "1")
+        self._agent_grant_type = os.environ.get("AGENT_AUTH_GRANT_TYPE", "password")
+        sso_issuer = os.environ.get("SSO_ISSUER_URL", "")
+        self._token_url = os.environ.get(
+            "SSO_TOKEN_URL",
+            f"{sso_issuer}/protocol/openid-connect/token" if sso_issuer else "",
         )
+        self._client_id = os.environ.get("SSO_CLIENT_ID", "")
+        self._client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
+        self._username = os.environ.get("AGENT_AUTH_USERNAME", "")
+        self._password = os.environ.get("AGENT_AUTH_PASSWORD", "")
+        self._scope = os.environ.get(
+            "AGENT_AUTH_SCOPE", "openid email profile session:role-any"
+        )
+
+        self._temporal_auth_enabled = os.environ.get(
+            "TEMPORAL_AUTH_ENABLED", "false"
+        ).lower() in ("true", "1")
+        self._temporal_grant_type = os.environ.get(
+            "TEMPORAL_AUTH_GRANT_TYPE", "client_credentials"
+        )
+        self._temporal_client_id = os.environ.get("SSO_CLIENT_ID", "")
+        self._temporal_client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
+        self._temporal_username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
+        self._temporal_password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
 
         self._agent_token: str = ""
         self._agent_refresh: str = ""
@@ -45,22 +62,17 @@ class TemporalAuthProvider:
 
     @property
     def enabled(self) -> bool:
-        """True when auth credentials are configured."""
-        return bool(self._token_url and self._client_id)
+        """True when AGENT_AUTH_ENABLED=true."""
+        return self._agent_auth_enabled
 
     async def agent_headers(self) -> dict[str, str]:
-        """Bearer + Refresh headers for agent HTTP calls.
-
-        Acquires SA token from Keycloak. The agent uses these for
-        downstream SSO passthrough (MCP auth, external APIs).
-        Refreshes token if within 60s of expiry. Thread-safe.
-        """
+        """Bearer + Refresh headers for agent HTTP calls."""
         if not self.enabled:
             return {"Content-Type": "application/json"}
 
         async with self._lock:
             if time.time() > self._agent_expires_at - 60:
-                await self._password_grant()
+                await self._agent_token_grant()
 
         headers = {
             "Content-Type": "application/json",
@@ -72,74 +84,81 @@ class TemporalAuthProvider:
 
     @property
     def temporal_auth_enabled(self) -> bool:
-        """True when Temporal Server auth is configured with dedicated credentials.
-
-        Requires TEMPORAL_SERVER_CLIENT_ID and TEMPORAL_SERVER_CLIENT_SECRET
-        to be set to values DIFFERENT from the agent credentials.
-        """
-        if not self._temporal_client_id or not self._temporal_client_secret:
-            return False
-        if (
-            self._temporal_client_id == self._client_id
-            and self._temporal_client_secret == self._client_secret
-        ):
-            return False
-        return True
+        """True when TEMPORAL_AUTH_ENABLED=true."""
+        return self._temporal_auth_enabled
 
     async def temporal_metadata(self) -> dict[str, str]:
-        """JWT metadata for Temporal Server gRPC calls.
-
-        Refreshes token if within 60s of expiry.
-        Returns empty dict when Temporal auth is not configured (dev server).
-        """
+        """JWT metadata for Temporal Server gRPC calls."""
         if not self.temporal_auth_enabled:
             return {}
         async with self._lock:
             if time.time() > self._temporal_expires_at - 60:
-                await self._client_credentials_grant()
+                await self._temporal_token_grant()
         return {"authorization": f"Bearer {self._temporal_token}"}
 
-    async def _password_grant(self) -> None:
-        logger.info("agent_token_acquiring", token_url=self._token_url)
+    async def _agent_token_grant(self) -> None:
+        """Acquire token for agent HTTP calls using configured grant type."""
+        grant_type = self._agent_grant_type
+        logger.info(
+            "agent_token_acquiring",
+            token_url=self._token_url,
+            grant_type=grant_type,
+        )
         ssl_verify = temporal_config.ssl_verify
-        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
-            resp = await client.post(
-                self._token_url,
-                data={
-                    "grant_type": "password",
-                    "client_id": self._client_id,
-                    "client_secret": self._client_secret,
-                    "username": self._username,
-                    "password": self._password,
-                    "scope": self._scope,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
 
-        self._agent_token = data["access_token"]
-        self._agent_refresh = data.get("refresh_token", "")
-        self._agent_expires_at = time.time() + data.get("expires_in", 300)
+        data: dict[str, str] = {
+            "grant_type": grant_type,
+            "client_id": self._client_id,
+            "client_secret": self._client_secret,
+        }
+        if grant_type == "password":
+            data["username"] = self._username
+            data["password"] = self._password
+            data["scope"] = self._scope
+
+        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
+            resp = await client.post(self._token_url, data=data)
+            resp.raise_for_status()
+            token_data = resp.json()
+
+        self._agent_token = token_data["access_token"]
+        self._agent_refresh = token_data.get("refresh_token", "")
+        self._agent_expires_at = time.time() + token_data.get("expires_in", 300)
         logger.info(
             "agent_token_acquired",
-            expires_in=data.get("expires_in", 300),
+            grant_type=grant_type,
+            expires_in=token_data.get("expires_in", 300),
         )
 
-    async def _client_credentials_grant(self) -> None:
-        logger.info("temporal_jwt_acquiring", token_url=self._token_url)
+    async def _temporal_token_grant(self) -> None:
+        """Acquire token for Temporal Server using configured grant type."""
+        grant_type = self._temporal_grant_type
+        logger.info(
+            "temporal_token_acquiring",
+            token_url=self._token_url,
+            grant_type=grant_type,
+        )
         ssl_verify = temporal_config.ssl_verify
-        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
-            resp = await client.post(
-                self._token_url,
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": self._temporal_client_id,
-                    "client_secret": self._temporal_client_secret,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
 
-        self._temporal_token = data["access_token"]
-        self._temporal_expires_at = time.time() + data.get("expires_in", 300)
-        logger.info("temporal_jwt_acquired", expires_in=data.get("expires_in", 300))
+        data: dict[str, str] = {
+            "grant_type": grant_type,
+            "client_id": self._temporal_client_id,
+            "client_secret": self._temporal_client_secret,
+        }
+        if grant_type == "password":
+            data["username"] = self._temporal_username
+            data["password"] = self._temporal_password
+            data["scope"] = self._scope
+
+        async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
+            resp = await client.post(self._token_url, data=data)
+            resp.raise_for_status()
+            token_data = resp.json()
+
+        self._temporal_token = token_data["access_token"]
+        self._temporal_expires_at = time.time() + token_data.get("expires_in", 300)
+        logger.info(
+            "temporal_token_acquired",
+            grant_type=grant_type,
+            expires_in=token_data.get("expires_in", 300),
+        )
