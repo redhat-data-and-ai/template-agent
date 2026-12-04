@@ -2,6 +2,7 @@
 
 - broker:       registers SAs, issues SA tokens
 - authorizer:   checks who may schedule and with which SA
+- run_identity: builds the owner + SA context for each activity
 
 ``identity`` is built lazily, so importing this package needs no env vars.
 """
@@ -25,8 +26,10 @@ from deep_agent.temporal.identity.constants import (
     TOKEN_REFRESH_SKEW_SECONDS,
     VAULT_BACKEND_HASHICORP,
 )
+from deep_agent.temporal.identity.delegation import delegation_store
 from deep_agent.temporal.identity.errors import SchedulingDisabled
 from deep_agent.temporal.identity.hashicorp_vault import HashiCorpVaultStore
+from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.identity.settings import IdentitySettings
 from deep_agent.temporal.identity.sso import SSOClient
 from deep_agent.temporal.identity.vault import LocalVault, SecretStore
@@ -112,7 +115,12 @@ class IdentityContainer:
         """Schedule and SA authorizer."""
         return ScheduleAuthorizer(self.broker, CallerResolver())
 
+    @cached_property
+    def run_identity(self) -> ScheduledRunIdentity:
+        """Run identity used by activities."""
+        return ScheduledRunIdentity(self.broker, delegation_store)
+
 
 identity = IdentityContainer()
 
-__all__ = ["IdentityContainer", "identity"]
+__all__ = ["IdentityContainer", "identity", "delegation_store"]

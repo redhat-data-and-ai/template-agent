@@ -16,8 +16,8 @@ from deep_agent.temporal.identity.errors import (
     ServiceAccountForbidden,
 )
 
-ALICE = Owner(sub="alice-sub", email="alice@redhat.com", preferred_username="alice")
-BOB = Owner(sub="bob-sub", email="bob@redhat.com", preferred_username="bob")
+ALICE = Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice")
+BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 
 
 @pytest.fixture()
@@ -25,7 +25,7 @@ def authorizer():
     from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
 
     broker = MagicMock()
-    broker.ensure_can_use = AsyncMock()
+    broker.verify_usable = AsyncMock()
     resolver = MagicMock()
     resolver.resolve = AsyncMock(return_value=Caller(ALICE, None))
     return ScheduleAuthorizer(broker, resolver)
@@ -78,7 +78,7 @@ class TestCreate:
         assert resp.status_code == 400
 
     def test_sa_not_in_callers_folder_is_403(self, client, authorizer):
-        authorizer._broker.ensure_can_use.side_effect = ServiceAccountForbidden()
+        authorizer._broker.verify_usable.side_effect = ServiceAccountForbidden()
         resp = client.post(
             "/api/workflows",
             json={
@@ -136,7 +136,7 @@ class TestManage:
                 "/api/workflows/daily", json={"service_account": "team-bot"}
             )
         assert resp.status_code == 200
-        authorizer._broker.ensure_can_use.assert_awaited_once_with("team-bot", ALICE)
+        authorizer._broker.verify_usable.assert_awaited_once_with("team-bot", ALICE)
 
     def test_admin_role_cannot_edit_someone_elses_schedule(self, client, authorizer):
         authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "admins"))
