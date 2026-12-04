@@ -212,7 +212,7 @@ async def get_quota(request: Request) -> dict[str, Any]:
     _check_temporal()
     caller = await identity.authorizer.developer(request)
     limit = temporal_config.max_workflows_per_user
-    used = await count_user_workflows(caller.owner.ldap_uid)
+    used = await count_user_workflows(caller.owner)
     return {
         "used": used,
         "limit": limit,
@@ -233,7 +233,7 @@ async def create_workflow(
 
     limit = temporal_config.max_workflows_per_user
     if limit > 0:
-        used = await count_user_workflows(owner.ldap_uid)
+        used = await count_user_workflows(owner)
         if used >= limit:
             raise HTTPException(
                 status_code=429,
@@ -289,7 +289,7 @@ async def list_workflows_route(
     """List the caller's own schedules (developers only)."""
     caller = await identity.authorizer.developer(request)
     _check_temporal()
-    result = await _list_wf(caller.owner.ldap_uid)
+    result = await _list_wf(caller.owner)
     if result.get("status") == "error":
         raise HTTPException(status_code=500, detail=result["message"])
     workflows = result.get("workflows", [])
@@ -312,7 +312,7 @@ async def pause_all(request: Request) -> dict[str, Any]:
     """Pause all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _pause_all_wf(caller.owner.ldap_uid)
+    return await _pause_all_wf(caller.owner)
 
 
 @router.post("/resume-all")
@@ -320,7 +320,7 @@ async def resume_all(request: Request) -> dict[str, Any]:
     """Resume all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _resume_all_wf(caller.owner.ldap_uid)
+    return await _resume_all_wf(caller.owner)
 
 
 @router.post("/delete-all")
@@ -328,7 +328,7 @@ async def delete_all(request: Request) -> dict[str, Any]:
     """Delete all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _delete_all_wf(caller.owner.ldap_uid)
+    return await _delete_all_wf(caller.owner)
 
 
 @router.get("/{workflow_id}")

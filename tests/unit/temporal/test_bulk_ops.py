@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from deep_agent.temporal.identity.entities import AgentNamespace
+from deep_agent.temporal.identity.entities import AgentNamespace, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _owned_schedule_ids,
     delete_all_workflows,
@@ -18,7 +18,8 @@ from deep_agent.temporal.tools.workflow_tools import (
     resume_all_workflows,
 )
 
-SALES_MEMO = {"agent": "sales-agent", "org": ""}
+ALICE = Owner(sub="alice-sub", preferred_username="alice")
+SALES_MEMO = {"agent": "sales-agent", "org": "", "owner": "alice-sub"}
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +66,7 @@ class TestOwnedScheduleIds:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            ids = await _owned_schedule_ids("alice")
+            ids = await _owned_schedule_ids(ALICE)
 
         assert ids == [sid("wf1"), sid("wf2")]
 
@@ -82,7 +83,7 @@ class TestOwnedScheduleIds:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            assert await _owned_schedule_ids("alice") == [sid("wf1")]
+            assert await _owned_schedule_ids(ALICE) == [sid("wf1")]
 
     @pytest.mark.asyncio
     async def test_empty_namespace(self):
@@ -92,9 +93,21 @@ class TestOwnedScheduleIds:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            names = await _owned_schedule_ids("alice")
+            names = await _owned_schedule_ids(ALICE)
 
         assert names == []
+
+    @pytest.mark.asyncio
+    async def test_reassigned_username_cannot_touch_old_owners_schedules(self):
+        """Same username "alice", different ``sub``: the stored owner decides."""
+        old = _make_sched(sid("wf1"), "alice", {**SALES_MEMO, "owner": "old-sub"})
+        client = _make_client([old])
+
+        with patch(
+            "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
+            return_value=client,
+        ):
+            assert await _owned_schedule_ids(ALICE) == []
 
     @pytest.mark.asyncio
     async def test_empty_user_matches_nothing(self):
@@ -105,7 +118,7 @@ class TestOwnedScheduleIds:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            assert await _owned_schedule_ids("") == []
+            assert await _owned_schedule_ids(Owner(sub="")) == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -149,7 +162,7 @@ class TestPauseAll:
                 return_value={"status": "success", "message": "paused"},
             ) as mock_pause,
         ):
-            result = await pause_all_workflows("alice")
+            result = await pause_all_workflows(ALICE)
 
         assert result["status"] == "success"
         assert result["paused"] == 2
@@ -174,7 +187,7 @@ class TestPauseAll:
                 ],
             ),
         ):
-            result = await pause_all_workflows("alice")
+            result = await pause_all_workflows(ALICE)
 
         assert result["paused"] == 1
         assert len(result["errors"]) == 1
@@ -186,7 +199,7 @@ class TestPauseAll:
             new_callable=AsyncMock,
             return_value=[],
         ):
-            result = await pause_all_workflows("alice")
+            result = await pause_all_workflows(ALICE)
 
         assert result["paused"] == 0
 
@@ -197,7 +210,7 @@ class TestPauseAll:
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
-            result = await pause_all_workflows("alice")
+            result = await pause_all_workflows(ALICE)
 
         assert result["status"] == "error"
 
@@ -217,7 +230,7 @@ class TestResumeAll:
                 return_value={"status": "success", "message": "resumed"},
             ) as mock_resume,
         ):
-            result = await resume_all_workflows("alice")
+            result = await resume_all_workflows(ALICE)
 
         assert result["status"] == "success"
         assert result["resumed"] == 2
@@ -240,7 +253,7 @@ class TestResumeAll:
                 ],
             ),
         ):
-            result = await resume_all_workflows("alice")
+            result = await resume_all_workflows(ALICE)
 
         assert result["resumed"] == 1
         assert len(result["errors"]) == 1
@@ -252,7 +265,7 @@ class TestResumeAll:
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
-            result = await resume_all_workflows("alice")
+            result = await resume_all_workflows(ALICE)
 
         assert result["status"] == "error"
 
@@ -272,7 +285,7 @@ class TestDeleteAll:
                 return_value={"status": "success", "message": "deleted"},
             ) as mock_delete,
         ):
-            result = await delete_all_workflows("alice")
+            result = await delete_all_workflows(ALICE)
 
         assert result["status"] == "success"
         assert result["deleted"] == 2
@@ -295,7 +308,7 @@ class TestDeleteAll:
                 ],
             ) as mock_delete,
         ):
-            result = await delete_all_workflows("alice")
+            result = await delete_all_workflows(ALICE)
 
         assert result["deleted"] == 1
         assert len(result["errors"]) == 1
@@ -308,7 +321,7 @@ class TestDeleteAll:
             new_callable=AsyncMock,
             return_value=[],
         ):
-            result = await delete_all_workflows("alice")
+            result = await delete_all_workflows(ALICE)
 
         assert result["deleted"] == 0
 
@@ -319,6 +332,6 @@ class TestDeleteAll:
             new_callable=AsyncMock,
             side_effect=Exception("connection failed"),
         ):
-            result = await delete_all_workflows("alice")
+            result = await delete_all_workflows(ALICE)
 
         assert result["status"] == "error"

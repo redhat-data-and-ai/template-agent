@@ -27,7 +27,9 @@ def authorized_developer():
         yield container
 
 
-SALES_MEMO = {"agent": "sales-agent", "org": ""}
+ALICE = Owner(sub="alice-sub", preferred_username="alice")
+BOB = Owner(sub="bob-sub", preferred_username="bob")
+SALES_MEMO = {"agent": "sales-agent", "org": "", "owner": "alice-sub"}
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +88,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 1
 
     @pytest.mark.asyncio
@@ -97,7 +99,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("bob")
+            count = await count_user_workflows(BOB)
         assert count == 0
 
     @pytest.mark.asyncio
@@ -109,7 +111,7 @@ class TestCountUserWorkflows:
             ),
             pytest.raises(Exception, match="connection failed"),
         ):
-            await count_user_workflows("alice")
+            await count_user_workflows(ALICE)
 
     @pytest.mark.asyncio
     async def test_skips_non_sched_prefix(self):
@@ -119,7 +121,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 0
 
     @pytest.mark.asyncio
@@ -132,7 +134,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 2
 
     @pytest.mark.asyncio
@@ -143,7 +145,7 @@ class TestCountUserWorkflows:
             "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
             return_value=client,
         ):
-            count = await count_user_workflows("alice")
+            count = await count_user_workflows(ALICE)
         assert count == 0
 
 
@@ -314,4 +316,4 @@ class TestGetQuota:
             mock_cfg.max_workflows_per_user = 2
             await get_quota(self._make_request())
 
-        count.assert_awaited_once_with("test-user")
+        count.assert_awaited_once_with(OWNER)

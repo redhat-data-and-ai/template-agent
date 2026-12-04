@@ -163,7 +163,7 @@ class TestBulkOps:
         op = AsyncMock(return_value={"status": "success"})
         with patch.object(workflow_routes, fn, op):
             assert client.post(path).status_code == 200
-        op.assert_awaited_once_with("alice")
+        op.assert_awaited_once_with(ALICE)
 
     def test_plain_user_cannot_delete_all(self, client, authorizer):
         authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "users"))
@@ -261,7 +261,7 @@ class TestListOwnerOnly:
         lister = AsyncMock(return_value={"status": "success", "workflows": []})
         with patch.object(workflow_routes, "_list_wf", lister):
             assert client.get("/api/workflows").status_code == 200
-        lister.assert_awaited_once_with("alice")
+        lister.assert_awaited_once_with(ALICE)
 
 
 class TestScheduleIdIsPerUser:

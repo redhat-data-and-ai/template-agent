@@ -15,15 +15,16 @@ import structlog
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.constants import ID_SEPARATOR as _ID_SEPARATOR
 from deep_agent.temporal.identity.entities import Owner
 
 logger = structlog.get_logger()
 
 _SCHED_PREFIX = "sched-"
-_ID_SEPARATOR = ":"
 _MAX_SCHEDULE_ID_LENGTH = 1000  # Temporal's default ID length limit
 _MEMO_AGENT = "agent"
 _MEMO_ORG = "org"
+_MEMO_OWNER = "owner"  # owner's ``sub``: the stable ownership ID
 
 
 def schedule_id_for(created_by: str, name: str) -> str:
@@ -59,8 +60,8 @@ def _checked_part(label: str, value: str) -> str:
 
 
 def workflow_name(schedule_id: str) -> str:
-    """The workflow name: the last part of the schedule ID."""
-    return schedule_id.rsplit(_ID_SEPARATOR, 1)[-1].removeprefix(_SCHED_PREFIX)
+    """The workflow name: the last part of the schedule ID, kept whole."""
+    return schedule_id.rsplit(_ID_SEPARATOR, 1)[-1]
 
 
 def _safe_literal(value: str) -> str:
@@ -96,10 +97,18 @@ _OVERLAP_POLICIES = {
 }
 
 
-def agent_memo() -> dict[str, str]:
-    """Schedule memo recording which agent (and org) the schedule belongs to."""
+def schedule_memo(owner: Owner) -> dict[str, str]:
+    """Schedule memo: the agent and org it belongs to, and the owner's ``sub``.
+
+    Listing returns the memo (not the blueprint), so the ``sub`` here lets
+    list, quota and bulk actions check ownership without a call per schedule.
+    """
     namespace = identity.settings.namespace
-    return {_MEMO_AGENT: namespace.agent, _MEMO_ORG: namespace.org}
+    return {
+        _MEMO_AGENT: namespace.agent,
+        _MEMO_ORG: namespace.org,
+        _MEMO_OWNER: owner.sub,
+    }
 
 
 def agent_task_queue() -> str:
@@ -122,6 +131,19 @@ def belongs_to_agent(memo: Mapping[str, Any]) -> bool:
     )
 
 
+def _owned_by(memo: Mapping[str, Any], owner: Owner) -> bool:
+    """This agent's schedule, and its stored owner ``sub`` is ``owner``'s.
+
+    The username in the schedule ID only narrows the search: usernames can be
+    renamed or reassigned, ``sub`` can't.
+    """
+    return (
+        bool(owner.sub)
+        and memo.get(_MEMO_OWNER) == owner.sub
+        and belongs_to_agent(memo)
+    )
+
+
 def _parse_note(note: str) -> dict[str, str]:
     """Parse schedule note ``name | cron | created_by`` into a dict."""
     parts = note.split(" | ")
@@ -135,24 +157,24 @@ def _parse_note(note: str) -> dict[str, str]:
     return result
 
 
-async def count_user_workflows(user_id: str) -> int:
+async def count_user_workflows(owner: Owner) -> int:
     """Count how many workflow schedules a user owns.
 
     Raises on Temporal errors so the caller fails closed (denies creation)
     rather than silently allowing unlimited workflows.
     """
-    return len(await _owned_schedule_ids(user_id))
+    return len(await _owned_schedule_ids(owner))
 
 
-async def _owned_schedule_ids(created_by: str) -> list[str]:
-    """Return the schedule IDs ``created_by`` owns on this agent. Empty → none."""
-    if not created_by:
+async def _owned_schedule_ids(owner: Owner) -> list[str]:
+    """Return the schedule IDs ``owner`` owns on this agent (checked by ``sub``)."""
+    if not owner.ldap_uid or not owner.sub:
         return []
-    prefix = _owner_prefix(created_by)
+    prefix = _owner_prefix(owner.ldap_uid)
     client = await get_temporal_client()
     ids: list[str] = []
     async for sched in await client.list_schedules():
-        if sched.id.startswith(prefix) and belongs_to_agent(await sched.memo()):
+        if sched.id.startswith(prefix) and _owned_by(await sched.memo(), owner):
             ids.append(sched.id)
     return ids
 
@@ -225,7 +247,7 @@ async def create_workflow(
 
         await client.create_schedule(
             id=schedule_id,
-            memo=agent_memo(),
+            memo=schedule_memo(owner),
             schedule=Schedule(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
@@ -271,16 +293,17 @@ async def create_workflow(
         return {"status": "error", "message": str(e)}
 
 
-async def list_workflows(created_by: str) -> dict[str, Any]:
-    """List the schedules ``created_by`` owns on this agent. Empty → none."""
+async def list_workflows(owner: Owner) -> dict[str, Any]:
+    """List the schedules ``owner`` owns on this agent (checked by ``sub``)."""
     try:
-        prefix = _owner_prefix(created_by) if created_by else ""
+        created_by = owner.ldap_uid
+        prefix = _owner_prefix(created_by) if created_by and owner.sub else ""
         client = await get_temporal_client()
         workflows = []
         async for sched in await client.list_schedules():
-            if not created_by or not sched.id.startswith(prefix):
+            if not prefix or not sched.id.startswith(prefix):
                 continue
-            if not belongs_to_agent(await sched.memo()):
+            if not _owned_by(await sched.memo(), owner):
                 continue
             note = sched.schedule.state.note if sched.schedule.state else ""
             next_runs = sched.info.next_action_times or []
@@ -490,10 +513,10 @@ async def trigger_workflow(schedule_id: str) -> dict[str, Any]:
         }
 
 
-async def pause_all_workflows(created_by: str) -> dict[str, Any]:
-    """Pause every schedule owned by ``created_by``; others are untouched."""
+async def pause_all_workflows(owner: Owner) -> dict[str, Any]:
+    """Pause every schedule ``owner`` owns (checked by ``sub``); others are untouched."""
     try:
-        schedule_ids = await _owned_schedule_ids(created_by)
+        schedule_ids = await _owned_schedule_ids(owner)
         paused = 0
         errors: list[str] = []
         for sid in schedule_ids:
@@ -515,10 +538,10 @@ async def pause_all_workflows(created_by: str) -> dict[str, Any]:
         return {"status": "error", "message": str(e)}
 
 
-async def resume_all_workflows(created_by: str) -> dict[str, Any]:
-    """Resume every schedule owned by ``created_by``; others are untouched."""
+async def resume_all_workflows(owner: Owner) -> dict[str, Any]:
+    """Resume every schedule ``owner`` owns (checked by ``sub``); others are untouched."""
     try:
-        schedule_ids = await _owned_schedule_ids(created_by)
+        schedule_ids = await _owned_schedule_ids(owner)
         resumed = 0
         errors: list[str] = []
         for sid in schedule_ids:
@@ -540,10 +563,10 @@ async def resume_all_workflows(created_by: str) -> dict[str, Any]:
         return {"status": "error", "message": str(e)}
 
 
-async def delete_all_workflows(created_by: str) -> dict[str, Any]:
-    """Delete every schedule owned by ``created_by``; others are untouched."""
+async def delete_all_workflows(owner: Owner) -> dict[str, Any]:
+    """Delete every schedule ``owner`` owns (checked by ``sub``); others are untouched."""
     try:
-        schedule_ids = await _owned_schedule_ids(created_by)
+        schedule_ids = await _owned_schedule_ids(owner)
         deleted = 0
         errors: list[str] = []
         for sid in schedule_ids:

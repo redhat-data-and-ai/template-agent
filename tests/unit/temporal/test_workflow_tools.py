@@ -8,7 +8,6 @@ from deep_agent.temporal.identity.entities import AgentNamespace, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _safe_literal,
-    agent_memo,
     agent_task_queue,
     belongs_to_agent,
     create_workflow,
@@ -17,6 +16,7 @@ from deep_agent.temporal.tools.workflow_tools import (
     pause_workflow,
     resume_workflow,
     schedule_id_for,
+    schedule_memo,
     trigger_workflow,
     update_workflow,
     workflow_name,
@@ -24,7 +24,7 @@ from deep_agent.temporal.tools.workflow_tools import (
 
 OWNER = Owner(sub="owner-sub", email="jdoe@redhat.com", preferred_username="jdoe")
 SALES = AgentNamespace(agent="sales-agent", org="acme")
-SALES_MEMO = {"agent": "sales-agent", "org": "acme"}
+SALES_MEMO = {"agent": "sales-agent", "org": "acme", "owner": "owner-sub"}
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +54,7 @@ class TestHelpers:
         ):
             cfg.task_queue = "durable-workflows"
             assert schedule_id_for("jdoe", "weekly") == sid("weekly")
-            assert agent_memo() == SALES_MEMO
+            assert schedule_memo(OWNER) == SALES_MEMO
             assert agent_task_queue() == "durable-workflows:acme:sales-agent"
             assert belongs_to_agent(SALES_MEMO)
 
@@ -79,6 +79,9 @@ class TestHelpers:
     def test_workflow_name(self):
         assert workflow_name(sid("weekly")) == "weekly"
         assert workflow_name("weekly") == "weekly"
+
+    def test_workflow_name_starting_with_sched_is_kept_whole(self):
+        assert workflow_name(sid("sched-weekly")) == "sched-weekly"
 
     def test_safe_literal_escapes_quotes(self):
         assert _safe_literal('test"name') == 'test\\"name'
@@ -243,7 +246,7 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert result["status"] == "success"
         assert result["count"] == 1
         assert result["workflows"][0]["name"] == "weekly"
@@ -268,7 +271,7 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert result["workflows"][0]["status"] == "paused"
 
     async def test_skips_non_sched_prefix(self, mock_client):
@@ -284,12 +287,12 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert result["count"] == 0
 
     async def test_error_handling(self, mock_client):
         mock_client.list_schedules = AsyncMock(side_effect=RuntimeError("fail"))
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert result["status"] == "error"
 
 
@@ -450,7 +453,7 @@ class TestAgentScoping:
         mock_client.create_schedule = AsyncMock()
         await create_workflow("wf", "p", "* * * * *", "team-sa", OWNER)
         memo = mock_client.create_schedule.call_args.kwargs["memo"]
-        assert memo == {"agent": "sales-agent", "org": "acme"}
+        assert memo == {"agent": "sales-agent", "org": "acme", "owner": "owner-sub"}
 
     async def test_list_skips_other_agents(self, mock_client, sales_agent):
         def make(sched_id, memo):
@@ -475,7 +478,7 @@ class TestAgentScoping:
             return _gen()
 
         mock_client.list_schedules = mock_list
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert [w["id"] for w in result["workflows"]] == [sid("mine")]
 
 
@@ -511,7 +514,7 @@ class TestListIsOwnerOnly:
             return _gen()
 
         mock_client.list_schedules = mock_list
-        result = await list_workflows("jdoe")
+        result = await list_workflows(OWNER)
         assert [w["id"] for w in result["workflows"]] == [sid("mine")]
 
     async def test_empty_user_lists_nothing(self, mock_client):
@@ -526,4 +529,22 @@ class TestListIsOwnerOnly:
             return _gen()
 
         mock_client.list_schedules = mock_list
-        assert (await list_workflows(""))["workflows"] == []
+        assert (await list_workflows(Owner(sub="")))["workflows"] == []
+
+    async def test_reassigned_username_does_not_see_old_owners_schedules(
+        self, mock_client
+    ):
+        """Same username, different ``sub``: the stored owner decides."""
+        old = MagicMock()
+        old.id = sid("daily")  # same "jdoe" prefix as the new jdoe
+        old.memo = AsyncMock(return_value={**SALES_MEMO, "owner": "old-jdoe-sub"})
+        old.schedule.state.note = "daily | * * * * * | jdoe"
+
+        async def mock_list():
+            async def _gen():
+                yield old
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        assert (await list_workflows(OWNER))["workflows"] == []

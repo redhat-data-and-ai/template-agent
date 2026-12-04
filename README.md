@@ -206,6 +206,34 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `TEMPORAL_SERVER_CLIENT_ID` / `_SECRET` | — | JWT client for a secured Temporal server (unset locally) |
 | `TEMPORAL_AUTH_*` | — | Worker service account for outbound calls to the agent (not `SSO_*`); see `.env.example` |
 
+### Upgrading: schedules created before owner-only scheduling
+
+Schedules are now owned by a user, run with a registered service account, and
+run on the agent's own task queue (`<TEMPORAL_TASK_QUEUE>:<org>:<agent>`).
+Schedules created by earlier versions have none of these:
+
+- they are on the bare `TEMPORAL_TASK_QUEUE`, which no Worker polls any more, so they **never run**;
+- they have no agent memo or owner, so the API can't **list, update, pause, resume or delete** them.
+
+They can't be moved automatically, because there is no safe way to decide who
+owns them or which service account they should use. Retire them instead, in
+this order:
+
+1. **Before deploying**, list the old schedules and note any you want to keep (prompt, cron, settings):
+   ```bash
+   temporal schedule list --namespace "$TEMPORAL_NAMESPACE" | grep sched-
+   temporal schedule describe --namespace "$TEMPORAL_NAMESPACE" --schedule-id sched-<name>
+   ```
+2. **Delete them** one by one with the Temporal CLI. Don't use the old `POST /api/workflows/delete-all`: in earlier versions it deletes every schedule in the namespace, including other agents'.
+   ```bash
+   temporal schedule delete --namespace "$TEMPORAL_NAMESPACE" --schedule-id sched-<name>
+   ```
+3. **Deploy** the new version.
+4. **Recreate** the schedules you kept: each owner registers a service account (`POST /api/schedules/service-accounts`) and creates the schedule (`POST /api/workflows`).
+
+New IDs look like `sched-<org>:<agent>:<username>:<name>`, so an old ID
+(`sched-<name>`, no `:`) is always one created by an earlier version.
+
 See [`.env.example`](./.env.example) for the full list including OpenTelemetry and MongoDB token-usage settings.
 
 Runtime settings (cache, memory, providers, middleware, agent identity) live in [`config/agent/runtime/agent.yaml`](./config/agent/runtime/agent.yaml).

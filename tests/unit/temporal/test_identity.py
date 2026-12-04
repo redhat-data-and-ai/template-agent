@@ -737,6 +737,18 @@ class TestRolePolicy:
             Caller(ALICE, "builders")  # role policy loaded on first use
         assert exc.value.status_code == 503
 
+    def test_colon_in_deployed_org_disables_scheduling_with_503(self):
+        from deep_agent.src.settings import settings as app
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        with (
+            patch.object(app, "DEPLOYED_AGENT_ORG", "acme:sales"),
+            pytest.raises(SchedulingDisabled, match="must not contain ':'") as exc,
+        ):
+            _ = IdentityContainer().settings
+        assert exc.value.status_code == 503
+
 
 # ── Coverage: SSO client ─────────────────────────────────────────────────────
 
@@ -1303,6 +1315,14 @@ class TestStorageNamespace:
             "sales-agent",
         )
         assert AgentNamespace("sales-agent").storage_parts == ("_", "sales-agent")
+
+    @pytest.mark.parametrize(
+        ("agent", "org"), [("reports", "acme:sales"), ("sales:reports", "acme")]
+    )
+    def test_colon_in_org_or_agent_is_rejected(self, agent, org):
+        """``:`` would let two deployments share one schedule ID space and queue."""
+        with pytest.raises(ValueError, match="must not contain ':'"):
+            AgentNamespace(agent, org)
 
     def test_namespace_is_trimmed_lowercase(self):
         namespace = AgentNamespace(" Sales-Agent ", " ACME ")
