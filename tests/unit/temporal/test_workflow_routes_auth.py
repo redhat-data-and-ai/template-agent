@@ -16,8 +16,8 @@ from deep_agent.temporal.identity.errors import (
     ServiceAccountForbidden,
 )
 
-ALICE = Owner(sub="alice-sub", email="alice@redhat.com", preferred_username="alice")
-BOB = Owner(sub="bob-sub", email="bob@redhat.com", preferred_username="bob")
+ALICE = Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice")
+BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 
 
 @pytest.fixture()
