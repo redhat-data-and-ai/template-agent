@@ -286,3 +286,75 @@ class TestBlueprintWorkflowRun:
 
         assert result.current_step == "completed"
         assert "success" in calls
+
+
+class TestSendNotification:
+    """Tests for _send_notification in BlueprintWorkflow."""
+
+    async def test_no_notification_config_skips(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {}
+        wf._state.current_step = "completed"
+        with patch.object(
+            BlueprintWorkflow, "_send_notification", wraps=wf._send_notification
+        ):
+            await wf._send_notification(wf._state)
+        # No error — just returns
+
+    async def test_email_disabled_skips(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {"notification": {"email_enabled": False, "on_success": True}}
+        wf._state.current_step = "completed"
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            await wf._send_notification(wf._state)
+            mock_wf.execute_activity.assert_not_called()
+
+    async def test_on_success_false_skips(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {"notification": {"email_enabled": True, "on_success": False}}
+        wf._state.current_step = "completed"
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            await wf._send_notification(wf._state)
+            mock_wf.execute_activity.assert_not_called()
+
+    async def test_on_failure_false_skips(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {"notification": {"email_enabled": True, "on_failure": False}}
+        wf._state.current_step = "failed"
+        wf._state.error = "something broke"
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            await wf._send_notification(wf._state)
+            mock_wf.execute_activity.assert_not_called()
+
+    async def test_sends_on_success(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {
+            "notification": {"email_enabled": True, "email_recipients": "a@b.com"}
+        }
+        wf._state.current_step = "completed"
+        wf._state.workflow_name = "test-wf"
+        wf._last_thread_id = "thread-123"
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.execute_activity = AsyncMock()
+            mock_wf.info.return_value.run_id = "run-456"
+            await wf._send_notification(wf._state)
+            mock_wf.execute_activity.assert_called_once()
+            call_args = mock_wf.execute_activity.call_args
+            notification_input = call_args[0][1]
+            assert notification_input.workflow_name == "test-wf"
+            assert notification_input.status == "success"
+            assert notification_input.thread_id == "thread-123"
+            assert notification_input.run_id == "run-456"
+
+    async def test_activity_failure_swallowed(self):
+        wf = BlueprintWorkflow()
+        wf._blueprint = {"notification": {"email_enabled": True}}
+        wf._state.current_step = "failed"
+        wf._state.error = "oops"
+        wf._state.workflow_name = "test-wf"
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.execute_activity = AsyncMock(side_effect=RuntimeError("boom"))
+            mock_wf.info.return_value.run_id = "run-1"
+            mock_wf.logger = AsyncMock()
+            # Should not raise
+            await wf._send_notification(wf._state)

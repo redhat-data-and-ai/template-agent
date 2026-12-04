@@ -204,3 +204,55 @@ class TestSendWorkflowNotification:
         body = args[2]
         assert "thread-abc" in body
         assert "run-123" in body
+
+
+class TestSendNotificationActivity:
+    """Test the send_notification Temporal activity."""
+
+    async def test_calls_notification_in_thread(self) -> None:
+        """Activity calls send_workflow_notification via asyncio.to_thread."""
+        from deep_agent.temporal.activities import send_notification
+        from deep_agent.temporal.models import NotificationInput
+
+        mock_send = MagicMock(return_value=True)
+        with (
+            patch("deep_agent.temporal.activities.activity"),
+            patch(
+                "deep_agent.temporal.notifications.send_workflow_notification",
+                mock_send,
+            ),
+        ):
+            inp = NotificationInput(
+                workflow_name="test",
+                status="success",
+                thread_id="t1",
+                run_id="r1",
+                notification_config={"email": {"recipients": "a@b.com"}},
+            )
+            await send_notification(inp)
+            mock_send.assert_called_once()
+            assert mock_send.call_args[1]["smtp_to"] == "a@b.com"
+
+    async def test_empty_config(self) -> None:
+        """Activity handles None notification_config."""
+        from deep_agent.temporal.activities import send_notification
+        from deep_agent.temporal.models import NotificationInput
+
+        mock_send = MagicMock(return_value=False)
+        with (
+            patch("deep_agent.temporal.activities.activity"),
+            patch(
+                "deep_agent.temporal.notifications.send_workflow_notification",
+                mock_send,
+            ),
+        ):
+            inp = NotificationInput(workflow_name="test", status="failed")
+            await send_notification(inp)
+            mock_send.assert_called_once()
+
+    def test_config_error_returns_false(self) -> None:
+        """Return False when SMTP_PORT is not a valid int."""
+        env = {"SMTP_HOST": "h", "SMTP_FROM": "f", "SMTP_TO": "t", "SMTP_PORT": "abc"}
+        with patch.dict("os.environ", env, clear=False):
+            result = send_workflow_notification(workflow_name="test", status="success")
+        assert result is False
