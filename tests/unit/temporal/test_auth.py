@@ -11,7 +11,7 @@ from deep_agent.temporal.auth import TemporalAuthProvider
 @pytest.fixture()
 def _auth_env(monkeypatch):
     monkeypatch.setenv("AGENT_AUTH_ENABLED", "true")
-    monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso.example/token")
+    monkeypatch.setenv("SSO_TOKEN_URL", "https://sso.example/token")
     monkeypatch.setenv("SSO_CLIENT_ID", "test-client")
     monkeypatch.setenv("SSO_CLIENT_SECRET", "test-secret")
     monkeypatch.setenv("AGENT_AUTH_USERNAME", "sa-user")
@@ -22,7 +22,7 @@ def _auth_env(monkeypatch):
 @pytest.fixture()
 def _no_auth_env(monkeypatch):
     for key in [
-        "AUTH_TOKEN_URL",
+        "SSO_TOKEN_URL",
         "SSO_CLIENT_ID",
         "SSO_CLIENT_SECRET",
         "SSO_CLIENT_ID",
@@ -41,7 +41,7 @@ class TestEnabled:
         assert auth.enabled is False
 
     def test_disabled_when_no_client_id(self, monkeypatch):
-        monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.setenv("SSO_TOKEN_URL", "https://sso/token")
         monkeypatch.delenv("SSO_CLIENT_ID", raising=False)
         monkeypatch.delenv("SSO_CLIENT_ID", raising=False)
         auth = TemporalAuthProvider()
@@ -147,7 +147,7 @@ class TestTemporalMetadata:
         assert metadata == {}
 
     async def test_returns_bearer_when_enabled(self, monkeypatch):
-        monkeypatch.setenv("AUTH_TOKEN_URL", "https://sso/token")
+        monkeypatch.setenv("SSO_TOKEN_URL", "https://sso/token")
         monkeypatch.setenv("TEMPORAL_AUTH_ENABLED", "true")
         monkeypatch.setenv("SSO_CLIENT_ID", "same")
         monkeypatch.setenv("SSO_CLIENT_SECRET", "same")

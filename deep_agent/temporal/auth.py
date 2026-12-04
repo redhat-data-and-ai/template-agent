@@ -27,7 +27,11 @@ class TemporalAuthProvider:
             "AGENT_AUTH_ENABLED", "false"
         ).lower() in ("true", "1")
         self._agent_grant_type = os.environ.get("AGENT_AUTH_GRANT_TYPE", "password")
-        self._token_url = os.environ.get("AUTH_TOKEN_URL", "")
+        sso_issuer = os.environ.get("SSO_ISSUER_URL", "")
+        self._token_url = os.environ.get(
+            "SSO_TOKEN_URL",
+            f"{sso_issuer}/protocol/openid-connect/token" if sso_issuer else "",
+        )
         self._client_id = os.environ.get("SSO_CLIENT_ID", "")
         self._client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
         self._username = os.environ.get("AGENT_AUTH_USERNAME", "")

@@ -261,24 +261,23 @@ app.include_router(eval_router)
 app.include_router(eval_mgmt_router)
 app.include_router(upload_router)
 
-from deep_agent.aegra.service_account_routes import (  # noqa: E402
-    identity_error_handler,
-)
-from deep_agent.aegra.service_account_routes import (  # noqa: E402
-    router as service_account_router,
-)
 from deep_agent.temporal.config import temporal_config as _temporal_cfg  # noqa: E402
-from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
-
-app.include_router(service_account_router)
-app.add_exception_handler(IdentityError, identity_error_handler)
 
 if _temporal_cfg.enabled:
+    from deep_agent.aegra.service_account_routes import (  # noqa: E402
+        identity_error_handler,
+    )
+    from deep_agent.aegra.service_account_routes import (  # noqa: E402
+        router as service_account_router,
+    )
     from deep_agent.aegra.workflow_routes import (  # noqa: E402
         router as workflow_router,
     )
+    from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
 
+    app.include_router(service_account_router)
     app.include_router(workflow_router)
+    app.add_exception_handler(IdentityError, identity_error_handler)
 
 
 @app.get("/version")
