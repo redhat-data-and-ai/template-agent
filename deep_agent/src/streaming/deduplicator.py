@@ -18,7 +18,7 @@ def extract_message_id(msg: BaseMessage) -> str | None:
         A stable ID string, or None if no stable ID exists.
     """
     msg_id: str | None
-    if isinstance(msg.id, str):
+    if isinstance(msg.id, str) and not msg.id.startswith("lc_"):
         msg_id = msg.id
     elif isinstance(msg, ToolMessage):
         # ToolMessages may not have .id set; use tool_call_id as fallback
