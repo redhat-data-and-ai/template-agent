@@ -171,20 +171,18 @@ class BlueprintWorkflow:
         if not notification_config:
             return
 
+        if not notification_config.get("email_enabled", False):
+            return
+
         status = "success" if state.current_step == "completed" else "failed"
         if status == "success" and not notification_config.get("on_success", True):
             return
         if status == "failed" and not notification_config.get("on_failure", True):
             return
 
-        email_config = {}
-        if notification_config.get("email_enabled"):
-            email_config = {
-                "smtp_host": notification_config.get("email_smtp_host", ""),
-                "smtp_port": notification_config.get("email_smtp_port", "25"),
-                "from": notification_config.get("email_from", ""),
-                "recipients": notification_config.get("email_recipients", ""),
-            }
+        email_config = {
+            "recipients": notification_config.get("email_recipients", ""),
+        }
 
         output_preview = ""
         if state.step_outputs:
@@ -196,14 +194,14 @@ class BlueprintWorkflow:
                 NotificationInput(
                     workflow_name=state.workflow_name,
                     status=status,
+                    thread_id=self._last_thread_id,
+                    run_id=workflow.info().run_id,
                     error_message=state.error or "",
                     output_preview=output_preview,
-                    notification_config={"email": email_config}
-                    if email_config
-                    else None,
+                    notification_config={"email": email_config},
                 ),
-                start_to_close_timeout=timedelta(seconds=15),
-                retry_policy=DEFAULT_RETRY,
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=1),
             )
         except Exception:
             workflow.logger.warning(
