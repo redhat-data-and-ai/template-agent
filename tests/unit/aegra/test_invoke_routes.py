@@ -100,7 +100,7 @@ def env():
         s.HEADLESS_POLL_INTERVAL_SECONDS = 1.0
         s.HEADLESS_MAX_APPROVALS = 100
         yield SimpleNamespace(
-            client=TestClient(app), settings=s, repo=repo, runner=runner
+            app=app, client=TestClient(app), settings=s, repo=repo, runner=runner
         )
 
 
@@ -127,6 +127,32 @@ class TestGuards:
         assert r.status_code == 422
         assert r.json()["message"].startswith("Invalid request:")
         assert env.runner.req is None  # no thread or run was started
+
+    def test_empty_input_uses_message(self, env):
+        r = env.client.post(
+            "/invoke", json={"message": "hi", "input": {}, "async": True}
+        )
+        assert r.status_code == 200
+        assert env.runner.req.run_body["input"] == {
+            "messages": [{"role": "human", "content": "hi"}]
+        }
+
+    async def test_cancel_during_start_closes_client(self, env):
+        env.runner.start_error = asyncio.CancelledError()
+        clients: list[FakeClient] = []
+
+        def make_client(*_a, **_k):
+            clients.append(FakeClient())
+            return clients[-1]
+
+        with (
+            patch(f"{M}.LoopbackClient", side_effect=make_client),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await invoke_routes.invoke(
+                invoke_routes.InvokeBody(message="hi"), MagicMock()
+            )
+        assert clients[0].closed
 
     def test_flat_metadata_is_passed_to_run(self, env):
         r = env.client.post(
@@ -248,6 +274,65 @@ class TestSync:
         assert payloads[1]["type"] == "finished"
         assert payloads[1]["output"] == "ok"
         assert [p["type"] for p in payloads] == ["approved", "finished"]
+
+
+class TestAsgiDisconnect:
+    """The real StreamingResponse path: the server reports http.disconnect."""
+
+    async def test_disconnect_cancels_run_and_closes_client(self, env):
+        async def blocking_drive(req, thread_id, run_id):
+            yield RunEvent("run_started", "r1")
+            await asyncio.sleep(10)  # still running when the caller leaves
+            yield RunEvent("finished", "r1")  # pragma: no cover
+
+        env.runner.drive = blocking_drive
+        client = FakeClient()
+        body = json.dumps({"message": "hi"}).encode()
+        first_chunk_sent = asyncio.Event()
+        sent: list[dict] = []
+        received = 0
+
+        async def receive():
+            nonlocal received
+            received += 1
+            if received == 1:
+                return {"type": "http.request", "body": body, "more_body": False}
+            await first_chunk_sent.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_chunk_sent.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/invoke",
+            "raw_path": b"/invoke",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"host", b"test")],
+            "client": ("127.0.0.1", 1234),
+            "server": ("test", 80),
+        }
+        with patch(f"{M}.LoopbackClient", return_value=client):
+            await asyncio.wait_for(env.app(scope, receive, send), timeout=5)
+            await asyncio.gather(*list(invoke_routes._background_tasks))
+
+        assert sent[0]["status"] == 200
+        assert any(b"event: values" in m.get("body", b"") for m in sent)
+        assert client.cancelled == ["r1"]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r1",
+            }
+        ]
+        assert client.closed
 
 
 class TestEndFrameFilter:
@@ -377,7 +462,8 @@ class TestInvokeCoverage:
             async def stream_run(self, thread_id, run_id):
                 yield b"event: values\ndata: 1\n\n"
                 await asyncio.sleep(10)
-                yield b"never"
+                # A complete frame: without the deadline it would be relayed.
+                yield b"event: values\ndata: never\n\n"
 
         result = RunResult("t1", "r1", "timeout", detail="run exceeded 1s")
 
@@ -395,8 +481,8 @@ class TestInvokeCoverage:
         assert b'"status": "timeout"' in out
 
     async def test_deadline_while_consumer_is_slow_does_not_cancel_it(self):
-        """The deadline passing while we're suspended at ``yield`` must not
-        cancel the consumer (Starlette's send to a slow client)."""
+        """A slow consumer (Starlette sending to a slow client) is never
+        cancelled by the deadline, and still gets every frame."""
         from deep_agent.aegra.invoke_routes import _stream
 
         class FastClient(FakeClient):
@@ -418,9 +504,48 @@ class TestInvokeCoverage:
             out.append(chunk)
             await asyncio.sleep(0.15)  # slow consumer; old code: CancelledError
         joined = b"".join(out)
-        assert b"data: 0" in joined
-        assert b"data: 1" not in joined  # deadline passed: stream ended
+        assert b"data: 2" in joined
         assert b'"status": "timeout"' in joined
+
+    async def test_runner_keeps_deadline_while_consumer_stalls(self):
+        """The runner must reach its deadline handling even when nobody is
+        reading the response (a client that stopped draining its socket)."""
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class SlowClient(FakeClient):
+            async def stream_run(self, thread_id, run_id):
+                yield b"event: values\ndata: 1\n\n"
+                await asyncio.sleep(10)
+                yield b"event: values\ndata: never\n\n"  # pragma: no cover
+
+        result = RunResult("t1", "r1", "timeout", detail="run exceeded 0.1s")
+        reached = asyncio.Event()
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                reached.set()  # the runner got control back at the deadline
+                yield RunEvent("finished", "r1", result=result)
+
+        client = SlowClient()
+        gen = _stream(Runner(), client, MagicMock(timeout_s=0.1), "t1", "r1")
+        assert b"data: 1" in await gen.__anext__()
+        # Consumer stalls (send blocked) well past the deadline.
+        await asyncio.wait_for(reached.wait(), timeout=1)
+        rest = b"".join([c async for c in gen])
+        assert b'"status": "timeout"' in rest
+        assert client.cancelled == [] and client.closed
+
+    async def test_abandon_skips_run_the_driver_finished(self):
+        from deep_agent.aegra.invoke_routes import _abandon
+
+        client = FakeClient()
+        driver, *_, state, reason = _abandon_args(client, "r1")
+        driver.cancel()
+        state.finished = True  # finished while the disconnect was handled
+        await _abandon(driver, client, "t1", state, reason)
+        assert client.cancelled == [] and client.patched == []
+        assert client.closed
 
     async def test_until_deadline_closes_source(self):
         from deep_agent.aegra.invoke_routes import _until_deadline
@@ -475,11 +600,18 @@ class TestInvokeCoverage:
         assert b"cut" not in out
 
 
+def _abandon_args(client, run_id):
+    from deep_agent.aegra.invoke_routes import _DriveState
+
+    driver = asyncio.ensure_future(asyncio.sleep(10))
+    return driver, client, "t1", _DriveState(run_id), "client_disconnected"
+
+
 class TestSyncAbandon:
     """Sync /invoke must not leave a run behind when the stream ends early."""
 
     @staticmethod
-    def _runner():
+    def _runner(block=True):
         result = RunResult("t1", "r2", "success", output="ok")
 
         class Runner:
@@ -489,6 +621,8 @@ class TestSyncAbandon:
             async def drive(self, req, thread_id, run_id):
                 try:
                     yield RunEvent("run_started", "r1")
+                    if block:  # still running when the caller hangs up
+                        await asyncio.sleep(10)
                     yield RunEvent("run_started", "r2")
                     yield RunEvent("finished", "r2", result=result)
                 finally:
@@ -588,6 +722,30 @@ class TestSyncAbandon:
             {"headless_status": "cancelled:stream_error", "headless_run_id": "r1"}
         ]
 
+    async def test_unexpected_runner_error_is_a_stream_error(self):
+        from deep_agent.aegra.invoke_routes import _stream
+
+        class Runner:
+            async def drive(self, req, thread_id, run_id):
+                yield RunEvent("run_started", "r1")
+                raise RuntimeError("bug")
+
+        client = FakeClient()
+        out = b"".join(
+            [
+                c
+                async for c in _stream(
+                    Runner(), client, MagicMock(timeout_s=60), "t1", "r1"
+                )
+            ]
+        )
+        await asyncio.gather(*list(invoke_routes._background_tasks))
+        assert b"Agent stream failed: RuntimeError" in out
+        assert client.cancelled == ["r1"]
+        assert client.patched == [
+            {"headless_status": "cancelled:stream_error", "headless_run_id": "r1"}
+        ]
+
     async def test_finished_run_is_not_cancelled(self):
         from deep_agent.aegra.invoke_routes import _stream
 
@@ -596,7 +754,11 @@ class TestSyncAbandon:
             [
                 c
                 async for c in _stream(
-                    self._runner(), client, MagicMock(timeout_s=60), "t1", "r1"
+                    self._runner(block=False),
+                    client,
+                    MagicMock(timeout_s=60),
+                    "t1",
+                    "r1",
                 )
             ]
         )
@@ -605,6 +767,30 @@ class TestSyncAbandon:
         assert client.patched == []
         assert client.closed
 
+    async def test_abandon_cancels_resume_started_during_disconnect(self):
+        from deep_agent.aegra.invoke_routes import _abandon
+
+        client = FakeClient()
+        # The approval's resume (r2) started while the stream still had r1.
+        client.latest = {"run_id": "r2", "config": {"tags": ["headless_resume_of:r1"]}}
+        await _abandon(*_abandon_args(client, "r1"))
+        assert client.cancelled == ["r2"]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r2",
+            }
+        ]
+
+    async def test_abandon_leaves_unrelated_newer_run_alone(self):
+        from deep_agent.aegra.invoke_routes import _abandon
+
+        client = FakeClient()
+        client.latest = {"run_id": "r9"}  # someone else's run, no resume tag
+        await _abandon(*_abandon_args(client, "r1"))
+        assert client.cancelled == ["r1"]
+        assert client.patched == []  # the newer run's status wins
+
     async def test_abandon_records_failed_cancel(self):
         from deep_agent.aegra.invoke_routes import _abandon
 
@@ -612,11 +798,8 @@ class TestSyncAbandon:
             async def cancel_run(self, thread_id, run_id):
                 return False  # agent returned an error (e.g. 503)
 
-        async def events():
-            yield None
-
         client = Refused()
-        await _abandon(events(), client, "t1", "r1", "client_disconnected")
+        await _abandon(*_abandon_args(client, "r1"))
         assert client.patched == [
             {
                 "headless_status": "cancel_failed:client_disconnected",
@@ -631,9 +814,6 @@ class TestSyncAbandon:
             async def cancel_run(self, thread_id, run_id):
                 raise RuntimeError("agent gone")
 
-        async def events():
-            yield None
-
         client = Broken()
-        await _abandon(events(), client, "t1", "r1", "client_disconnected")
+        await _abandon(*_abandon_args(client, "r1"))
         assert client.closed

@@ -30,6 +30,7 @@ _worker_task: asyncio.Task | None = None
 _MAX_RETRIES = 10
 _INITIAL_BACKOFF_S = 5
 _TOKEN_REFRESH_INTERVAL_S = 240
+_TOKEN_REFRESH_RETRY_S = 15
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 30
 
 
@@ -71,14 +72,18 @@ async def _run_worker() -> None:
             async with worker:
                 attempt = 0
                 backoff = _INITIAL_BACKOFF_S
+                delay = _TOKEN_REFRESH_INTERVAL_S
                 while True:
-                    await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
+                    await asyncio.sleep(delay)
                     # A brief Keycloak/network failure must not stop the
-                    # running Worker; the next tick tries again.
+                    # running Worker. Retry soon: the current token may
+                    # expire before the next regular tick.
                     try:
                         await get_temporal_client()
+                        delay = _TOKEN_REFRESH_INTERVAL_S
                     except Exception:
                         logger.warning("temporal_token_refresh_failed", exc_info=True)
+                        delay = _TOKEN_REFRESH_RETRY_S
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
             return

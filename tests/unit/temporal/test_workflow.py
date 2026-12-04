@@ -116,7 +116,9 @@ class TestBlueprintWorkflowRun:
         assert kwargs["heartbeat_timeout"].total_seconds() == 60
         assert kwargs["start_to_close_timeout"].total_seconds() == 240
         status_calls = [c for c in self.calls if c[0] is self._status_activity]
-        assert status_calls[0][1].workflow_status == "success"
+        assert [(c[1].thread_id, c[1].workflow_status) for c in status_calls] == [
+            ("t1", "success")
+        ]
 
     async def test_stop_reason_fails_workflow_and_marks_failed(self):
         self.step_response = StepResponse(
@@ -131,7 +133,9 @@ class TestBlueprintWorkflowRun:
         assert result.current_step == "failed"
         assert "mcp_auth_required" in result.error
         status_calls = [c for c in self.calls if c[0] is self._status_activity]
-        assert status_calls[0][1].workflow_status == "failed"
+        assert [(c[1].thread_id, c[1].workflow_status) for c in status_calls] == [
+            ("t1", "failed")
+        ]
 
     async def test_blueprint_approve_policy_reaches_activity(self):
         wf = BlueprintWorkflow()

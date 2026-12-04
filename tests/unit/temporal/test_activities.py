@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from deep_agent.temporal.models import StatusUpdateInput
 
@@ -76,6 +77,7 @@ class TestUpdateThreadStatus:
         ):
             from deep_agent.temporal.activities import update_thread_status
 
-            await update_thread_status(update)
+            with pytest.raises(ApplicationError):
+                await update_thread_status(update)
 
         self._activity.logger.warning.assert_called()

@@ -100,6 +100,8 @@ _THREAD_NAMESPACE = uuid.UUID("6f1d3c52-8a4e-4b7e-9a51-2f0c6d9e4b13")
 # Stored in ``config.tags`` (tracing tags), not ``configurable``, which Aegra
 # copies into the graph context.
 _RESUME_TAG = "headless_resume_of:"
+# Upper bound on resume hops followed when recovering (= max max_approvals).
+_MAX_RESUME_HOPS = 1000
 
 
 def resumed_from(run: dict[str, Any] | None) -> str:
@@ -185,6 +187,9 @@ class HeadlessRunner:
     ) -> None:
         """Create a runner; ``heartbeat(thread_id, run_id, approvals)`` runs every poll."""
         self._client = client
+        # The thread being worked on, set as soon as it exists, so a caller
+        # can report it even if starting the run fails.
+        self.thread_id = ""
         self._poll = poll_interval
         self._heartbeat = heartbeat
         self._clock = clock
@@ -195,6 +200,7 @@ class HeadlessRunner:
         if req.thread_id:
             await self._client.get_thread(req.thread_id)
             thread_id = req.thread_id
+            self.thread_id = thread_id
         else:
             stable_id = (
                 str(uuid.uuid5(_THREAD_NAMESPACE, req.idempotency_key))
@@ -205,6 +211,7 @@ class HeadlessRunner:
             thread_id = str(thread.get("thread_id") or "")
             if not thread_id:
                 raise LoopbackError(502, "agent returned no thread_id")
+            self.thread_id = thread_id
             if stable_id:
                 # An earlier attempt may have started the run and stopped
                 # before its first heartbeat: pick that run up.
@@ -234,28 +241,48 @@ class HeadlessRunner:
         activity retry) instead of starting a new one, keeping the approvals
         already spent so ``max_approvals`` covers the whole execution.
         """
+        # Fixed before any recovery I/O, so slow lookups don't extend it.
+        deadline = self._clock() + req.timeout_s
         approvals_used = 0
         if resume_from:
             thread_id, run_id = resume_from.thread_id, resume_from.run_id
             approvals_used = resume_from.approvals
-            # Follow a newer run only if it is our own resume of this run
-            # (the previous attempt approved just before it stopped).
-            latest = await self._client.latest_run(thread_id)
-            if latest and resumed_from(latest) == run_id:
-                run_id = str(latest["run_id"])
-                # That approval happened after the last heartbeat (which still
-                # names the paused run), so it isn't in approvals yet.
-                approvals_used += 1
+            # Approvals made after the last heartbeat (which still names an
+            # older run) aren't counted yet: follow our own resumes forward.
+            run_id, unrecorded = await self._follow_resumes(thread_id, run_id)
+            approvals_used += unrecorded
         else:
             thread_id, run_id = await self.start(req)
         result: RunResult | None = None
         async for event in self.drive(
-            req, thread_id, run_id, approvals_used=approvals_used
+            req, thread_id, run_id, approvals_used=approvals_used, deadline=deadline
         ):
             if event.kind == "finished":
                 result = event.result
         assert result is not None  # drive always ends with a finished event
         return result
+
+    async def _follow_resumes(self, thread_id: str, run_id: str) -> tuple[str, int]:
+        """Return the newest run resumed (directly or in a chain) from ``run_id``.
+
+        Walks back from the thread's newest run through our resume tags. If
+        the chain reaches ``run_id``, returns that newest run and the number
+        of resumes (each one an approval). Otherwise the newest run isn't
+        ours, and ``run_id`` is returned with 0.
+        """
+        latest = await self._client.latest_run(thread_id)
+        newest = str((latest or {}).get("run_id") or "")
+        current = latest
+        hops = 0
+        while current and str(current.get("run_id") or "") != run_id:
+            parent = resumed_from(current)
+            if not parent or hops >= _MAX_RESUME_HOPS:
+                return run_id, 0
+            hops += 1
+            if parent == run_id:
+                return newest, hops
+            current = await self._client.get_run(thread_id, parent)
+        return run_id, 0
 
     async def drive(
         self,
@@ -264,13 +291,15 @@ class HeadlessRunner:
         run_id: str,
         *,
         approvals_used: int = 0,
+        deadline: float | None = None,
     ) -> AsyncIterator[RunEvent]:
         """Yield progress events until the run finishes, pauses for good, or times out.
 
         A consumer may do work between events — e.g. stream the run that was
         just started — before asking for the next one.
         """
-        deadline = self._clock() + req.timeout_s
+        if deadline is None:
+            deadline = self._clock() + req.timeout_s
         approvals = approvals_used
         current = run_id
         yield RunEvent("run_started", current)

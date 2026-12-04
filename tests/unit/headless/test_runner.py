@@ -70,7 +70,11 @@ class FakeClient:
 
     async def get_run(self, thread_id, run_id):
         seq = self.statuses[run_id]
-        return {"status": seq.pop(0) if len(seq) > 1 else seq[0]}
+        return {
+            "run_id": run_id,
+            "status": seq.pop(0) if len(seq) > 1 else seq[0],
+            "config": {"tags": self.run_tags.get(run_id, [])},
+        }
 
     async def get_state(self, thread_id):
         return self.states[self.current]
@@ -334,6 +338,53 @@ class TestIdempotency:
         assert client.started == []
         # r7 exists because the previous attempt approved r1's pause.
         assert result.approvals == 1
+
+    async def test_resume_chain_counts_every_unrecorded_approval(self):
+        # Heartbeat said r1 / 0 approvals, but r2 (resume of r1) and r3
+        # (resume of r2) exist: two approvals were spent before the crash.
+        client = FakeClient(
+            {"r2": ["success"], "r3": ["interrupted"]}, {"r1": _interrupt_state("t1")}
+        )
+        client.latest = "r3"
+        client.run_tags["r2"] = ["headless_resume_of:r1"]
+        client.run_tags["r3"] = ["headless_resume_of:r2"]
+        result = await _runner(client).run(
+            _req(max_approvals=2), resume_from=ResumePoint("t1", "r1", approvals=0)
+        )
+        assert result.run_id == "r3"
+        assert result.status == "stopped"
+        assert result.stop_reason.value == "max_approvals_exceeded"
+        assert result.approvals == 2
+
+    async def test_resume_chain_not_reaching_heartbeat_run_is_ignored(self):
+        # r3 resumed r2, but r2 is someone else's run (no tag back to r1).
+        client = FakeClient(
+            {"r1": ["success"], "r2": ["success"], "r3": ["running"]},
+            {"r1": DONE_STATE},
+        )
+        client.latest = "r3"
+        client.run_tags["r3"] = ["headless_resume_of:r2"]
+        result = await _runner(client).run(_req(), resume_from=ResumePoint("t1", "r1"))
+        assert result.run_id == "r1"
+        assert result.approvals == 0
+
+    async def test_recovery_time_counts_against_the_deadline(self):
+        # The recovery lookup takes 4s of a 5s budget: at most 1s is left.
+        clock = Clock()
+        client = FakeClient({"r1": ["running"]}, {})
+        client.latest = "r1"
+        latest_run = client.latest_run
+
+        async def slow_latest_run(thread_id):
+            clock.now += 4
+            return await latest_run(thread_id)
+
+        client.latest_run = slow_latest_run
+        result = await _runner(client, clock=clock).run(
+            _req(timeout_s=5), resume_from=ResumePoint("t1", "r1")
+        )
+        assert result.status == "timeout"
+        assert clock.now == 5.0  # not 4 + 5
 
     async def test_adopted_resume_counts_toward_cap(self):
         # Heartbeat said r1 with 0 approvals, but r2 (its resume) exists, so

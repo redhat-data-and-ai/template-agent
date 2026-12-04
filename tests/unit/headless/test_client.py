@@ -91,6 +91,17 @@ class TestTokens:
             headers = await CallerToken(old, "rt").headers()
         assert headers["Authorization"] == f"Bearer {old}"
 
+    @pytest.mark.parametrize(
+        "error", [ValueError("not json"), KeyError("access_token")]
+    )
+    async def test_caller_token_malformed_refresh_keeps_old(self, error):
+        old = _token(10)
+        with patch(
+            "deep_agent.aegra.auth._oidc_refresh", new=AsyncMock(side_effect=error)
+        ):
+            headers = await CallerToken(old, "rt").headers()
+        assert headers["Authorization"] == f"Bearer {old}"
+
     async def test_caller_token_without_refresh_token(self):
         headers = await CallerToken(_token(10)).headers()
         assert "X-User-Refresh-Token" not in headers

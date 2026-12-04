@@ -141,7 +141,9 @@ class CallerToken:
         refresh_token = (cached[1] if cached else "") or self._refresh
         try:
             access, refresh = await _oidc_refresh(refresh_token)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError, KeyError):
+            # ValueError/KeyError: a 2xx body that isn't JSON or has no
+            # access_token. Keep the current token; a 401 surfaces later.
             logger.warning("headless_caller_token_refresh_failed")
             return
         if str(self._claims(access).get("sub") or "") != self._subject:

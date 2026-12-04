@@ -138,6 +138,8 @@ class TestRunWorker:
         assert client.await_count == 3
         # The refresh after the failure ran inside the same live Worker.
         assert exited_before_call == [False, False, False]
+        # After the failure it retried after 15s, not the full 240s.
+        assert [c.args[0] for c in sleep.await_args_list] == [240, 15, 240]
 
     async def test_polls_only_this_agents_task_queue(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")

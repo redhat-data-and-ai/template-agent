@@ -46,6 +46,7 @@ from deep_agent.headless.runner import (
     HeadlessRequest,
     HeadlessRunner,
     build_run_body,
+    resumed_from,
 )
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
@@ -213,7 +214,8 @@ async def invoke(
     req = HeadlessRequest(
         run_body=build_run_body(
             message=body.message,
-            input_=body.input,
+            # An empty input means "use message" (the guard above treats it so).
+            input_=body.input or None,
             configurable={"user_id": username},
             run_metadata={
                 **(body.metadata or {}),
@@ -238,7 +240,9 @@ async def invoke(
     except LoopbackError as exc:
         await client.aclose()
         raise _http_error(exc) from exc
-    except Exception:
+    except BaseException:
+        # Includes cancellation (caller gone during startup): nothing owns
+        # the client yet, so close it here.
         await client.aclose()
         raise
 
@@ -295,6 +299,88 @@ def _start_background(
     )
 
 
+class _DriveState:
+    """What the stream driver has got to, shared with the response side."""
+
+    def __init__(self, run_id: str) -> None:
+        self.current = run_id
+        self.finished = False
+        self.reason = "client_disconnected"
+
+
+async def _drive_stream(
+    runner: HeadlessRunner,
+    client: LoopbackClient,
+    req: HeadlessRequest,
+    thread_id: str,
+    run_id: str,
+    out: asyncio.Queue[bytes | None],
+    state: _DriveState,
+) -> None:
+    """Drive the runner and queue SSE frames for the response.
+
+    Runs as its own task so the runner keeps to its deadline even when the
+    caller reads slowly: frames go into an unbounded queue, never straight
+    to the socket. The queue holds at most one run's output, which the
+    deadline already bounds.
+    """
+    deadline = time.monotonic() + req.timeout_s
+    events = runner.drive(req, thread_id, run_id)
+    try:
+        async for event in events:
+            if event.kind == "run_started":
+                state.current = event.run_id
+                async for chunk in _until_deadline(
+                    _without_end_frames(client.stream_run(thread_id, event.run_id)),
+                    deadline,
+                ):
+                    out.put_nowait(chunk)
+                # At the deadline the runner sees it next and cancels the run.
+            elif event.kind == "approved" and event.decision:
+                # event.run_id is the resumed run; track it before queueing so
+                # a disconnect here cancels the run that is actually active.
+                state.current = event.run_id
+                out.put_nowait(
+                    _sse(
+                        "headless",
+                        {
+                            "type": "approved",
+                            "run_id": event.run_id,
+                            "actions": event.decision.action_count,
+                            "tools": list(event.decision.tools),
+                        },
+                    )
+                )
+            elif event.kind == "finished" and event.result:
+                state.finished = True
+                out.put_nowait(
+                    _sse("headless", {"type": "finished", **event.result.as_dict()})
+                )
+    except LoopbackError as exc:
+        state.reason = "stream_error"
+        out.put_nowait(_sse("error", {"detail": f"Agent run failed: {exc.detail}"}))
+    except httpx.HTTPError as exc:
+        # The loopback connection broke (e.g. ReadError) while the caller is
+        # still connected; a caller disconnect cancels this task instead.
+        state.reason = "stream_error"
+        out.put_nowait(
+            _sse("error", {"detail": f"Agent stream failed: {type(exc).__name__}"})
+        )
+    except Exception as exc:
+        logger.error("headless_stream_failed", thread_id=thread_id, exc_info=True)
+        state.reason = "stream_error"
+        out.put_nowait(
+            _sse("error", {"detail": f"Agent stream failed: {type(exc).__name__}"})
+        )
+    finally:
+        # Cancelled mid-stream, the runner is parked at a yield: close it so
+        # its own cleanup runs before anyone cancels the run.
+        aclose = getattr(events, "aclose", None)
+        if aclose is not None:
+            await aclose()
+        out.put_nowait(None)
+
+
 async def _stream(
     runner: HeadlessRunner,
     client: LoopbackClient,
@@ -302,54 +388,26 @@ async def _stream(
     thread_id: str,
     run_id: str,
 ) -> AsyncIterator[bytes]:
-    deadline = time.monotonic() + req.timeout_s
-    events = runner.drive(req, thread_id, run_id)
-    current = run_id
-    finished = False
-    reason = "client_disconnected"
+    out: asyncio.Queue[bytes | None] = asyncio.Queue()
+    state = _DriveState(run_id)
+    driver = asyncio.create_task(
+        _drive_stream(runner, client, req, thread_id, run_id, out, state)
+    )
     try:
-        async for event in events:
-            if event.kind == "run_started":
-                current = event.run_id
-                async for chunk in _until_deadline(
-                    _without_end_frames(client.stream_run(thread_id, event.run_id)),
-                    deadline,
-                ):
-                    yield chunk
-                # At the deadline the runner sees it next and cancels the run.
-            elif event.kind == "approved" and event.decision:
-                # event.run_id is the resumed run; track it before yielding so
-                # a disconnect here cancels the run that is actually active.
-                current = event.run_id
-                yield _sse(
-                    "headless",
-                    {
-                        "type": "approved",
-                        "run_id": event.run_id,
-                        "actions": event.decision.action_count,
-                        "tools": list(event.decision.tools),
-                    },
-                )
-            elif event.kind == "finished" and event.result:
-                finished = True
-                yield _sse("headless", {"type": "finished", **event.result.as_dict()})
-    except LoopbackError as exc:
-        reason = "stream_error"
-        yield _sse("error", {"detail": f"Agent run failed: {exc.detail}"})
-    except httpx.HTTPError as exc:
-        # The loopback connection broke (e.g. ReadError) while the caller is
-        # still connected; a caller disconnect cancels this generator instead.
-        reason = "stream_error"
-        yield _sse("error", {"detail": f"Agent stream failed: {type(exc).__name__}"})
+        while (chunk := await out.get()) is not None:
+            yield chunk
     finally:
-        if finished:
+        if state.finished:
+            # The run ended on its own; the caller leaving before the last
+            # frame changes nothing.
+            await asyncio.gather(driver, return_exceptions=True)
             await client.aclose()
         else:
             # The caller is gone (or the stream broke) before the runner
             # finished: stop the run and say why, instead of leaving it
             # running or paused with no status. Runs as a task because a
             # disconnect cancels this generator.
-            _spawn(_abandon(events, client, thread_id, current, reason))
+            _spawn(_abandon(driver, client, thread_id, state, state.reason))
 
 
 async def _record_cleanup(
@@ -379,18 +437,42 @@ async def _record_cleanup(
     )
 
 
+async def _active_run(client: LoopbackClient, thread_id: str, run_id: str) -> str:
+    """Return the run to stop: ``run_id``, or our resume of it.
+
+    A disconnect can land while an approval's resume request is in flight:
+    the agent has started the resumed run but the stream still tracks the
+    paused one. Follow resume tags from ``run_id`` so the run that is
+    actually going gets cancelled.
+    """
+    latest = await client.latest_run(thread_id)
+    latest_id = str((latest or {}).get("run_id") or "")
+    if latest and latest_id != run_id and resumed_from(latest) == run_id:
+        logger.info(
+            "headless_abandon_follows_resume",
+            thread_id=thread_id,
+            run_id=run_id,
+            resumed_run_id=latest_id,
+        )
+        return latest_id
+    return run_id
+
+
 async def _abandon(
-    events: AsyncIterator[Any],
+    driver: asyncio.Task[None],
     client: LoopbackClient,
     thread_id: str,
-    run_id: str,
+    state: _DriveState,
     reason: str,
 ) -> None:
     """Cancel an unfinished sync run and record why it stopped."""
     try:
-        aclose = getattr(events, "aclose", None)
-        if aclose is not None:
-            await aclose()
+        driver.cancel()
+        await asyncio.gather(driver, return_exceptions=True)
+        if state.finished:
+            # The driver finished the run while we were stopping it.
+            return
+        run_id = await _active_run(client, thread_id, state.current)
         # Only say "cancelled" if the agent accepted the cancel; otherwise
         # the run may still be going, so say the cancel failed.
         cancelled = await client.cancel_run(thread_id, run_id)

@@ -34,7 +34,7 @@ class TestResumePoint:
 class TestRunAgentHeadless:
     @pytest.fixture(autouse=True)
     def _patch(self):
-        self.runner = MagicMock()
+        self.runner = MagicMock(thread_id="")
         self.runner.run = AsyncMock(
             return_value=RunResult("t1", "r1", "success", output="done", approvals=2)
         )
@@ -43,6 +43,7 @@ class TestRunAgentHeadless:
             workflow_run_id="wf-run",
             activity_id="3",
             heartbeat_details=[],
+            attempt=1,
         )
         self.auth = MagicMock(enabled=True, agent_headers=AsyncMock(return_value={}))
         with (
@@ -115,6 +116,31 @@ class TestRunAgentHeadless:
         # The first attempt's start time is carried forward unchanged.
         self.activity.heartbeat.assert_called_with("t1", "r4", 5, 1000.0)
 
+    async def test_retry_without_heartbeat_counts_from_first_schedule(self):
+        # The worker died before any heartbeat reached Temporal.
+        from datetime import UTC, datetime
+
+        self.info.attempt = 2
+        self.info.scheduled_time = datetime.fromtimestamp(1000.0, tz=UTC)
+        with patch("deep_agent.temporal.activities.time") as clock:
+            clock.time.return_value = 1120.0
+            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            self.runner_cls.call_args.kwargs["heartbeat"]("t1", "r1", 0)
+        assert self.runner.run.call_args.kwargs["resume_from"] is None
+        assert self._req().timeout_s == 180  # 120s of 300s already used
+        self.activity.heartbeat.assert_called_with("t1", "r1", 0, 1000.0)
+
+    async def test_old_heartbeat_on_retry_counts_from_first_schedule(self):
+        from datetime import UTC, datetime
+
+        self.info.attempt = 3
+        self.info.scheduled_time = datetime.fromtimestamp(1000.0, tz=UTC)
+        self.info.heartbeat_details = ["t1", "r3"]  # older worker: no start time
+        with patch("deep_agent.temporal.activities.time") as clock:
+            clock.time.return_value = 1050.0
+            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+        assert self._req().timeout_s == 250
+
     async def test_retry_after_timeout_gets_no_new_time(self):
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 2000.0
@@ -179,7 +205,7 @@ class TestRunAgentHeadless:
 class TestFailureCarriesThreadId:
     @pytest.fixture(autouse=True)
     def _patch(self):
-        self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[])
+        self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[], attempt=1)
         with (
             patch("deep_agent.temporal.activities.activity") as act,
             patch(
@@ -192,6 +218,7 @@ class TestFailureCarriesThreadId:
             act.info.return_value = self.info
             client_cls.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
             client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            runner_cls.return_value.thread_id = ""
             self.runner_cls = runner_cls
             yield
 
@@ -223,6 +250,28 @@ class TestFailureCarriesThreadId:
             await run_agent_headless(AgentCall(agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert exc.value.non_retryable
+
+    async def test_start_failure_carries_new_thread(self):
+        # The thread was created, then start_run was rejected: no heartbeat yet.
+        async def run(req, resume_from=None):
+            self.runner_cls.return_value.thread_id = "t-new"
+            raise LoopbackError(400, "bad run body")
+
+        self.runner_cls.return_value.run = run
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.details == ({"thread_id": "t-new"},)
+        assert exc.value.non_retryable
+
+    @pytest.mark.parametrize(
+        "error", [ValueError("not json"), KeyError("access_token")]
+    )
+    async def test_malformed_response_carries_thread_and_is_retryable(self, error):
+        self._runner_failing_after_heartbeat("t-live", error)
+        with pytest.raises(ApplicationError) as exc:
+            await run_agent_headless(AgentCall(agent="a", message="hi"))
+        assert exc.value.details == ({"thread_id": "t-live"},)
+        assert not exc.value.non_retryable
 
     async def test_error_details_fall_back_to_resume_point(self):
         self.info.heartbeat_details = ["t-prev", "r0"]

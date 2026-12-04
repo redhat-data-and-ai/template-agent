@@ -29,7 +29,13 @@ from deep_agent.temporal.models import (
 
 @activity.defn
 async def update_thread_status(update: StatusUpdateInput) -> None:
-    """PATCH thread metadata with workflow_status (success/failed)."""
+    """PATCH thread metadata with workflow_status (success/failed).
+
+    Transient failures (transport errors, 429, 5xx) raise a retryable
+    ApplicationError so the workflow's retry policy gets another go; the
+    workflow ignores the final failure. Other 4xx responses won't succeed
+    on retry, so they are logged and dropped.
+    """
     try:
         auth = get_auth_provider()
         headers = await auth.agent_headers()
@@ -43,27 +49,29 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
                 headers=headers,
                 json={"metadata": {"workflow_status": update.workflow_status}},
             )
-
-        if resp.status_code == 200:
-            activity.logger.info(
-                "Thread status updated",
-                extra={
-                    "thread_id": update.thread_id,
-                    "workflow_status": update.workflow_status,
-                },
-            )
-        else:
-            activity.logger.warning(
-                "Thread status update failed",
-                extra={
-                    "thread_id": update.thread_id,
-                    "status": resp.status_code,
-                },
-            )
     except Exception as exc:
         activity.logger.warning(
             "Thread status update error",
             extra={"thread_id": update.thread_id, "error": str(exc)},
+        )
+        raise ApplicationError(f"Thread status update error: {exc}") from exc
+
+    if 200 <= resp.status_code < 300:
+        activity.logger.info(
+            "Thread status updated",
+            extra={
+                "thread_id": update.thread_id,
+                "workflow_status": update.workflow_status,
+            },
+        )
+        return
+    activity.logger.warning(
+        "Thread status update failed",
+        extra={"thread_id": update.thread_id, "status": resp.status_code},
+    )
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise ApplicationError(
+            f"Thread status update failed with HTTP {resp.status_code}"
         )
 
 
@@ -154,17 +162,23 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     )
     previous = _resume_point(list(info.heartbeat_details or []))
     resume_from: ResumePoint | None = None
-    started_at = time.time()
+    first_started: float | None = None
     if previous:
         thread_id, run_id, approvals_used, first_started = previous
         resume_from = ResumePoint(thread_id, run_id, approvals_used)
-        if first_started is not None:
-            # A retry gets only the time left, not a fresh timeout. Past the
-            # deadline that is 0: the runner checks the run once and never
-            # approves again.
-            started_at = first_started
-            elapsed = time.time() - first_started
-            req.timeout_s = max(0, int(call.timeout - elapsed))
+    if first_started is None and info.attempt > 1:
+        # A retry whose heartbeat never reached Temporal (e.g. the worker
+        # died right after starting the run): count from when the activity
+        # was first scheduled, which every attempt shares.
+        first_started = info.scheduled_time.timestamp()
+    started_at = time.time()
+    if first_started is not None:
+        # A retry gets only the time left, not a fresh timeout. Past the
+        # deadline that is 0: the runner checks the run once and never
+        # approves again.
+        started_at = first_started
+        elapsed = time.time() - first_started
+        req.timeout_s = max(0, int(call.timeout - elapsed))
     # Last thread seen, so a failure can tell the workflow which thread to
     # mark failed (it only learns the thread_id from a returned response).
     seen = {"thread_id": resume_from.thread_id if resume_from else ""}
@@ -184,15 +198,17 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         except LoopbackError as exc:
             raise ApplicationError(
                 f"Agent call failed: {exc}",
-                {"thread_id": seen["thread_id"]},
+                {"thread_id": seen["thread_id"] or runner.thread_id},
                 non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
             ) from exc
-        except httpx.HTTPError as exc:
-            # Transport failure (e.g. connection reset): retryable, and still
-            # tells the workflow which thread to mark failed if retries run out.
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            # Transport failure (e.g. connection reset), or a malformed 2xx
+            # body (e.g. a token response without access_token): retryable,
+            # and still tells the workflow which thread to mark failed if
+            # retries run out.
             raise ApplicationError(
                 f"Agent call failed: {type(exc).__name__}: {exc}",
-                {"thread_id": seen["thread_id"]},
+                {"thread_id": seen["thread_id"] or runner.thread_id},
             ) from exc
 
     raw = result.as_dict()

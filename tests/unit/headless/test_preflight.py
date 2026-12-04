@@ -61,3 +61,5 @@ class TestEnforcement:
             identity.authorizer.authorize_schedule = AsyncMock(return_value=ALICE)
             await create_workflow(request, req)
         assert exc.value.status_code == 422
+        assert "jira" in exc.value.detail
+        assert "browser login" in exc.value.detail
