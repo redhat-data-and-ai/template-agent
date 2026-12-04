@@ -1,274 +1,16 @@
-"""Unit tests for direct-invoke activities (no GW/AE)."""
+"""Unit tests for update_thread_status calling the agent directly."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.temporal.activities import (
-    _build_agent_client_and_headers,
-    get_agent_result,
-    poll_agent_status,
-    submit_agent_invoke,
-    update_thread_status,
-)
-from deep_agent.temporal.models import (
-    AgentCall,
-    PollInput,
-    ResultInput,
-    StatusUpdateInput,
-)
-
-
-class TestBuildAgentClientAndHeaders:
-    @pytest.mark.asyncio
-    async def test_returns_client_and_headers(self):
-        mock_auth = AsyncMock()
-        mock_auth.agent_headers = AsyncMock(
-            return_value={"Authorization": "Bearer test-token"}
-        )
-        with patch(
-            "deep_agent.temporal.activities.get_auth_provider",
-            return_value=mock_auth,
-        ):
-            client, headers = await _build_agent_client_and_headers(30)
-
-        assert isinstance(client, httpx.AsyncClient)
-        assert headers["Authorization"] == "Bearer test-token"
-        assert headers["Content-Type"] == "application/json"
-        await client.aclose()
-
-
-class TestSubmitAgentInvoke:
-    @pytest.mark.asyncio
-    async def test_creates_thread_and_run(self):
-        mock_auth = AsyncMock()
-        mock_auth.agent_headers = AsyncMock(return_value={})
-
-        thread_resp = httpx.Response(
-            200,
-            json={"thread_id": "t-123"},
-            request=httpx.Request("POST", "http://localhost:5002/threads"),
-        )
-        run_resp = httpx.Response(
-            200,
-            json={"run_id": "r-456"},
-            request=httpx.Request("POST", "http://localhost:5002/threads/t-123/runs"),
-        )
-
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(side_effect=[thread_resp, run_resp])
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        call = AgentCall(agent="test", message="hello", workflow_name="wf-1")
-
-        with (
-            patch(
-                "deep_agent.temporal.activities.get_auth_provider",
-                return_value=mock_auth,
-            ),
-            patch(
-                "deep_agent.temporal.activities._build_agent_client_and_headers",
-                return_value=(mock_client, {"Content-Type": "application/json"}),
-            ),
-        ):
-            result = await submit_agent_invoke(call)
-
-        assert result.thread_id == "t-123"
-        assert result.run_id == "r-456"
-
-        # Verify POST arguments — thread creation has metadata
-        thread_call = mock_client.post.call_args_list[0]
-        thread_body = thread_call[1]["json"]
-        assert thread_body["metadata"]["workflow_name"] == "wf-1"
-        assert thread_body["metadata"]["source"] == "temporal_workflow"
-
-        # Verify run creation has assistant_id and input.messages
-        run_call = mock_client.post.call_args_list[1]
-        run_body = run_call[1]["json"]
-        assert run_body["assistant_id"] == "agent"
-        assert run_body["input"]["messages"][0]["content"] == "hello"
-        assert run_body["input"]["messages"][0]["role"] == "human"
-
-    @pytest.mark.asyncio
-    async def test_raises_on_missing_thread_id(self):
-        mock_auth = AsyncMock()
-        mock_auth.agent_headers = AsyncMock(return_value={})
-
-        thread_resp = httpx.Response(
-            200,
-            json={},
-            request=httpx.Request("POST", "http://localhost:5002/threads"),
-        )
-
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=thread_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        call = AgentCall(agent="test", message="hello")
-
-        with (
-            patch(
-                "deep_agent.temporal.activities.get_auth_provider",
-                return_value=mock_auth,
-            ),
-            patch(
-                "deep_agent.temporal.activities._build_agent_client_and_headers",
-                return_value=(mock_client, {"Content-Type": "application/json"}),
-            ),
-            pytest.raises(ApplicationError, match="Missing thread_id"),
-        ):
-            await submit_agent_invoke(call)
-
-
-class TestPollAgentStatus:
-    @pytest.mark.asyncio
-    async def test_returns_status(self):
-        resp = httpx.Response(
-            200,
-            json={"status": "success"},
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/runs/r"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        poll_input = PollInput(agent="test", thread_id="t", run_id="r")
-
-        with patch(
-            "deep_agent.temporal.activities._build_agent_client_and_headers",
-            return_value=(mock_client, {}),
-        ):
-            result = await poll_agent_status(poll_input)
-
-        assert result.status == "success"
-
-    @pytest.mark.asyncio
-    async def test_raises_on_non_200(self):
-        resp = httpx.Response(
-            500,
-            json={"error": "internal"},
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/runs/r"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        poll_input = PollInput(agent="test", thread_id="t", run_id="r")
-
-        with (
-            patch(
-                "deep_agent.temporal.activities._build_agent_client_and_headers",
-                return_value=(mock_client, {}),
-            ),
-            pytest.raises(ApplicationError, match="Poll failed"),
-        ):
-            await poll_agent_status(poll_input)
-
-    @pytest.mark.asyncio
-    async def test_401_is_non_retryable(self):
-        resp = httpx.Response(
-            401,
-            json={"error": "unauthorized"},
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/runs/r"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        poll_input = PollInput(agent="test", thread_id="t", run_id="r")
-
-        with patch(
-            "deep_agent.temporal.activities._build_agent_client_and_headers",
-            return_value=(mock_client, {}),
-        ):
-            with pytest.raises(ApplicationError) as exc:
-                await poll_agent_status(poll_input)
-            assert exc.value.non_retryable
-
-
-class TestGetAgentResult:
-    @pytest.mark.asyncio
-    async def test_extracts_ai_message(self):
-        resp = httpx.Response(
-            200,
-            json={
-                "values": {
-                    "messages": [
-                        {"type": "human", "content": "hi"},
-                        {"type": "ai", "content": "Hello! How can I help?"},
-                    ]
-                }
-            },
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        result_input = ResultInput(agent="test", thread_id="t")
-
-        with patch(
-            "deep_agent.temporal.activities._build_agent_client_and_headers",
-            return_value=(mock_client, {}),
-        ):
-            result = await get_agent_result(result_input)
-
-        assert result.output == "Hello! How can I help?"
-        assert result.error is None
-
-    @pytest.mark.asyncio
-    async def test_returns_error_on_non_200(self):
-        resp = httpx.Response(
-            404,
-            json={},
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        result_input = ResultInput(agent="test", thread_id="t")
-
-        with patch(
-            "deep_agent.temporal.activities._build_agent_client_and_headers",
-            return_value=(mock_client, {}),
-        ):
-            result = await get_agent_result(result_input)
-
-        assert "404" in (result.error or "")
-
-    @pytest.mark.asyncio
-    async def test_fallback_when_no_ai_messages(self):
-        resp = httpx.Response(
-            200,
-            json={"values": {"messages": [{"type": "human", "content": "hi"}]}},
-            request=httpx.Request("GET", "http://localhost:5002/threads/t/state"),
-        )
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-
-        result_input = ResultInput(agent="test", thread_id="t")
-
-        with patch(
-            "deep_agent.temporal.activities._build_agent_client_and_headers",
-            return_value=(mock_client, {}),
-        ):
-            result = await get_agent_result(result_input)
-
-        assert result.output == "Agent completed"
+from deep_agent.temporal.activities import update_thread_status
+from deep_agent.temporal.models import StatusUpdateInput
 
 
 class TestUpdateThreadStatus:
@@ -304,14 +46,75 @@ class TestUpdateThreadStatus:
         assert "success" in str(call_kwargs)
 
     @pytest.mark.asyncio
-    async def test_does_not_raise_on_error(self):
+    async def test_auth_error_is_retryable(self):
         mock_auth = AsyncMock()
         mock_auth.agent_headers = AsyncMock(side_effect=Exception("auth failed"))
 
         update = StatusUpdateInput(thread_id="t-1", workflow_status="failed")
 
-        with patch(
-            "deep_agent.temporal.activities.get_auth_provider",
-            return_value=mock_auth,
+        with (
+            patch(
+                "deep_agent.temporal.activities.get_auth_provider",
+                return_value=mock_auth,
+            ),
+            pytest.raises(ApplicationError) as err,
         ):
             await update_thread_status(update)
+        assert not err.value.non_retryable
+
+    @pytest.mark.asyncio
+    async def test_transport_error_is_retryable(self):
+        mock_client = _client(side_effect=httpx.ConnectError("refused"))
+        with _patched(mock_client), pytest.raises(ApplicationError) as err:
+            await update_thread_status(_update())
+        assert not err.value.non_retryable
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    async def test_transient_status_is_retryable(self, status):
+        with _patched(_client(_resp(status))), pytest.raises(ApplicationError) as err:
+            await update_thread_status(_update())
+        assert not err.value.non_retryable
+        assert str(status) in str(err.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 403, 404])
+    async def test_client_error_is_dropped(self, status):
+        mock_client = _client(_resp(status))
+        with _patched(mock_client):
+            await update_thread_status(_update())
+        mock_client.patch.assert_awaited_once()
+
+
+def _update() -> StatusUpdateInput:
+    return StatusUpdateInput(thread_id="t-1", workflow_status="success")
+
+
+def _resp(status: int) -> httpx.Response:
+    return httpx.Response(
+        status,
+        json={},
+        request=httpx.Request("PATCH", "http://localhost:5002/threads/t-1"),
+    )
+
+
+def _client(resp=None, side_effect=None) -> AsyncMock:
+    mock_client = AsyncMock()
+    mock_client.patch = AsyncMock(return_value=resp, side_effect=side_effect)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    return mock_client
+
+
+@contextmanager
+def _patched(mock_client):
+    mock_auth = AsyncMock()
+    mock_auth.agent_headers = AsyncMock(return_value={})
+    with (
+        patch(
+            "deep_agent.temporal.activities.get_auth_provider",
+            return_value=mock_auth,
+        ),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        yield

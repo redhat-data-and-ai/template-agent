@@ -6,9 +6,7 @@ import pytest
 
 from deep_agent.temporal.models import (
     ApprovalDecision,
-    PollResult,
     StepResponse,
-    SubmitResult,
 )
 from deep_agent.temporal.workflow import BlueprintWorkflow
 
@@ -72,217 +70,255 @@ class TestBlueprintWorkflowQuery:
         assert wf.status().current_step == "running"
 
 
-def _mock_split_activities(
-    submit_result=None,
-    poll_result=None,
-    get_result=None,
-):
-    """Build a side_effect for workflow.execute_activity that handles split activities."""
-    from deep_agent.temporal.activities import (
-        get_agent_result,
-        poll_agent_status,
-        submit_agent_invoke,
-        update_thread_status,
-    )
-
-    submit = submit_result or SubmitResult(thread_id="t1", run_id="r1")
-    poll = poll_result or PollResult(status="success")
-    get_resp = get_result or StepResponse(step_id="agent", output="AI response")
-
-    async def side_effect(activity_fn, arg, **kwargs):
-        if activity_fn is submit_agent_invoke:
-            return submit
-        if activity_fn is poll_agent_status:
-            return poll
-        if activity_fn is get_agent_result:
-            return get_resp
-        if activity_fn is update_thread_status:
-            return None
-        return StepResponse(step_id="unknown", output="unknown")
-
-    return side_effect
-
-
 class TestBlueprintWorkflowRun:
+    """Each agent step runs as one heartbeating run_agent_headless activity."""
+
     @pytest.fixture(autouse=True)
     def _patch_workflow(self):
+        from deep_agent.temporal.activities import (
+            run_agent_headless,
+            update_thread_status,
+        )
+
+        self.calls: list[tuple[object, object, dict]] = []
+        self.step_response = StepResponse(
+            step_id="agent", output="AI response", raw={"thread_id": "t1"}
+        )
+
+        async def side_effect(activity_fn, arg, **kwargs):
+            self.calls.append((activity_fn, arg, kwargs))
+            if activity_fn is run_agent_headless:
+                return self.step_response
+            if activity_fn is update_thread_status:
+                return None
+            raise AssertionError(f"unexpected activity {activity_fn}")
+
         with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
             mock_wf.defn = lambda cls: cls
             mock_wf.run = lambda fn: fn
             mock_wf.signal = lambda fn: fn
             mock_wf.query = lambda fn: fn
-            mock_wf.sleep = AsyncMock()
-            mock_wf.execute_activity = AsyncMock(side_effect=_mock_split_activities())
-            self._mock_wf = mock_wf
+            mock_wf.execute_activity = AsyncMock(side_effect=side_effect)
+            self._run_activity = run_agent_headless
+            self._status_activity = update_thread_status
             yield
 
-    async def test_simple_prompt(self):
+    async def test_success_uses_single_activity_and_marks_success(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "test-wf", "prompt": "hello"}
+        result = await wf.run({"name": "wf", "prompt": "hello", "timeout_minutes": 2})
 
-        result = await wf.run(blueprint)
-
-        assert result.workflow_name == "test-wf"
         assert result.current_step == "completed"
         assert result.step_outputs["invoke"] == "AI response"
-        assert "invoke" in result.steps_completed
+        run_calls = [c for c in self.calls if c[0] is self._run_activity]
+        assert len(run_calls) == 1
+        _fn, call, kwargs = run_calls[0]
+        assert call.timeout == 120
+        assert kwargs["heartbeat_timeout"].total_seconds() == 60
+        assert kwargs["start_to_close_timeout"].total_seconds() == 240
+        status_calls = [c for c in self.calls if c[0] is self._status_activity]
+        assert [(c[1].thread_id, c[1].workflow_status) for c in status_calls] == [
+            ("t1", "success")
+        ]
 
-    async def test_simple_prompt_error(self):
-        wf = BlueprintWorkflow()
-        blueprint = {"name": "fail-wf", "prompt": "hello"}
-
-        self._mock_wf.execute_activity = AsyncMock(
-            side_effect=_mock_split_activities(
-                poll_result=PollResult(
-                    status="error",
-                    run_data={"error_message": "LLM error"},
-                ),
-            )
+    async def test_stop_reason_fails_workflow_and_marks_failed(self):
+        self.step_response = StepResponse(
+            step_id="agent",
+            output="",
+            error="Stopped (mcp_auth_required): connect it first",
+            raw={"thread_id": "t1"},
         )
-
-        result = await wf.run(blueprint)
+        wf = BlueprintWorkflow()
+        result = await wf.run({"name": "wf", "prompt": "hello"})
 
         assert result.current_step == "failed"
-        assert result.error == "LLM error"
+        assert "mcp_auth_required" in result.error
+        status_calls = [c for c in self.calls if c[0] is self._status_activity]
+        assert [(c[1].thread_id, c[1].workflow_status) for c in status_calls] == [
+            ("t1", "failed")
+        ]
 
-    async def test_multi_step(self):
+    async def test_blueprint_approve_policy_reaches_activity(self):
         wf = BlueprintWorkflow()
-        blueprint = {
-            "name": "multi",
-            "steps": [
-                {"id": "step1", "type": "agent", "prompt": "hello"},
-                {"id": "step2", "type": "agent", "prompt": "world"},
-            ],
-        }
+        await wf.run(
+            {
+                "name": "wf",
+                "prompt": "hello",
+                "approve_policy": {"mode": "allowlist", "tools": ["search"]},
+                "max_approvals": 7,
+            }
+        )
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.approve_policy == {"mode": "allowlist", "tools": ["search"]}
+        assert call.max_approvals == 7
 
-        result = await wf.run(blueprint)
+    async def test_step_level_policy_overrides_blueprint(self):
+        wf = BlueprintWorkflow()
+        await wf.run(
+            {
+                "name": "wf",
+                "approve_policy": {"mode": "all"},
+                "steps": [
+                    {
+                        "id": "s1",
+                        "type": "agent",
+                        "prompt": "go",
+                        "approve_policy": {"mode": "none"},
+                    }
+                ],
+            }
+        )
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.approve_policy == {"mode": "none"}
 
+    async def test_multi_step_runs_each_step(self):
+        wf = BlueprintWorkflow()
+        result = await wf.run(
+            {
+                "name": "multi",
+                "steps": [
+                    {"id": "step1", "type": "agent", "prompt": "hello"},
+                    {"id": "step2", "type": "agent", "prompt": "{prev.output}!"},
+                ],
+            }
+        )
         assert result.current_step == "completed"
-        assert len(result.steps_completed) == 2
+        assert result.steps_completed == ["step1", "step2"]
+        calls = [c[1] for c in self.calls if c[0] is self._run_activity]
+        assert [c.message for c in calls] == ["hello", "AI response!"]
 
     async def test_multi_step_error_stops(self):
-        wf = BlueprintWorkflow()
-        blueprint = {
-            "name": "multi-fail",
-            "steps": [
-                {"id": "step1", "type": "agent", "prompt": "hello"},
-                {"id": "step2", "type": "agent", "prompt": "world"},
-            ],
-        }
-
-        self._mock_wf.execute_activity = AsyncMock(
-            side_effect=_mock_split_activities(
-                poll_result=PollResult(
-                    status="failed",
-                    run_data={"error_message": "boom"},
-                ),
-            )
+        self.step_response = StepResponse(
+            step_id="agent", output="", error="boom", raw={"thread_id": "t1"}
         )
-
-        result = await wf.run(blueprint)
-
-        assert result.current_step == "failed"
-        assert len(result.steps_completed) == 0
-        assert result.error == "boom"
-
-    async def test_timeout_minutes_from_blueprint(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "custom-timeout", "prompt": "hi", "timeout_minutes": 10}
-
-        calls: list = []
-
-        original = _mock_split_activities()
-
-        async def capture(activity_fn, arg, **kwargs):
-            calls.append((activity_fn, arg, kwargs))
-            return await original(activity_fn, arg, **kwargs)
-
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            side_effect=capture,
-        ):
-            result = await wf.run(blueprint)
-
-        assert result.current_step == "completed"
-        from deep_agent.temporal.activities import submit_agent_invoke
-
-        submit_calls = [c for c in calls if c[0] is submit_agent_invoke]
-        assert submit_calls
-        agent_call = submit_calls[0][1]
-        assert agent_call.timeout == 600
+        result = await wf.run(
+            {
+                "name": "multi-fail",
+                "steps": [
+                    {"id": "step1", "type": "agent", "prompt": "hello"},
+                    {"id": "step2", "type": "agent", "prompt": "world"},
+                ],
+            }
+        )
+        assert result.current_step == "failed"
+        assert result.steps_completed == []
+        assert result.error == "boom"
+        assert len([c for c in self.calls if c[0] is self._run_activity]) == 1
 
     async def test_retries_bounded_to_one(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "zero-retry", "prompt": "hi", "retries": 0}
-
-        calls: list = []
-
-        original = _mock_split_activities()
-
-        async def capture(activity_fn, arg, **kwargs):
-            calls.append((activity_fn, arg, kwargs))
-            return await original(activity_fn, arg, **kwargs)
-
-        with patch(
-            "deep_agent.temporal.workflow.workflow.execute_activity",
-            new_callable=AsyncMock,
-            side_effect=capture,
-        ):
-            result = await wf.run(blueprint)
-
-        assert result.current_step == "completed"
-        from deep_agent.temporal.activities import submit_agent_invoke
-
-        submit_calls = [c for c in calls if c[0] is submit_agent_invoke]
-        assert submit_calls
-        retry_policy = submit_calls[0][2].get("retry_policy")
-        assert retry_policy is not None
-        assert retry_policy.maximum_attempts == 1
-        assert retry_policy.maximum_attempts == 1
+        await wf.run({"name": "zero-retry", "prompt": "hi", "retries": 0})
+        kwargs = next(c[2] for c in self.calls if c[0] is self._run_activity)
+        assert kwargs["retry_policy"].maximum_attempts == 1
 
     async def test_no_steps_no_prompt(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "empty"}
-
-        result = await wf.run(blueprint)
-
+        result = await wf.run({"name": "empty"})
         assert result.current_step == "completed"
         assert result.steps_completed == []
+        assert self.calls == []
 
-    async def test_poll_timeout(self):
-        wf = BlueprintWorkflow()
-        blueprint = {"name": "timeout-wf", "prompt": "hi", "timeout_minutes": 1}
 
-        self._mock_wf.execute_activity = AsyncMock(
-            side_effect=_mock_split_activities(
-                poll_result=PollResult(status="running"),
-            )
+class TestHeadlessActivityFailure:
+    """A raised headless activity must still mark its thread failed."""
+
+    @pytest.fixture(autouse=True)
+    def _patch_workflow(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.activities import (
+            run_agent_headless,
+            update_thread_status,
         )
 
-        result = await wf.run(blueprint)
+        self.status_calls: list = []
 
-        assert result.current_step == "failed"
-        assert "timed out" in result.error
+        class WrappedActivityError(Exception):
+            """Stands in for temporalio's ActivityError (cause = app error)."""
 
-    async def test_update_status_called_on_success(self):
-        wf = BlueprintWorkflow()
-        blueprint = {"name": "status-wf", "prompt": "hi"}
+            def __init__(self, cause):
+                super().__init__("activity failed")
+                self.cause = cause
 
-        calls = []
-        original_side_effect = _mock_split_activities()
-
-        async def tracking_side_effect(activity_fn, arg, **kwargs):
-            from deep_agent.temporal.activities import update_thread_status
-
+        async def side_effect(activity_fn, arg, **kwargs):
+            if activity_fn is run_agent_headless:
+                raise WrappedActivityError(
+                    ApplicationError(
+                        "Agent call failed: HTTP 403",
+                        {"thread_id": "t-failed"},
+                        non_retryable=True,
+                    )
+                )
             if activity_fn is update_thread_status:
-                calls.append(arg.workflow_status)
+                self.status_calls.append((arg.thread_id, arg.workflow_status))
                 return None
-            return await original_side_effect(activity_fn, arg, **kwargs)
+            raise AssertionError(activity_fn)
 
-        self._mock_wf.execute_activity = AsyncMock(side_effect=tracking_side_effect)
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.defn = lambda cls: cls
+            mock_wf.run = lambda fn: fn
+            mock_wf.signal = lambda fn: fn
+            mock_wf.query = lambda fn: fn
+            mock_wf.execute_activity = AsyncMock(side_effect=side_effect)
+            yield
 
-        result = await wf.run(blueprint)
+    async def test_thread_marked_failed_from_error_details(self):
+        result = await BlueprintWorkflow().run({"name": "wf", "prompt": "hi"})
+        assert result.current_step == "failed"
+        assert self.status_calls == [("t-failed", "failed")]
 
-        assert result.current_step == "completed"
-        assert "success" in calls
+
+class TestThreadIdFromFailure:
+    def test_walks_cause_chain(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        inner = ApplicationError("x", {"thread_id": "t1"})
+        outer = Exception("wrapped")
+        outer.cause = inner  # type: ignore[attr-defined]
+        assert _thread_id_from_failure(outer) == "t1"
+
+    def test_uses_dunder_cause_and_handles_missing(self):
+        from temporalio.exceptions import ApplicationError
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        try:
+            try:
+                raise ApplicationError("x", {"thread_id": "t2"})
+            except ApplicationError as app:
+                raise RuntimeError("outer") from app
+        except RuntimeError as exc:
+            assert _thread_id_from_failure(exc) == "t2"
+        assert _thread_id_from_failure(RuntimeError("plain")) == ""
+        assert _thread_id_from_failure(ApplicationError("x", "not-a-dict")) == ""
+
+    def test_reads_last_heartbeat_from_timeout(self):
+        from temporalio.exceptions import TimeoutError as TemporalTimeout
+        from temporalio.exceptions import TimeoutType
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        timeout = TemporalTimeout(
+            "heartbeat timeout",
+            type=TimeoutType.HEARTBEAT,
+            last_heartbeat_details=["t-hb", "r1", 2, 1000.0],
+        )
+        outer = Exception("activity failed")
+        outer.cause = timeout  # type: ignore[attr-defined]
+        assert _thread_id_from_failure(outer) == "t-hb"
+
+    def test_timeout_without_heartbeat_has_no_thread(self):
+        from temporalio.exceptions import TimeoutError as TemporalTimeout
+        from temporalio.exceptions import TimeoutType
+
+        from deep_agent.temporal.workflow import _thread_id_from_failure
+
+        for beat in ([], ["", "r1"], [7, "r1"]):
+            timeout = TemporalTimeout(
+                "start-to-close",
+                type=TimeoutType.START_TO_CLOSE,
+                last_heartbeat_details=beat,
+            )
+            assert _thread_id_from_failure(timeout) == ""

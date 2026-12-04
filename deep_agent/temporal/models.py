@@ -15,6 +15,10 @@ class AgentCall(BaseModel):
     timeout: int = 300
     service_account: str = ""
     workflow_name: str = ""
+    # Optional per-workflow auto-approve narrowing ({"mode", "tools"}); it can
+    # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
+    approve_policy: dict | None = None
+    max_approvals: int | None = None
 
 
 class StepResponse(BaseModel):
@@ -25,40 +29,6 @@ class StepResponse(BaseModel):
     output: str = ""
     raw: dict | None = None
     error: str | None = None
-
-
-class SubmitResult(BaseModel):
-    """Result from submitting an agent invoke."""
-
-    thread_id: str
-    run_id: str
-    invoke_data: dict | None = None
-
-
-class PollInput(BaseModel):
-    """Input for polling agent run status."""
-
-    agent: str = ""
-    org: str = ""
-    environment: str = ""
-    thread_id: str
-    run_id: str
-
-
-class PollResult(BaseModel):
-    """Result from polling agent run status."""
-
-    status: str
-    run_data: dict | None = None
-
-
-class ResultInput(BaseModel):
-    """Input for getting agent result."""
-
-    agent: str = ""
-    org: str = ""
-    environment: str = ""
-    thread_id: str
 
 
 class StatusUpdateInput(BaseModel):

@@ -14,9 +14,7 @@ import structlog
 from temporalio.worker import Worker
 
 from deep_agent.temporal.activities import (
-    get_agent_result,
-    poll_agent_status,
-    submit_agent_invoke,
+    run_agent_headless,
     update_thread_status,
 )
 from deep_agent.temporal.client import get_temporal_client
@@ -32,6 +30,7 @@ _worker_task: asyncio.Task | None = None
 _MAX_RETRIES = 10
 _INITIAL_BACKOFF_S = 5
 _TOKEN_REFRESH_INTERVAL_S = 240
+_TOKEN_REFRESH_RETRY_S = 15
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 30
 
 
@@ -57,9 +56,7 @@ async def _run_worker() -> None:
                 task_queue=task_queue,
                 workflows=[BlueprintWorkflow],
                 activities=[
-                    submit_agent_invoke,
-                    poll_agent_status,
-                    get_agent_result,
+                    run_agent_headless,
                     update_thread_status,
                 ],
                 graceful_shutdown_timeout=timedelta(
@@ -75,9 +72,18 @@ async def _run_worker() -> None:
             async with worker:
                 attempt = 0
                 backoff = _INITIAL_BACKOFF_S
+                delay = _TOKEN_REFRESH_INTERVAL_S
                 while True:
-                    await asyncio.sleep(_TOKEN_REFRESH_INTERVAL_S)
-                    await get_temporal_client()
+                    await asyncio.sleep(delay)
+                    # A brief Keycloak/network failure must not stop the
+                    # running Worker. Retry soon: the current token may
+                    # expire before the next regular tick.
+                    try:
+                        await get_temporal_client()
+                        delay = _TOKEN_REFRESH_INTERVAL_S
+                    except Exception:
+                        logger.warning("temporal_token_refresh_failed", exc_info=True)
+                        delay = _TOKEN_REFRESH_RETRY_S
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
             return
