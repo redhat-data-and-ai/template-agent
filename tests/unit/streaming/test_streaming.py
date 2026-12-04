@@ -91,6 +91,18 @@ class TestMessageDeduplicator:
         # Still not seen because no ID to track
         assert not deduplicator.is_seen(msg_no_id)
 
+    def test_auto_generated_lc_id_is_not_stable(self, deduplicator):
+        """langchain-core's random ``lc_<uuid4>`` default id is ignored."""
+        msg = AIMessage(content="x", id="lc_30702d87-7ad8-4515-8512-1f8a946d0825")
+        deduplicator.mark_seen(msg)
+        assert not deduplicator.is_seen(msg)
+
+    @pytest.mark.parametrize("msg_id", ["lc_run--abc123", "chatcmpl-123", "msg_1"])
+    def test_provider_and_run_ids_are_tracked(self, deduplicator, msg_id):
+        msg = AIMessage(content="x", id=msg_id)
+        deduplicator.mark_seen(msg)
+        assert deduplicator.is_seen(msg)
+
     def test_reset_clears_seen_messages(self, deduplicator):
         """Test that reset clears all seen message IDs."""
         msg = AIMessage(content="Hello", id="msg_1")

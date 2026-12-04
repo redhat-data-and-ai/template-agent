@@ -42,8 +42,8 @@ class IdentitySettings:
         from deep_agent.src.settings import settings as app
 
         namespace = AgentNamespace(
-            agent=app.DEPLOYED_AGENT_NAME or DEFAULT_AGENT_NAME,
-            org=app.DEPLOYED_AGENT_ORG.strip(),
+            agent=app.DEPLOYED_AGENT_NAME.strip() or DEFAULT_AGENT_NAME,
+            org=app.DEPLOYED_AGENT_ORG,
         )
         backend = app.SCHEDULE_VAULT_BACKEND.strip().lower()
         if backend not in (VAULT_BACKEND_LOCAL, VAULT_BACKEND_HASHICORP):

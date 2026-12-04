@@ -21,6 +21,8 @@ from deep_agent.temporal.activities import (
 )
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity.errors import SchedulingDisabled
+from deep_agent.temporal.tools.workflow_tools import agent_task_queue
 from deep_agent.temporal.workflow import BlueprintWorkflow
 
 logger = structlog.get_logger()
@@ -34,7 +36,16 @@ _GRACEFUL_SHUTDOWN_TIMEOUT_S = 30
 
 
 async def _run_worker() -> None:
-    """Worker main loop — retries connection then polls for tasks."""
+    """Worker main loop — retries connection then polls for tasks.
+
+    Polls only this agent's task queue, so it never runs another agent's or
+    org's schedules.
+    """
+    try:
+        task_queue = agent_task_queue()
+    except SchedulingDisabled as exc:
+        logger.error("temporal_worker_disabled", reason=str(exc))
+        return
     backoff = _INITIAL_BACKOFF_S
     attempt = 0
     while True:
@@ -43,7 +54,7 @@ async def _run_worker() -> None:
             client = await get_temporal_client()
             worker = Worker(
                 client,
-                task_queue=temporal_config.task_queue,
+                task_queue=task_queue,
                 workflows=[BlueprintWorkflow],
                 activities=[
                     submit_agent_invoke,
@@ -57,7 +68,7 @@ async def _run_worker() -> None:
             )
             logger.info(
                 "temporal_worker_started",
-                task_queue=temporal_config.task_queue,
+                task_queue=task_queue,
                 namespace=temporal_config.namespace,
                 host=temporal_config.host,
             )

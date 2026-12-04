@@ -5,7 +5,17 @@ LangGraph replays from checkpoints. It tracks message IDs and filters out
 messages that have already been seen in the current stream.
 """
 
+import re
+
 from langchain_core.messages import BaseMessage, ToolMessage
+
+# langchain-core >= 1.9 gives every new message a random ``lc_<uuid4>`` id.
+# It is not stable (two copies of one message get different ids), so treat it
+# like no id, as langchain-core's own ``__eq__`` does. Provider ids and
+# ``lc_run-...`` ids are stable and still used.
+_AUTO_ID_RE = re.compile(
+    r"^lc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 
 
 def extract_message_id(msg: BaseMessage) -> str | None:
@@ -18,7 +28,7 @@ def extract_message_id(msg: BaseMessage) -> str | None:
         A stable ID string, or None if no stable ID exists.
     """
     msg_id: str | None
-    if isinstance(msg.id, str):
+    if isinstance(msg.id, str) and not _AUTO_ID_RE.match(msg.id):
         msg_id = msg.id
     elif isinstance(msg, ToolMessage):
         # ToolMessages may not have .id set; use tool_call_id as fallback

@@ -12,10 +12,19 @@ from deep_agent.temporal.identity.constants import NO_ORG_DIR
 
 @dataclass(frozen=True)
 class AgentNamespace:
-    """The agent this pod serves. ``org`` is optional."""
+    """The agent this pod serves. ``org`` is optional.
+
+    Both are stored trimmed and lowercase, so the vault path, schedule IDs,
+    schedule memo and task queue all match however the deployment spells them.
+    """
 
     agent: str
     org: str = ""
+
+    def __post_init__(self) -> None:
+        """Normalize to trimmed lowercase."""
+        object.__setattr__(self, "agent", self.agent.strip().lower())
+        object.__setattr__(self, "org", self.org.strip().lower())
 
     @property
     def path_parts(self) -> tuple[str, ...]:
@@ -24,8 +33,8 @@ class AgentNamespace:
 
     @property
     def storage_parts(self) -> tuple[str, str]:
-        """Lowercase ``(org, agent)`` for storage paths; ``_`` stands in for no org."""
-        return (self.org.lower() or NO_ORG_DIR, self.agent.lower())
+        """``(org, agent)`` for storage paths; ``_`` stands in for no org."""
+        return (self.org or NO_ORG_DIR, self.agent)
 
 
 @dataclass(frozen=True)

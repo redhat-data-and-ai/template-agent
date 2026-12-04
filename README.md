@@ -201,7 +201,7 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `OPA_POLL_INTERVAL` | `2` | Seconds between policy hot-reload polls |
 | `TEMPORAL_HOST` | — | Temporal gRPC address; workflows are off when unset. Set for you by `make local/container TEMPORAL=on` ([details](#local-temporal-optional)) |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
-| `TEMPORAL_TASK_QUEUE` | `durable-workflows` | Task queue the in-process worker polls |
+| `TEMPORAL_TASK_QUEUE` | `durable-workflows` | Base task queue name. The worker polls `<base>:<org>:<agent>`, so it only runs its own agent's schedules |
 | `TEMPORAL_TLS` | `false` | TLS for the Temporal gRPC connection |
 | `TEMPORAL_SERVER_CLIENT_ID` / `_SECRET` | — | JWT client for a secured Temporal server (unset locally) |
 | `TEMPORAL_AUTH_*` | — | Worker service account for outbound calls to the agent (not `SSO_*`); see `.env.example` |

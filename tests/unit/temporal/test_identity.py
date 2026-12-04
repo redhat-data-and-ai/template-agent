@@ -1304,6 +1304,11 @@ class TestStorageNamespace:
         )
         assert AgentNamespace("sales-agent").storage_parts == ("_", "sales-agent")
 
+    def test_namespace_is_trimmed_lowercase(self):
+        namespace = AgentNamespace(" Sales-Agent ", " ACME ")
+        assert (namespace.agent, namespace.org) == ("sales-agent", "acme")
+        assert namespace == AgentNamespace("sales-agent", "acme")
+
     def test_no_org_and_org_agent_never_overlap(self, tmp_path):
         LocalVault.initialize(tmp_path, VAULT_TOKEN)
         solo = LocalVault(tmp_path, VAULT_TOKEN, AgentNamespace(agent="acme"))
