@@ -129,15 +129,61 @@ class TestSendWorkflowNotification:
         html_part = body[html_start:] if html_start > 0 else ""
         assert "<script>" not in html_part
 
-    def test_email_disabled_skips(self) -> None:
-        """Return False when email_enabled is False, even with env configured."""
+    def test_no_smtp_host_skips(self) -> None:
+        """Return False when SMTP_HOST is not configured."""
+        result = send_workflow_notification(workflow_name="test", status="success")
+        assert result is False
+
+    @patch("deep_agent.temporal.notifications.smtplib.SMTP")
+    def test_output_preview_in_body(self, mock_smtp_cls: MagicMock) -> None:
+        """Output preview appears in the email body."""
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+        mock_smtp_cls.return_value = mock_smtp
+
         with patch.dict("os.environ", _SMTP_ENV, clear=False):
+            send_workflow_notification(
+                workflow_name="test",
+                status="success",
+                output_preview="Here is the analysis result",
+            )
+        args = mock_smtp.sendmail.call_args[0]
+        assert "Here is the analysis result" in args[2]
+
+    @patch("deep_agent.temporal.notifications.smtplib.SMTP")
+    def test_starttls_on_port_587(self, mock_smtp_cls: MagicMock) -> None:
+        """Use STARTTLS for non-465 TLS ports."""
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+        mock_smtp_cls.return_value = mock_smtp
+
+        env = {**_SMTP_ENV, "SMTP_PORT": "587", "SMTP_USE_TLS": "true"}
+        with patch.dict("os.environ", env, clear=False):
             result = send_workflow_notification(workflow_name="test", status="success")
-        # email_enabled defaults to True, so this should send (but no SMTP mock → fails)
-        # Test the explicit False case:
-        assert (
-            send_workflow_notification(workflow_name="test", status="success") is False
-        )  # No SMTP env → skips
+        assert result is True
+        mock_smtp.starttls.assert_called_once()
+
+    @patch("deep_agent.temporal.notifications.smtplib.SMTP")
+    def test_login_with_credentials(self, mock_smtp_cls: MagicMock) -> None:
+        """Login is called when SMTP_USER and SMTP_PASSWORD are set."""
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+        mock_smtp_cls.return_value = mock_smtp
+
+        env = {**_SMTP_ENV, "SMTP_USER": "user@example.com", "SMTP_PASSWORD": "pass123"}
+        with patch.dict("os.environ", env, clear=False):
+            send_workflow_notification(workflow_name="test", status="success")
+        mock_smtp.login.assert_called_once_with("user@example.com", "pass123")
+
+    def test_empty_recipients_after_split(self) -> None:
+        """Skip when recipients string is only commas/spaces."""
+        env = {**_SMTP_ENV, "SMTP_TO": " , , "}
+        with patch.dict("os.environ", env, clear=False):
+            result = send_workflow_notification(workflow_name="test", status="success")
+        assert result is False
 
     @patch("deep_agent.temporal.notifications.smtplib.SMTP")
     def test_thread_id_and_run_id_in_body(self, mock_smtp_cls: MagicMock) -> None:
