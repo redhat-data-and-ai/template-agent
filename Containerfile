@@ -67,6 +67,7 @@ ENV ENV_MODE=PRODUCTION
 ENV LOG_EXCLUDE_PATHS=/health,/live,/ready
 
 EXPOSE 5002
+EXPOSE 5003
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/.venv/bin/python", "-m", "deep_agent.aegra.entrypoint"]
