@@ -128,9 +128,12 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
         )
         _raise_for_status(resp, "Thread create")
 
-        # On retry, reuse the run already started on this thread.
+        # On retry, reuse the run already started on this thread. If the list
+        # fails, stop here (Temporal retries) rather than assume there is no
+        # run: a lost creation response would otherwise submit the prompt twice.
         existing = await client.get(f"/threads/{thread_id}/runs")
-        runs = existing.json() if existing.is_success else []
+        _raise_for_status(existing, "Run list")
+        runs = existing.json()
         if runs:
             run_id = runs[0]["run_id"]
         else:

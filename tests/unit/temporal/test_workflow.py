@@ -172,6 +172,30 @@ class TestBlueprintWorkflowRun:
         assert result.current_step == "completed"
         assert len(result.steps_completed) == 2
 
+    async def test_unnamed_steps_get_distinct_ids(self):
+        """Two steps without id must not share a thread (and so a run)."""
+        from deep_agent.temporal.activities import submit_agent_invoke
+
+        wf = BlueprintWorkflow()
+        blueprint = {
+            **AUTH,
+            "name": "unnamed",
+            "steps": [
+                {"type": "agent", "prompt": "first"},
+                {"type": "agent", "prompt": "second"},
+            ],
+        }
+
+        result = await wf.run(blueprint)
+
+        submits = [
+            c.args[1]
+            for c in self._mock_wf.execute_activity.await_args_list
+            if c.args[0] is submit_agent_invoke
+        ]
+        assert [c.step_id for c in submits] == ["agent-0", "agent-1"]
+        assert result.steps_completed == ["agent-0", "agent-1"]
+
     async def test_multi_step_error_stops(self):
         wf = BlueprintWorkflow()
         blueprint = {

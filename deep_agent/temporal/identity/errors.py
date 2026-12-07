@@ -104,13 +104,23 @@ class SALoginFailed(IdentityError):
 
 
 class SSOUnavailable(SALoginFailed):
-    """SSO could not be reached or failed on its side (network error, 5xx).
+    """SSO unreachable, failing or throttling us (network error, 5xx, 429).
 
     Temporary: the run is retried and the schedule is not paused.
     """
 
     status_code = HTTPStatus.SERVICE_UNAVAILABLE
     default_message = "SSO is unavailable"
+
+
+class ServiceAccountChanged(IdentityError):
+    """The SA was updated or removed while a login was in flight.
+
+    Temporary: the run is retried and reads the current vault entry.
+    """
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    default_message = "Service account changed during login; retrying"
 
 
 class CredentialDecryptionFailed(IdentityError):

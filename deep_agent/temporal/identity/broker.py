@@ -28,6 +28,7 @@ from deep_agent.temporal.identity.entities import (
 from deep_agent.temporal.identity.errors import (
     RateLimited,
     SALoginFailed,
+    ServiceAccountChanged,
     ServiceAccountExists,
     ServiceAccountForbidden,
     SSOUnavailable,
@@ -185,10 +186,12 @@ class CredentialBroker:
             if bundle is None:
                 bundle, fingerprint = await self._fresh_login(owner, sa_name, record)
             # Removed or rotated locally while we awaited? Don't cache a stale
-            # token. (No await between this check and the cache write.)
+            # token. (No await between this check and the cache write.) This is
+            # temporary: the retry reads the current vault entry, and fails
+            # permanently there only if the SA was really removed.
             if self._generation[key] != generation:
                 self._cache.pop(key, None)
-                raise SALoginFailed("Service account changed; try again")
+                raise ServiceAccountChanged()
             self._cache[key] = bundle
             self._fingerprints[key] = fingerprint
             return bundle

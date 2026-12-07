@@ -12,6 +12,7 @@ plain text. Plain HTTP works only when the issuer itself is HTTP (local dev).
 
 from __future__ import annotations
 
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -120,7 +121,8 @@ class SSOClient:
         except httpx.HTTPStatusError as exc:
             # Never include the body: it may echo the password.
             code = exc.response.status_code
-            if code >= 500:
+            if code >= 500 or code == HTTPStatus.TOO_MANY_REQUESTS:
+                # SSO down or throttling us: not the credentials, retry later.
                 raise SSOUnavailable(f"SSO grant failed: HTTP {code}") from None
             raise SALoginFailed(f"SSO grant failed: HTTP {code}") from None
         except (httpx.HTTPError, ValueError) as exc:

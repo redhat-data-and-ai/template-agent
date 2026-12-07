@@ -106,6 +106,19 @@ class TestSubmit:
         assert result.run_id == "existing"
         assert agent.post.await_count == 1  # thread only, no second run
 
+    async def test_failed_run_list_retries_without_new_run(self, agent, activity_info):
+        """A lost creation response + failing list must not submit twice."""
+        agent.post = AsyncMock(return_value=_resp(200))
+        agent.get = AsyncMock(return_value=_resp(503))
+
+        with pytest.raises(ApplicationError) as exc:
+            await activities.submit_agent_invoke(
+                AgentCall(agent="a", message="hi", auth=AUTH)
+            )
+
+        assert not exc.value.non_retryable  # Temporal retries the step
+        assert agent.post.await_count == 1  # thread only, no run created
+
     async def test_forbidden_is_non_retryable(self, agent, activity_info):
         agent.post = AsyncMock(return_value=_resp(403))
         with pytest.raises(ApplicationError) as exc:
@@ -272,6 +285,8 @@ class TestWhichFailuresPause:
         [
             errors.SchedulingDisabled("Scheduled runs are disabled: not configured"),
             errors.SSOUnavailable("SSO grant failed: ConnectTimeout"),
+            errors.SSOUnavailable("SSO grant failed: HTTP 429"),
+            errors.ServiceAccountChanged(),
             errors.DelegationUnavailable(),
             errors.VaultAccessDenied(),
         ],

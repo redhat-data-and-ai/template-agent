@@ -39,6 +39,7 @@ from deep_agent.temporal.identity.errors import (
     RateLimited,
     SALoginFailed,
     SchedulingDisabled,
+    ServiceAccountChanged,
     ServiceAccountExists,
     ServiceAccountForbidden,
     StoredRecordInvalid,
@@ -1122,10 +1123,16 @@ class TestSSOClient:
 
     @pytest.mark.parametrize(
         ("handler_kind", "temporary"),
-        [("401", False), ("400", False), ("503", True), ("timeout", True)],
+        [
+            ("401", False),
+            ("400", False),
+            ("429", True),
+            ("503", True),
+            ("timeout", True),
+        ],
     )
     async def test_sso_side_failures_are_temporary(self, handler_kind, temporary):
-        """4xx = bad credentials (permanent); 5xx / network = SSO down (temporary)."""
+        """4xx = bad credentials (permanent); 5xx, 429, network = temporary."""
         import httpx
 
         from deep_agent.temporal.identity.errors import SSOUnavailable
@@ -1830,11 +1837,13 @@ class TestConcurrentChanges:
             return _bundle()
 
         sso.login.side_effect = login_then_removed
-        with pytest.raises(SALoginFailed):
+        with pytest.raises(ServiceAccountChanged):  # temporary: the run retries
             await broker.get_token(ALICE, "team-bot")
         assert broker._cache == {}
         sso.login.side_effect = None
-        with pytest.raises(SALoginFailed):  # still gone, nothing served from cache
+        with pytest.raises(
+            SALoginFailed, match="not registered"
+        ):  # still gone, nothing served from cache
             await broker.get_token(ALICE, "team-bot")
 
     async def test_reencrypt_does_not_overwrite_rotated_credentials(self, vault, sso):
@@ -1991,6 +2000,6 @@ class TestOffEventLoop:
             return _bundle()
 
         sso.login.side_effect = login_then_rotated
-        with pytest.raises(SALoginFailed):
+        with pytest.raises(ServiceAccountChanged):
             await broker.get_token(ALICE, "team-bot")
         assert broker._cache == {}

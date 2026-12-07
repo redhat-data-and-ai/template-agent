@@ -102,9 +102,11 @@ class BlueprintWorkflow:
             self._state.current_step = "completed"
             return self._state
 
-        for step in blueprint.get("steps", []):
+        for index, step in enumerate(blueprint.get("steps", [])):
             step_type = step.get("type", "agent")
-            step_id = step.get("id", step_type)
+            # The step ID keys the run's thread; without an id, use the position
+            # so two unnamed agent steps don't share a thread (and a run).
+            step_id = step.get("id") or f"{step_type}-{index}"
 
             if step_type == "agent":
                 self._state.current_step = step_id
