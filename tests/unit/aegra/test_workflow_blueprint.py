@@ -24,7 +24,19 @@ def authorized_developer():
     container = MagicMock()
     container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
     container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
-    with patch("deep_agent.aegra.workflow_routes.identity", container):
+    mock_repo = MagicMock()
+    mock_repo.store_consent = AsyncMock()
+    with (
+        patch("deep_agent.aegra.workflow_routes.identity", container),
+        patch(
+            "deep_agent.aegra.workflow_routes.PersonalizationRepository",
+            return_value=mock_repo,
+        ),
+        patch(
+            "deep_agent.aegra.workflow_routes.settings",
+            MagicMock(database_uri="postgresql://test/test"),
+        ),
+    ):
         yield container
 
 
@@ -39,7 +51,9 @@ class TestCreateWorkflowValidation:
     @pytest.mark.asyncio
     async def test_rejects_empty_cron(self):
         request = self._make_request()
-        req = CreateWorkflowRequest(name="test", prompt="hello", cron="")
+        req = CreateWorkflowRequest(
+            name="test", prompt="hello", cron="", consent_accepted=True
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -60,6 +74,7 @@ class TestCreateWorkflowValidation:
             name="test",
             prompt="hello",
             cron="",
+            consent_accepted=True,
             schedule=ScheduleConfig(cron="0 9 * * MON"),
         )
 
@@ -88,6 +103,7 @@ class TestCreateWorkflowValidation:
             name="test",
             prompt="hello",
             cron="0 9 * * *",
+            consent_accepted=True,
             schedule=ScheduleConfig(cron="0 9 * * *", overlap_policy="invalid"),
         )
 
@@ -111,6 +127,7 @@ class TestCreateWorkflowValidation:
             prompt="hello",
             description="A test workflow",
             cron="0 9 * * MON",
+            consent_accepted=True,
             schedule=ScheduleConfig(
                 cron="0 9 * * MON",
                 timezone="America/New_York",
@@ -148,6 +165,118 @@ class TestCreateWorkflowValidation:
         assert captured_kwargs["overlap_policy"] == "cancel"
         assert captured_kwargs["notification"]["on_failure"] is True
         assert captured_kwargs["notification"]["channels"] == ["email"]
+
+    @pytest.mark.asyncio
+    async def test_rejects_missing_consent(self):
+        request = self._make_request()
+        req = CreateWorkflowRequest(
+            name="test", prompt="hello", cron="0 9 * * *", consent_accepted=False
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            pytest.raises(HTTPException) as exc,
+        ):
+            cfg.enabled = True
+            cfg.max_workflows_per_user = 0
+            await create_workflow(request, req)
+
+        assert exc.value.status_code == 400
+        assert "consent" in exc.value.detail.lower()
+
+    @pytest.mark.asyncio
+    async def test_rejects_unsafe_name(self):
+        request = self._make_request()
+        req = CreateWorkflowRequest(
+            name="bad name!", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            pytest.raises(HTTPException) as exc,
+        ):
+            cfg.enabled = True
+            cfg.max_workflows_per_user = 0
+            await create_workflow(request, req)
+
+        assert exc.value.status_code == 400
+        assert "alphanumeric" in exc.value.detail.lower()
+
+    @pytest.mark.asyncio
+    async def test_create_error_returns_409_for_existing(self):
+        request = self._make_request()
+        req = CreateWorkflowRequest(
+            name="dup", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes._create_wf",
+                new_callable=AsyncMock,
+                return_value={"status": "error", "message": "Schedule already exists"},
+            ),
+            pytest.raises(HTTPException) as exc,
+        ):
+            cfg.enabled = True
+            cfg.max_workflows_per_user = 0
+            await create_workflow(request, req)
+
+        assert exc.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_create_error_returns_500_for_other(self):
+        request = self._make_request()
+        req = CreateWorkflowRequest(
+            name="fail", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes._create_wf",
+                new_callable=AsyncMock,
+                return_value={"status": "error", "message": "Temporal unavailable"},
+            ),
+            pytest.raises(HTTPException) as exc,
+        ):
+            cfg.enabled = True
+            cfg.max_workflows_per_user = 0
+            await create_workflow(request, req)
+
+        assert exc.value.status_code == 500
+
+    @pytest.mark.asyncio
+    async def test_auto_approve_passed_to_create(self):
+        request = self._make_request()
+        req = CreateWorkflowRequest(
+            name="auto",
+            prompt="hello",
+            cron="0 9 * * *",
+            consent_accepted=True,
+            auto_approve=True,
+        )
+
+        captured_kwargs: dict = {}
+
+        async def capture(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"status": "success", "id": "sched-auto"}
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
+            patch("deep_agent.aegra.workflow_routes._create_wf", side_effect=capture),
+        ):
+            cfg.enabled = True
+            cfg.max_workflows_per_user = 0
+            await create_workflow(request, req)
+
+        assert captured_kwargs["auto_approve"] is True
 
 
 class TestScheduleConfig:
