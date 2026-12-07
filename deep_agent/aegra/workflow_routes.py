@@ -367,11 +367,13 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
 
     blueprint = _decode_blueprint(desc.schedule.action)
 
-    note = desc.schedule.state.note if desc.schedule.state else ""
-    cron = note.split(" | ", 1)[1] if " | " in note else None
     cron_exprs = desc.schedule.spec.cron_expressions if desc.schedule.spec else []
     if cron_exprs:
         cron = cron_exprs[0]
+    else:
+        note = desc.schedule.state.note if desc.schedule.state else ""
+        parts = note.split(" | ")
+        cron = parts[1] if len(parts) >= 2 else None
 
     schedule_config = blueprint.get("schedule", {})
 
