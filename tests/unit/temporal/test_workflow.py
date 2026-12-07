@@ -72,6 +72,17 @@ class TestBlueprintWorkflowQuery:
         assert wf.status().current_step == "running"
 
 
+AUTH = {
+    "owner": {
+        "sub": "owner-sub",
+        "email": "jdoe@example.com",
+        "preferred_username": "jdoe",
+    },
+    "service_account": "team-sa",
+    "schedule_id": "sched-test",
+}
+
+
 def _mock_split_activities(
     submit_result=None,
     poll_result=None,
@@ -118,7 +129,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_simple_prompt(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "test-wf", "prompt": "hello"}
+        blueprint = {**AUTH, "name": "test-wf", "prompt": "hello"}
 
         result = await wf.run(blueprint)
 
@@ -129,7 +140,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_simple_prompt_error(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "fail-wf", "prompt": "hello"}
+        blueprint = {**AUTH, "name": "fail-wf", "prompt": "hello"}
 
         self._mock_wf.execute_activity = AsyncMock(
             side_effect=_mock_split_activities(
@@ -148,6 +159,7 @@ class TestBlueprintWorkflowRun:
     async def test_multi_step(self):
         wf = BlueprintWorkflow()
         blueprint = {
+            **AUTH,
             "name": "multi",
             "steps": [
                 {"id": "step1", "type": "agent", "prompt": "hello"},
@@ -160,9 +172,34 @@ class TestBlueprintWorkflowRun:
         assert result.current_step == "completed"
         assert len(result.steps_completed) == 2
 
+    async def test_unnamed_steps_get_distinct_ids(self):
+        """Two steps without id must not share a thread (and so a run)."""
+        from deep_agent.temporal.activities import submit_agent_invoke
+
+        wf = BlueprintWorkflow()
+        blueprint = {
+            **AUTH,
+            "name": "unnamed",
+            "steps": [
+                {"type": "agent", "prompt": "first"},
+                {"type": "agent", "prompt": "second"},
+            ],
+        }
+
+        result = await wf.run(blueprint)
+
+        submits = [
+            c.args[1]
+            for c in self._mock_wf.execute_activity.await_args_list
+            if c.args[0] is submit_agent_invoke
+        ]
+        assert [c.step_id for c in submits] == ["agent-0", "agent-1"]
+        assert result.steps_completed == ["agent-0", "agent-1"]
+
     async def test_multi_step_error_stops(self):
         wf = BlueprintWorkflow()
         blueprint = {
+            **AUTH,
             "name": "multi-fail",
             "steps": [
                 {"id": "step1", "type": "agent", "prompt": "hello"},
@@ -187,7 +224,12 @@ class TestBlueprintWorkflowRun:
 
     async def test_timeout_minutes_from_blueprint(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "custom-timeout", "prompt": "hi", "timeout_minutes": 10}
+        blueprint = {
+            **AUTH,
+            "name": "custom-timeout",
+            "prompt": "hi",
+            "timeout_minutes": 10,
+        }
 
         calls: list = []
 
@@ -214,7 +256,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_retries_bounded_to_one(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "zero-retry", "prompt": "hi", "retries": 0}
+        blueprint = {**AUTH, "name": "zero-retry", "prompt": "hi", "retries": 0}
 
         calls: list = []
 
@@ -243,7 +285,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_no_steps_no_prompt(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "empty"}
+        blueprint = {**AUTH, "name": "empty"}
 
         result = await wf.run(blueprint)
 
@@ -252,7 +294,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_poll_timeout(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "timeout-wf", "prompt": "hi", "timeout_minutes": 1}
+        blueprint = {**AUTH, "name": "timeout-wf", "prompt": "hi", "timeout_minutes": 1}
 
         self._mock_wf.execute_activity = AsyncMock(
             side_effect=_mock_split_activities(
@@ -267,7 +309,7 @@ class TestBlueprintWorkflowRun:
 
     async def test_update_status_called_on_success(self):
         wf = BlueprintWorkflow()
-        blueprint = {"name": "status-wf", "prompt": "hi"}
+        blueprint = {**AUTH, "name": "status-wf", "prompt": "hi"}
 
         calls = []
         original_side_effect = _mock_split_activities()
@@ -286,3 +328,17 @@ class TestBlueprintWorkflowRun:
 
         assert result.current_step == "completed"
         assert "success" in calls
+
+    async def test_missing_owner_fails_without_fallback(self):
+        wf = BlueprintWorkflow()
+        result = await wf.run(
+            {"name": "legacy", "prompt": "hi", "service_account": "team-sa"}
+        )
+        assert result.current_step == "failed"
+        assert "service account" in result.error
+        self._mock_wf.execute_activity.assert_not_called()
+
+    async def test_status_update_skipped_without_owner(self):
+        wf = BlueprintWorkflow()
+        await wf._update_status("thread-1", "success")  # no owner → no activity
+        self._mock_wf.execute_activity.assert_not_called()

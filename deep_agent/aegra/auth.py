@@ -33,6 +33,8 @@ import httpx
 import jwt
 from langgraph_sdk import Auth
 
+from deep_agent.temporal.identity.constants import DELEGATION_HEADER
+from deep_agent.temporal.identity.delegation import delegation_store
 from deep_agent.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
@@ -235,6 +237,12 @@ async def authenticate(headers: dict) -> dict:
             "Authentication bypass disabled in production. "
             "Set ENABLE_AUTH=true and configure SSO credentials."
         )
+
+    # Scheduled runs: swap the ticket (stored in Redis by the Worker) for the
+    # prepared user. Identity comes from the ticket alone; fails closed.
+    delegation_ticket = headers.get(DELEGATION_HEADER, "")
+    if delegation_ticket:
+        return await delegation_store.resolve(delegation_ticket)
 
     if not ENABLE_AUTH:
         logger.warning("Auth bypass active (development mode)")

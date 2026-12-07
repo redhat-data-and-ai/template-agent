@@ -25,10 +25,13 @@ with workflow.unsafe.imports_passed_through():
         ApprovalDecision,
         PollInput,
         ResultInput,
+        RunAuth,
         StatusUpdateInput,
         StepResponse,
         WorkflowState,
     )
+
+MISSING_AUTH_ERROR = "Schedule has no owner/service account. Re-create it: scheduled runs require a service account."
 
 DEFAULT_RETRY = RetryPolicy(
     maximum_attempts=3,
@@ -46,6 +49,7 @@ class BlueprintWorkflow:
         """Initialize workflow state."""
         self._state = WorkflowState(workflow_name="", current_step="initializing")
         self._approval: ApprovalDecision | None = None
+        self._auth: RunAuth | None = None
 
     @workflow.signal
     async def approve(self, decision: ApprovalDecision) -> None:
@@ -71,6 +75,12 @@ class BlueprintWorkflow:
             maximum_interval=timedelta(minutes=1),
         )
 
+        self._auth = self._run_auth(blueprint)
+        if self._auth is None:
+            self._state.error = MISSING_AUTH_ERROR
+            self._state.current_step = "failed"
+            return self._state
+
         if "steps" not in blueprint and "prompt" in blueprint:
             call = AgentCall(
                 agent=blueprint.get("agent", "local-agent"),
@@ -78,8 +88,8 @@ class BlueprintWorkflow:
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
                 timeout=timeout_s,
-                service_account=blueprint.get("service_account", ""),
                 workflow_name=self._state.workflow_name,
+                auth=self._auth,
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
@@ -92,9 +102,11 @@ class BlueprintWorkflow:
             self._state.current_step = "completed"
             return self._state
 
-        for step in blueprint.get("steps", []):
+        for index, step in enumerate(blueprint.get("steps", [])):
             step_type = step.get("type", "agent")
-            step_id = step.get("id", step_type)
+            # The step ID keys the run's thread; without an id, use the position
+            # so two unnamed agent steps don't share a thread (and a run).
+            step_id = step.get("id") or f"{step_type}-{index}"
 
             if step_type == "agent":
                 self._state.current_step = step_id
@@ -111,11 +123,9 @@ class BlueprintWorkflow:
                     ),
                     message=message,
                     timeout=step_timeout,
-                    service_account=step.get(
-                        "service_account",
-                        blueprint.get("service_account", ""),
-                    ),
+                    step_id=step_id,
                     workflow_name=self._state.workflow_name,
+                    auth=self._auth,
                 )
                 resp = await self._invoke_agent(call, retry)
                 if resp.error:
@@ -190,6 +200,7 @@ class BlueprintWorkflow:
         self._last_thread_id = submit.thread_id
 
         poll_input = PollInput(
+            auth=call.auth,
             agent=call.agent,
             org=call.org,
             environment=call.environment,
@@ -233,6 +244,7 @@ class BlueprintWorkflow:
             )
 
         result_input = ResultInput(
+            auth=call.auth,
             agent=call.agent,
             org=call.org,
             environment=call.environment,
@@ -252,15 +264,32 @@ class BlueprintWorkflow:
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""
+        if self._auth is None:
+            return
         try:
             await workflow.execute_activity(
                 update_thread_status,
-                StatusUpdateInput(thread_id=thread_id, workflow_status=status),
+                StatusUpdateInput(
+                    auth=self._auth, thread_id=thread_id, workflow_status=status
+                ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=DEFAULT_RETRY,
             )
         except Exception:
             pass
+
+    @staticmethod
+    def _run_auth(blueprint: dict) -> RunAuth | None:
+        """Owner and SA from the schedule, or ``None`` if either is missing."""
+        owner = blueprint.get("owner")
+        service_account = blueprint.get("service_account")
+        if not owner or not service_account:
+            return None
+        return RunAuth(
+            owner=owner,
+            service_account=service_account,
+            schedule_id=blueprint.get("schedule_id", ""),
+        )
 
     def _resolve(self, template: str) -> str:
         """Resolve template variables like {prev.output}."""

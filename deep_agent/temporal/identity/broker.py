@@ -10,6 +10,7 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -27,8 +28,10 @@ from deep_agent.temporal.identity.entities import (
 from deep_agent.temporal.identity.errors import (
     RateLimited,
     SALoginFailed,
+    ServiceAccountChanged,
     ServiceAccountExists,
     ServiceAccountForbidden,
+    SSOUnavailable,
     TestConnectionFailed,
 )
 from deep_agent.temporal.identity.sso import SSOClient
@@ -88,6 +91,10 @@ class CredentialBroker:
         # Bumped when an SA is removed or rotated; a login that started before
         # the bump must not cache its token.
         self._generation: dict[CacheKey, int] = defaultdict(int)
+        # sha256 of the stored ciphertext each cached token came from. The vault
+        # is read on every get_token; a different fingerprint means the SA was
+        # rotated (possibly on another pod), so the cached token is dropped.
+        self._fingerprints: dict[CacheKey, str] = {}
 
     # ── Register / rotate / remove ───────────────────────────────────────────
 
@@ -136,25 +143,57 @@ class CredentialBroker:
             raise ServiceAccountForbidden()
         return record
 
+    async def verify_usable(self, sa_name: str, owner: Owner) -> None:
+        """Full check before a schedule uses the SA (on create or SA change).
+
+        The SA must be in the owner's folder, its stored credentials must still
+        log in, the token must be for this realm, and LDAP must say it is a
+        service account. Runs don't repeat the LDAP check.
+        """
+        record = await self.ensure_can_use(sa_name, owner)
+        await self._test_and_verify(sa_name, record.ciphertext, owner)
+
     # ── Tokens ───────────────────────────────────────────────────────────────
 
     async def get_token(self, owner: Owner, sa_name: str) -> TokenBundle:
-        """Valid token for the owner's SA: cached, refreshed, or fresh login."""
+        """Valid token for the owner's SA.
+
+        The vault is the source of truth and is read on every call, so a change
+        made on any pod takes effect at once:
+        - entry missing (SA removed) → fail, and the cached token is dropped;
+        - entry changed (SA rotated) → cached token dropped, fresh login;
+        - unchanged → the cached token is reused or refreshed.
+        """
         key = _key(owner, sa_name)
         async with self._locks[key]:
+            record = await asyncio.to_thread(
+                self._store.read, owner.vault_user, sa_name
+            )
+            if record is None:
+                self._invalidate(key)
+                logger.warning(
+                    "sa_not_registered", sa_name=sa_name, user=owner.vault_user
+                )
+                raise SALoginFailed("Service account is not registered")
+            fingerprint = _fingerprint(record.ciphertext)
+            if self._fingerprints.get(key) != fingerprint:
+                self._invalidate(key)  # rotated, or not cached yet
             cached = self._cache.get(key)
             if cached and not cached.expires_within(self._skew):
                 return cached
             generation = self._generation[key]
             bundle = await self._refresh(cached) if cached else None
             if bundle is None:
-                bundle = await self._fresh_login(owner, sa_name)
-            # Removed or rotated while we awaited? Don't cache a stale token.
-            # (No await between this check and the cache write.)
+                bundle, fingerprint = await self._fresh_login(owner, sa_name, record)
+            # Removed or rotated locally while we awaited? Don't cache a stale
+            # token. (No await between this check and the cache write.) This is
+            # temporary: the retry reads the current vault entry, and fails
+            # permanently there only if the SA was really removed.
             if self._generation[key] != generation:
                 self._cache.pop(key, None)
-                raise SALoginFailed("Service account changed; try again")
+                raise ServiceAccountChanged()
             self._cache[key] = bundle
+            self._fingerprints[key] = fingerprint
             return bundle
 
     async def _refresh(self, cached: TokenBundle) -> TokenBundle | None:
@@ -165,25 +204,30 @@ class CredentialBroker:
         except SALoginFailed:
             return None  # refresh token rejected → fall through to a fresh login
 
-    async def _fresh_login(self, owner: Owner, sa_name: str) -> TokenBundle:
-        record = await asyncio.to_thread(self._store.read, owner.vault_user, sa_name)
-        if record is None:
-            logger.warning("sa_not_registered", sa_name=sa_name, user=owner.vault_user)
-            raise SALoginFailed("Service account is not registered")
+    async def _fresh_login(
+        self, owner: Owner, sa_name: str, record: ServiceAccountRecord
+    ) -> tuple[TokenBundle, str]:
+        """Log in with the stored credentials. Returns the token and fingerprint.
+
+        Checks the token is for this realm. The LDAP service-account check is
+        done at registration and when a schedule is created or its SA changed,
+        not on every run.
+        """
         decrypted = self._cipher.decrypt(record.ciphertext)
         bundle = await self._sso.login(decrypted.credentials)
-        # Re-check on every fresh login; refreshes skip it.
-        await self._verifier.verify(await self._claims(bundle))
+        await self._claims(bundle)  # token must be for this agent's realm
+        ciphertext = record.ciphertext
         if decrypted.used_previous_key:
-            await asyncio.to_thread(
+            rewritten = await asyncio.to_thread(
                 self._reencrypt,
                 owner.vault_user,
                 sa_name,
                 decrypted.credentials,
                 record.ciphertext,
             )
+            ciphertext = rewritten or ciphertext  # our own rewrite isn't a rotation
         logger.info("sa_login_succeeded", sa_name=sa_name, user=owner.vault_user)
-        return bundle
+        return bundle, _fingerprint(ciphertext)
 
     # ── Key rotation ─────────────────────────────────────────────────────────
 
@@ -224,21 +268,23 @@ class CredentialBroker:
         """Drop the cached token and stop in-flight logins from caching one."""
         self._generation[key] += 1
         self._cache.pop(key, None)
+        self._fingerprints.pop(key, None)
 
     def _reencrypt(
         self, user: str, sa_name: str, credentials: SACredentials, read_ciphertext: str
-    ) -> bool:
+    ) -> str | None:
         """Rewrite with the current key, only if the entry is unchanged since read.
 
-        Skips (returns ``False``) if it was removed or rotated meanwhile, so a
-        stale snapshot never overwrites newer credentials.
+        Returns the new ciphertext, or ``None`` (skipped) if it was removed or
+        rotated meanwhile, so a stale snapshot never overwrites newer
+        credentials.
         """
         record = ServiceAccountRecord(sa_name, self._cipher.encrypt(credentials))
         if not self._store.replace(user, record, expected=read_ciphertext):
             logger.info("sa_reencrypt_skipped_changed", user=user, sa_name=sa_name)
-            return False
+            return None
         logger.info("sa_ciphertext_reencrypted", user=user, sa_name=sa_name)
-        return True
+        return record.ciphertext
 
     async def _test_and_verify(
         self, sa_name: str, ciphertext: str, caller: Owner
@@ -247,6 +293,8 @@ class CredentialBroker:
         credentials = self._cipher.decrypt(ciphertext).credentials
         try:
             bundle = await self._sso.login(credentials)
+        except SSOUnavailable:
+            raise  # SSO's problem, not the credentials: 503, try again later
         except SALoginFailed:
             logger.warning(
                 "sa_test_connection_failed", sa_name=sa_name, caller=caller.sub
@@ -278,3 +326,7 @@ class CredentialBroker:
 
 def _key(owner: Owner, sa_name: str) -> CacheKey:
     return (owner.sub, sa_name)
+
+
+def _fingerprint(ciphertext: str) -> str:
+    return hashlib.sha256(ciphertext.encode()).hexdigest()
