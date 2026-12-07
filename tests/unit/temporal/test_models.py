@@ -1,28 +1,37 @@
 """Unit tests for Temporal Pydantic models."""
 
+from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.models import (
     AgentCall,
     ApprovalDecision,
+    RunAuth,
     StepResponse,
     WorkflowState,
 )
 
+AUTH = RunAuth(owner=Owner(sub="owner-sub"), service_account="team-sa")
+
 
 class TestAgentCall:
     def test_required_fields(self):
-        call = AgentCall(agent="test-agent", message="hello")
+        call = AgentCall(agent="test-agent", message="hello", auth=AUTH)
         assert call.agent == "test-agent"
         assert call.message == "hello"
 
     def test_defaults(self):
-        call = AgentCall(agent="a", message="m")
+        call = AgentCall(agent="a", message="m", auth=AUTH)
         assert call.org == ""
         assert call.environment == "preprod"
         assert call.timeout == 300
 
     def test_custom_values(self):
         call = AgentCall(
-            agent="a", org="acme", environment="prod", message="m", timeout=600
+            agent="a",
+            org="acme",
+            environment="prod",
+            message="m",
+            timeout=600,
+            auth=AUTH,
         )
         assert call.org == "acme"
         assert call.environment == "prod"

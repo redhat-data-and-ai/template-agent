@@ -164,7 +164,7 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `POSTGRES_DB` | `template_agent` | Database name |
 | `POSTGRES_USER` | `postgres` | Database user |
 | `POSTGRES_PASSWORD` | `postgres` | Database password |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL (required for OAuth/DCR MCPs) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL (required for OAuth/DCR MCPs and for scheduled runs) |
 | `REDIS_BROKER_ENABLED` | `true` | Enable Redis-backed SSE broker |
 | `GOOGLE_APPLICATION_CREDENTIALS_CONTENT` | — | Inline service account JSON (used when set; ADC is the fallback) |
 | `GOOGLE_APPLICATION_CREDENTIALS` | — | Path to ADC file (used when CONTENT is unset; set automatically in discover-agent-deploy compose) |
@@ -182,7 +182,7 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `LANGFUSE_SECRET_KEY` | — | Langfuse secret key (optional) |
 | `LANGFUSE_BASE_URL` | — | Langfuse host (optional) |
 | `LANGFUSE_TRACING_ENVIRONMENT` | `development` | Langfuse environment label |
-| `MCP_TOKEN_ENCRYPTION_KEY` | — | Fernet key for OAuth/DCR token encryption |
+| `MCP_TOKEN_ENCRYPTION_KEY` | — | Fernet key for OAuth/DCR token encryption; also encrypts scheduled-run handoff tickets in Redis (required for scheduled runs) |
 | `MCP_TOKEN_ENCRYPTION_KEY_PREVIOUS` | — | Previous key during rotation (decrypt-only) |
 | `AGENT_PUBLIC_BASE_URL` | `http://localhost:5002` | Public agent URL for OAuth callbacks |
 | `CUSTOM_CA_FILE` | — | Host path to a PEM file with custom CA certs (compose only) |
@@ -205,6 +205,18 @@ Configuration is split between **secrets/endpoints** (`.env`) and **operational 
 | `TEMPORAL_TLS` | `false` | TLS for the Temporal gRPC connection |
 | `TEMPORAL_SERVER_CLIENT_ID` / `_SECRET` | — | JWT client for a secured Temporal server (unset locally) |
 | `TEMPORAL_AUTH_*` | — | Worker service account for outbound calls to the agent (not `SSO_*`); see `.env.example` |
+
+### Scheduled runs: what they need
+
+Scheduled runs work with any number of agent pods and worker processes. They need:
+
+| Need | Why |
+|---|---|
+| **Redis** (`REDIS_URL`), reachable from every pod | The Worker hands the run's user (owner + service-account tokens) to the agent through a short-lived ticket stored in Redis, so any process can pick it up. The key is a hash of the ticket and the value is encrypted; it is deleted when the call ends (5 min at most). |
+| **`MCP_TOKEN_ENCRYPTION_KEY`**, the same on every pod | Encrypts that Redis value, as it already does for MCP tokens. |
+| **A shared vault** when running more than one pod: `SCHEDULE_VAULT_BACKEND=hashicorp` | Service-account credentials are the only thing kept in the vault. The `local` backend keeps them on one pod's disk, so other pods can't find them; the Worker logs a warning at startup when `local` is used. |
+
+If Redis or the key is unavailable, runs fail and are retried; schedules are not paused. Schedules are paused only when the owner has lost access or the service account is removed or rejected.
 
 ### Upgrading: schedules created before owner-only scheduling
 

@@ -89,10 +89,15 @@ class ScheduleAuthorizer:
         return caller.owner
 
     async def authorize_sa_for(self, owner: Owner, sa_name: str | None) -> None:
-        """``sa_name`` is required and must be in the owner's folder."""
+        """``sa_name`` is required, in the owner's folder, and still usable.
+
+        Used when a schedule is created or its SA changed: the stored
+        credentials must log in and LDAP must say it is a service account.
+        Runs don't repeat this check.
+        """
         if not sa_name:
             raise ServiceAccountRequired()
-        await self._broker.ensure_can_use(sa_name, owner)
+        await self._broker.verify_usable(sa_name, owner)
 
     async def authorize_manage(
         self, request: Request, schedule_owner_sub: str
