@@ -26,37 +26,86 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.host == ""
 
-    def test_namespace_default(self):
+    def test_namespace_derived_from_org_agent(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_NAMESPACE", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "default"
+            assert cfg.namespace == "-local-agent"
 
-    def test_namespace_from_env(self):
-        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "my-ns"}, clear=False):
+    def test_namespace_from_env_vars(self):
+        with patch.dict(
+            os.environ,
+            {"DEPLOYED_AGENT_ORG": "acme", "DEPLOYED_AGENT_NAME": "sales-agent"},
+            clear=False,
+        ):
+            os.environ.pop("TEMPORAL_NAMESPACE", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "my-ns"
+            assert cfg.namespace == "acme-sales-agent"
 
-    def test_task_queue_default(self):
+    def test_namespace_explicit_override(self):
+        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "custom-ns"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.namespace == "custom-ns"
+
+    def test_task_queue_defaults_to_namespace(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
+            os.environ.pop("TEMPORAL_NAMESPACE", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "durable-workflows"
+            assert cfg.task_queue == "-local-agent"
 
     def test_task_queue_from_env(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.task_queue == "custom-q"
 
-    def test_enabled_true_when_host_set(self):
-        with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
+    def test_agent_name_from_env(self):
+        with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "my-agent"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "my-agent"
+
+    def test_agent_name_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
+            cfg = TemporalConfig()
+            assert cfg.agent_name == "local-agent"
+
+    def test_agent_org_from_env(self):
+        with patch.dict(os.environ, {"DEPLOYED_AGENT_ORG": "globex"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.agent_org == "globex"
+
+    def test_enabled_true_when_flag_and_host_set(self):
+        env = {"TEMPORAL_HOST": "x:7233", "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
+        with patch.dict(os.environ, env, clear=False):
             cfg = TemporalConfig()
             assert cfg.enabled is True
 
     def test_enabled_false_when_host_empty(self):
-        with patch.dict(os.environ, {}, clear=False):
+        env = {"FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
+        with patch.dict(os.environ, env, clear=False):
             os.environ.pop("TEMPORAL_HOST", None)
             os.environ.pop("TEMPORAL_ADDRESS", None)
+            cfg = TemporalConfig()
+            assert cfg.enabled is False
+
+    def test_enabled_false_when_flag_off(self):
+        env = {"TEMPORAL_HOST": "x:7233", "FEATURE_ENABLE_TEMPORAL_SUPPORT": "false"}
+        with patch.dict(os.environ, env, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.enabled is False
+
+    def test_enabled_false_when_flag_not_set(self):
+        with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
+            os.environ.pop("FEATURE_ENABLE_TEMPORAL_SUPPORT", None)
             cfg = TemporalConfig()
             assert cfg.enabled is False
 
@@ -72,29 +121,29 @@ class TestTemporalConfig:
             assert cfg.agent_base_url == "http://localhost:6000"
 
     def test_sa_username_from_env(self):
-        with patch.dict(os.environ, {"TEMPORAL_AUTH_USERNAME": "my-sa"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_AUTH_USERNAME": "my-sa"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.sa_username == "my-sa"
 
     def test_sa_username_default_empty(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("TEMPORAL_AUTH_USERNAME", None)
+            os.environ.pop("AGENT_AUTH_USERNAME", None)
             cfg = TemporalConfig()
             assert cfg.sa_username == ""
 
     def test_ssl_verify_default_true(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("TEMPORAL_SSL_VERIFY", None)
+            os.environ.pop("AGENT_SSL_VERIFY", None)
             cfg = TemporalConfig()
             assert cfg.ssl_verify is True
 
     def test_ssl_verify_false(self):
-        with patch.dict(os.environ, {"TEMPORAL_SSL_VERIFY": "false"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_SSL_VERIFY": "false"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 
     def test_ssl_verify_zero(self):
-        with patch.dict(os.environ, {"TEMPORAL_SSL_VERIFY": "0"}, clear=False):
+        with patch.dict(os.environ, {"AGENT_SSL_VERIFY": "0"}, clear=False):
             cfg = TemporalConfig()
             assert cfg.ssl_verify is False
 
