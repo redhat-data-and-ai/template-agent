@@ -141,7 +141,6 @@ services:
       - REDIS_BROKER_ENABLED=true
       # Custom CA — mount a PEM at ./certs/ca.pem to trust corporate CAs
       - CUSTOM_CA_PATH=${CUSTOM_CA_PATH:-/etc/custom-ca/ca.pem}
-      - LDAP_CA_CERT_PATH=${LDAP_CA_CERT_PATH:-/etc/custom-ca/ca.pem}
       # OTEL (enable via env — make container sets these when Jaeger profile is active)
       - ENABLE_OTEL=${ENABLE_OTEL:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4317}

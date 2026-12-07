@@ -41,9 +41,6 @@ class LdapSettings(BaseSettings):
     LDAP_SA_ATTRIBUTE: str = Field(default="")
     LDAP_SA_ATTRIBUTE_VALUE: str = Field(default="")
     LDAP_TLS_VERIFY: bool = Field(default=True)
-    LDAP_CA_CERT_PATH: str = Field(
-        default="", description="Path to CA cert PEM for LDAP TLS verification"
-    )
     LDAP_CACHE_TTL_SECONDS: int = Field(default=300, ge=10, le=86400)
 
     def derive_base_dn(self) -> str:

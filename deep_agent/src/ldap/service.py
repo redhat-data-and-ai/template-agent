@@ -13,7 +13,6 @@ import re
 import threading
 import time
 from enum import Enum
-from pathlib import Path
 from typing import Any
 
 from deep_agent.src.ldap.config import ldap_settings
@@ -92,10 +91,7 @@ def _ensure_bound(last_attempt: bool = True) -> Any:
     from ldap3 import Connection, Server, Tls
 
     tls_validate = ssl.CERT_REQUIRED if ldap_settings.LDAP_TLS_VERIFY else ssl.CERT_NONE
-    ca_file = ldap_settings.LDAP_CA_CERT_PATH or None
-    if ca_file and not Path(ca_file).is_file():
-        ca_file = None
-    tls = Tls(validate=tls_validate, ca_certs_file=ca_file)
+    tls = Tls(validate=tls_validate)
     server = Server(
         ldap_settings.LDAP_URL,
         use_ssl=True,
