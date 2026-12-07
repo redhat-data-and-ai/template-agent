@@ -92,11 +92,11 @@ class TestMessageDeduplicator:
         # Still not seen because no ID to track
         assert not deduplicator.is_seen(msg_no_id)
 
-    def test_replayed_auto_generated_id_is_deduplicated(self, deduplicator):
-        """A replay keeps langchain-core's ``lc_<uuid4>`` id, so it is filtered."""
+    def test_auto_generated_lc_id_is_not_tracked(self, deduplicator):
+        """Auto-generated ``lc_<uuid4>`` IDs are skipped — they can collide across messages."""
         msg = AIMessage(content="x", id="lc_30702d87-7ad8-4515-8512-1f8a946d0825")
         deduplicator.mark_seen(msg)
-        assert deduplicator.is_seen(msg.model_copy())
+        assert not deduplicator.is_seen(msg.model_copy())
 
     def test_reset_clears_seen_messages(self, deduplicator):
         """Test that reset clears all seen message IDs."""
