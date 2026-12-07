@@ -4,17 +4,28 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from deep_agent.temporal.identity.entities import Owner
+
+
+class RunAuth(BaseModel):
+    """Owner and SA for a scheduled run. No secrets: tokens are fetched per activity."""
+
+    owner: Owner
+    service_account: str
+    schedule_id: str = ""
+
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent directly (same pod)."""
+    """Input for one agent step of a scheduled run."""
 
     agent: str
     org: str = ""
     environment: str = "preprod"
     message: str
     timeout: int = 300
-    service_account: str = ""
+    step_id: str = "invoke"
     workflow_name: str = ""
+    auth: RunAuth
     # Optional per-workflow auto-approve narrowing ({"mode", "tools"}); it can
     # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
     approve_policy: dict | None = None
@@ -34,6 +45,7 @@ class StepResponse(BaseModel):
 class StatusUpdateInput(BaseModel):
     """Input for updating thread metadata with workflow status."""
 
+    auth: RunAuth
     thread_id: str
     workflow_status: str
 

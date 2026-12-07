@@ -5,11 +5,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.headless.client import CallableToken, LoopbackError, NoAuthToken
+from deep_agent.headless.client import LoopbackError
 from deep_agent.headless.interrupts import StopReason
 from deep_agent.headless.runner import RunResult
 from deep_agent.temporal.activities import _resume_point, run_agent_headless
-from deep_agent.temporal.models import AgentCall
+from deep_agent.temporal.identity import errors
+from deep_agent.temporal.identity.constants import THREAD_SOURCE_SCHEDULE
+from deep_agent.temporal.identity.entities import Owner
+from deep_agent.temporal.models import AgentCall, RunAuth
+
+AUTH = RunAuth(
+    owner=Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice"),
+    service_account="team-bot",
+    schedule_id="sched-daily",
+)
 
 
 class TestResumePoint:
@@ -45,13 +54,9 @@ class TestRunAgentHeadless:
             heartbeat_details=[],
             attempt=1,
         )
-        self.auth = MagicMock(enabled=True, agent_headers=AsyncMock(return_value={}))
         with (
             patch("deep_agent.temporal.activities.activity") as act,
-            patch(
-                "deep_agent.temporal.activities.get_auth_provider",
-                return_value=self.auth,
-            ),
+            patch("deep_agent.temporal.activities._RunTokens") as tokens_cls,
             patch(
                 "deep_agent.headless.runner.HeadlessRunner", return_value=self.runner
             ) as runner_cls,
@@ -60,6 +65,8 @@ class TestRunAgentHeadless:
             act.info.return_value = self.info
             client_cls.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
             client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            tokens_cls.return_value.aclose = AsyncMock()
+            self.tokens_cls = tokens_cls
             self.activity = act
             self.runner_cls = runner_cls
             self.client_cls = client_cls
@@ -69,37 +76,70 @@ class TestRunAgentHeadless:
         return self.runner.run.call_args.args[0]
 
     async def test_success(self):
-        call = AgentCall(
-            agent="a", message="hi", workflow_name="wf", service_account="sa-bot"
-        )
+        call = AgentCall(agent="a", message="hi", workflow_name="wf", auth=AUTH)
         resp = await run_agent_headless(call)
         assert resp.output == "done"
         assert resp.error is None
         assert resp.raw["thread_id"] == "t1"
         req = self._req()
         assert req.auto_approve is True
+        # Labelled like any scheduled run: owned by the owner, SA as actor.
         assert req.metadata == {
-            "user_identity": "sa-bot",
-            "source": "temporal_workflow",
-            "workflow_name": "wf",
+            "user_identity": "alice",
+            "owner": "alice-sub",
+            "source": THREAD_SOURCE_SCHEDULE,
+            "actor": "team-bot",
+            "schedule_id": "sched-daily",
             "workflow_run_id": "wf-run",
+            "workflow_name": "wf",
         }
+        assert req.run_body["metadata"] == req.metadata
         assert "interactive" not in str(req.run_body)
-        assert isinstance(self.client_cls.call_args.args[0], CallableToken)
+        # Loopback calls go as owner + SA, and the ticket is revoked at the end.
+        self.tokens_cls.assert_called_once_with(AUTH)
+        assert self.client_cls.call_args.args[0] is self.tokens_cls.return_value
+        self.tokens_cls.return_value.aclose.assert_awaited_once()
         assert self.runner.run.call_args.kwargs["resume_from"] is None
 
     async def test_idempotency_key_is_stable_per_activity(self):
-        await run_agent_headless(AgentCall(agent="a", message="hi"))
+        await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert self._req().idempotency_key == "temporal:wf-id:wf-run:3"
 
-    async def test_no_auth_uses_no_token(self):
-        self.auth.enabled = False
-        await run_agent_headless(AgentCall(agent="a", message="hi"))
-        assert isinstance(self.client_cls.call_args.args[0], NoAuthToken)
+    async def test_ticket_revoked_when_run_fails(self):
+        self.runner.run.side_effect = LoopbackError(503, "down")
+        with pytest.raises(ApplicationError):
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+        self.tokens_cls.return_value.aclose.assert_awaited_once()
+
+    async def test_permanent_identity_error_pauses_schedule(self):
+        self.runner.run.side_effect = errors.AccessDenied("owner lost access")
+        self.runner.thread_id = "t-new"
+        with (
+            patch("deep_agent.temporal.activities._pause_schedule") as pause,
+            pytest.raises(ApplicationError) as exc,
+        ):
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+        assert exc.value.non_retryable
+        assert exc.value.type == "AccessDenied"
+        assert exc.value.details == ({"thread_id": "t-new"},)
+        pause.assert_awaited_once()
+        assert pause.await_args.args[0] == "sched-daily"
+
+    async def test_temporary_identity_error_retries_without_pausing(self):
+        self.runner.run.side_effect = errors.DelegationUnavailable()
+        with (
+            patch("deep_agent.temporal.activities._pause_schedule") as pause,
+            pytest.raises(ApplicationError) as exc,
+        ):
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+        assert not exc.value.non_retryable
+        pause.assert_not_awaited()
 
     async def test_resumes_from_old_heartbeat(self):
         self.info.heartbeat_details = ["t1", "r3"]  # older worker format
-        await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+        await run_agent_headless(
+            AgentCall(auth=AUTH, agent="a", message="hi", timeout=300)
+        )
         resume = self.runner.run.call_args.kwargs["resume_from"]
         assert (resume.thread_id, resume.run_id, resume.approvals) == ("t1", "r3", 0)
         assert self._req().timeout_s == 300
@@ -108,7 +148,9 @@ class TestRunAgentHeadless:
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 1100.0
             self.info.heartbeat_details = ["t1", "r3", 4, 1000.0]
-            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            await run_agent_headless(
+                AgentCall(auth=AUTH, agent="a", message="hi", timeout=300)
+            )
             beat = self.runner_cls.call_args.kwargs["heartbeat"]
             beat("t1", "r4", 5)
         assert self.runner.run.call_args.kwargs["resume_from"].approvals == 4
@@ -124,7 +166,9 @@ class TestRunAgentHeadless:
         self.info.scheduled_time = datetime.fromtimestamp(1000.0, tz=UTC)
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 1120.0
-            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            await run_agent_headless(
+                AgentCall(auth=AUTH, agent="a", message="hi", timeout=300)
+            )
             self.runner_cls.call_args.kwargs["heartbeat"]("t1", "r1", 0)
         assert self.runner.run.call_args.kwargs["resume_from"] is None
         assert self._req().timeout_s == 180  # 120s of 300s already used
@@ -138,20 +182,24 @@ class TestRunAgentHeadless:
         self.info.heartbeat_details = ["t1", "r3"]  # older worker: no start time
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 1050.0
-            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            await run_agent_headless(
+                AgentCall(auth=AUTH, agent="a", message="hi", timeout=300)
+            )
         assert self._req().timeout_s == 250
 
     async def test_retry_after_timeout_gets_no_new_time(self):
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 2000.0
             self.info.heartbeat_details = ["t1", "r3", 0, 1000.0]
-            await run_agent_headless(AgentCall(agent="a", message="hi", timeout=300))
+            await run_agent_headless(
+                AgentCall(auth=AUTH, agent="a", message="hi", timeout=300)
+            )
         assert self._req().timeout_s == 0  # checked once, never approved again
 
     async def test_heartbeat_wired(self):
         with patch("deep_agent.temporal.activities.time") as clock:
             clock.time.return_value = 1234.0
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         beat = self.runner_cls.call_args.kwargs["heartbeat"]
         beat("t1", "r1", 0)
         self.activity.heartbeat.assert_called_with("t1", "r1", 0, 1234.0)
@@ -164,6 +212,7 @@ class TestRunAgentHeadless:
             s.HEADLESS_POLL_INTERVAL_SECONDS = 1.0
             await run_agent_headless(
                 AgentCall(
+                    auth=AUTH,
                     agent="a",
                     message="hi",
                     approve_policy={"mode": "allowlist", "tools": ["x"]},
@@ -183,7 +232,7 @@ class TestRunAgentHeadless:
             stop_reason=StopReason.MCP_AUTH_REQUIRED,
             detail="connect jira",
         )
-        resp = await run_agent_headless(AgentCall(agent="a", message="hi"))
+        resp = await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert resp.error == "Stopped (mcp_auth_required): connect jira"
         assert resp.raw["stop_reason"] == "mcp_auth_required"
 
@@ -191,14 +240,14 @@ class TestRunAgentHeadless:
         self.runner.run.return_value = RunResult(
             "t1", "r1", "timeout", detail="run exceeded 10s"
         )
-        resp = await run_agent_headless(AgentCall(agent="a", message="hi"))
+        resp = await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert resp.error == "Agent run timeout: run exceeded 10s"
 
     @pytest.mark.parametrize(("status", "retryable"), [(401, False), (503, True)])
     async def test_loopback_error(self, status, retryable):
         self.runner.run.side_effect = LoopbackError(status, "x")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.non_retryable is (not retryable)
 
 
@@ -208,10 +257,7 @@ class TestFailureCarriesThreadId:
         self.info = MagicMock(workflow_run_id="wf-run", heartbeat_details=[], attempt=1)
         with (
             patch("deep_agent.temporal.activities.activity") as act,
-            patch(
-                "deep_agent.temporal.activities.get_auth_provider",
-                return_value=MagicMock(enabled=False),
-            ),
+            patch("deep_agent.temporal.activities._RunTokens") as tokens_cls,
             patch("deep_agent.headless.runner.HeadlessRunner") as runner_cls,
             patch("deep_agent.headless.client.LoopbackClient") as client_cls,
         ):
@@ -219,6 +265,7 @@ class TestFailureCarriesThreadId:
             client_cls.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
             client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
             runner_cls.return_value.thread_id = ""
+            tokens_cls.return_value.aclose = AsyncMock()
             self.runner_cls = runner_cls
             yield
 
@@ -239,7 +286,7 @@ class TestFailureCarriesThreadId:
             "t-live", httpx.ReadError("connection reset")
         )
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert not exc.value.non_retryable
         assert "ReadError" in str(exc.value)
@@ -247,7 +294,7 @@ class TestFailureCarriesThreadId:
     async def test_error_details_include_thread_seen_in_heartbeat(self):
         self._runner_failing_after_heartbeat("t-live")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert exc.value.non_retryable
 
@@ -259,7 +306,7 @@ class TestFailureCarriesThreadId:
 
         self.runner_cls.return_value.run = run
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-new"},)
         assert exc.value.non_retryable
 
@@ -269,7 +316,7 @@ class TestFailureCarriesThreadId:
     async def test_malformed_response_carries_thread_and_is_retryable(self, error):
         self._runner_failing_after_heartbeat("t-live", error)
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert not exc.value.non_retryable
 
@@ -277,5 +324,5 @@ class TestFailureCarriesThreadId:
         self.info.heartbeat_details = ["t-prev", "r0"]
         self._runner_failing_after_heartbeat(None)
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(agent="a", message="hi"))
+            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
         assert exc.value.details == ({"thread_id": "t-prev"},)

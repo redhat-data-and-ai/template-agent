@@ -22,7 +22,7 @@ from deep_agent.temporal.tools.workflow_tools import (
     workflow_name,
 )
 
-OWNER = Owner(sub="owner-sub", email="jdoe@redhat.com", preferred_username="jdoe")
+OWNER = Owner(sub="owner-sub", email="jdoe@example.com", preferred_username="jdoe")
 SALES = AgentNamespace(agent="sales-agent", org="acme")
 SALES_MEMO = {"agent": "sales-agent", "org": "acme", "owner": "owner-sub"}
 

@@ -1,4 +1,4 @@
-"""Temporal activities — invoke agent directly (same pod).
+"""Temporal activities: run the agent in this pod as the owner, with the SA token.
 
   - run_agent_headless: run the agent to completion, auto-approving HITL
     pauses by policy (shared ``deep_agent.headless`` runner). Heartbeats
@@ -6,30 +6,113 @@
     resumes the same run and keeps the approval and time budgets.
   - update_thread_status: PATCH thread metadata with workflow_status
 
-The Worker calls the agent at localhost (same pod) with auth tokens
-so the agent can forward them to downstream services (MCP, SSO).
+Calls go to this pod's Aegra authenticated as the schedule's owner, with the
+service account's token (delegation tickets, see ``identity.run_identity``).
+Identity failures that the owner must fix pause the schedule and fail the run
+without retry.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Any
 
 import httpx
+import jwt
+import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.temporal.client import get_auth_provider
-from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.constants import (
+    DELEGATION_TICKET_TTL_SECONDS,
+    LOOPBACK_HTTP_TIMEOUT_SECONDS,
+)
+from deep_agent.temporal.identity.entities import RunReference
+from deep_agent.temporal.identity.errors import IdentityError
+from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
+    RunAuth,
     StatusUpdateInput,
     StepResponse,
 )
 
+logger = structlog.get_logger()
+
+
+def _loopback_url() -> str:
+    return f"http://127.0.0.1:{identity.settings.agent_port}"
+
+
+async def _pause_schedule(schedule_id: str, reason: str) -> None:
+    """Pause the schedule so it stops failing on every tick.
+
+    Keeps the schedule's note (``name | cron | created_by``); the reason is
+    logged instead.
+    """
+    if not schedule_id:
+        return
+    from deep_agent.temporal.tools.workflow_tools import pause_workflow
+
+    result = await pause_workflow(schedule_id)
+    if result.get("status") == "success":
+        logger.warning(
+            "schedule_paused_auth_failure", schedule_id=schedule_id, reason=reason
+        )
+    else:
+        logger.error("schedule_pause_failed", schedule_id=schedule_id, reason=reason)
+
+
+def _is_temporary(exc: IdentityError) -> bool:
+    """Not the owner's fault and may recover by itself.
+
+    5xx identity errors: scheduling disabled (config), SSO, Vault or Redis
+    unavailable. These fail the run and are retried; the schedule stays
+    active. Everything else (owner lost access, SA removed or rejected) is
+    permanent and pauses the schedule.
+    """
+    return int(exc.status_code) >= 500
+
+
+async def _identity_failure(
+    exc: IdentityError, auth: RunAuth, details: dict[str, str] | None = None
+) -> ApplicationError:
+    """Turn an identity error into the activity's failure.
+
+    Permanent errors pause the schedule and are not retried.
+    """
+    reason = f"{type(exc).__name__}: {exc}"
+    temporary = _is_temporary(exc)
+    if not temporary:
+        await _pause_schedule(auth.schedule_id, reason)
+    args: tuple[Any, ...] = (reason, details) if details else (reason,)
+    return ApplicationError(*args, type=type(exc).__name__, non_retryable=not temporary)
+
+
+@asynccontextmanager
+async def _agent(
+    auth: RunAuth, timeout: int = LOOPBACK_HTTP_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Client for this pod's Aegra, authenticated as owner + SA."""
+    try:
+        async with identity.run_identity.headers(
+            auth.owner, auth.service_account
+        ) as headers:
+            async with httpx.AsyncClient(
+                base_url=_loopback_url(), headers=headers, timeout=timeout
+            ) as client:
+                yield client
+    except IdentityError as exc:
+        raise await _identity_failure(exc, auth) from None
+
 
 @activity.defn
 async def update_thread_status(update: StatusUpdateInput) -> None:
-    """PATCH thread metadata with workflow_status (success/failed).
+    """Set ``workflow_status`` in thread metadata.
 
     Transient failures (transport errors, 429, 5xx) raise a retryable
     ApplicationError so the workflow's retry policy gets another go; the
@@ -37,24 +120,19 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
     on retry, so they are logged and dropped.
     """
     try:
-        auth = get_auth_provider()
-        headers = await auth.agent_headers()
-        headers["Content-Type"] = "application/json"
-
-        async with httpx.AsyncClient(
-            timeout=10, verify=temporal_config.ssl_verify
-        ) as client:
+        async with _agent(update.auth) as client:
             resp = await client.patch(
-                f"{temporal_config.agent_base_url}/threads/{update.thread_id}",
-                headers=headers,
+                f"/threads/{update.thread_id}",
                 json={"metadata": {"workflow_status": update.workflow_status}},
             )
-    except Exception as exc:
+    except httpx.HTTPError as exc:
         activity.logger.warning(
             "Thread status update error",
             extra={"thread_id": update.thread_id, "error": str(exc)},
         )
-        raise ApplicationError(f"Thread status update error: {exc}") from exc
+        raise ApplicationError(
+            f"Thread status update error: {type(exc).__name__}: {exc}"
+        ) from exc
 
     if 200 <= resp.status_code < 300:
         activity.logger.info(
@@ -76,9 +154,93 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Identity for one long-running activity
+# ---------------------------------------------------------------------------
+
+# Renew this long before the ticket's TTL ends.
+_TICKET_RENEW_MARGIN_S = 60
+# Renew when the SA token in the ticket has less than this left. The broker
+# hands out tokens with at least its refresh skew (60s) left, so a fresh
+# ticket never looks stale straight away.
+_TOKEN_RENEW_MARGIN_S = 30
+
+
+def _bearer_expiry(authorization: str) -> float:
+    """``exp`` of a bearer JWT (wall clock), or 0 when it has none."""
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return 0.0
+    exp = claims.get("exp")
+    return float(exp) if isinstance(exp, (int, float)) else 0.0
+
+
+class _RunTokens:
+    """Loopback headers for a whole headless run, as owner + service account.
+
+    ``identity.run_identity.headers`` issues one delegation ticket (TTL
+    ``DELEGATION_TICKET_TTL_SECONDS``) carrying the SA token of that moment;
+    it suits short calls. A headless run can last up to an hour, so issue a
+    new ticket before the current one, or its token, gets close to expiry,
+    and revoke the old one. Implements ``headless.client.TokenSource``.
+    """
+
+    def __init__(
+        self, auth: RunAuth, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        """Bind to the run's owner and SA; nothing is issued until first use."""
+        self._auth = auth
+        self._clock = clock
+        self._session: AbstractAsyncContextManager[dict[str, str]] | None = None
+        self._headers: dict[str, str] | None = None
+        self._issued_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def headers(self) -> dict[str, str]:
+        """Current headers, renewing the ticket first when it is stale.
+
+        Raises:
+            IdentityError: the owner or SA can't be used (see ``_agent``).
+        """
+        async with self._lock:
+            if self._stale():
+                await self._renew()
+            assert self._headers is not None
+            return dict(self._headers)
+
+    def _stale(self) -> bool:
+        if self._headers is None:
+            return True
+        age = self._clock() - self._issued_at
+        if age >= DELEGATION_TICKET_TTL_SECONDS - _TICKET_RENEW_MARGIN_S:
+            return True
+        expiry = _bearer_expiry(self._headers.get("Authorization", ""))
+        return bool(expiry) and expiry - time.time() < _TOKEN_RENEW_MARGIN_S
+
+    async def _renew(self) -> None:
+        session = identity.run_identity.headers(
+            self._auth.owner, self._auth.service_account
+        )
+        headers = await session.__aenter__()
+        old, self._session = self._session, session
+        self._headers, self._issued_at = headers, self._clock()
+        if old is not None:
+            await old.__aexit__(None, None, None)  # revokes the old ticket
+
+    async def aclose(self) -> None:
+        """Revoke the current ticket (it would otherwise expire by TTL)."""
+        session, self._session = self._session, None
+        self._headers = None
+        if session is not None:
+            await session.__aexit__(None, None, None)
+
+
+# ---------------------------------------------------------------------------
 # Headless runner — one long-running activity with heartbeats
 # ---------------------------------------------------------------------------
 
+# Agent API errors a retry won't fix.
 _NON_RETRYABLE_HTTP = (400, 401, 403, 404)
 
 
@@ -114,13 +276,7 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     Stops (without retry) on MCP login prompts, disallowed tools, unknown
     interrupts and ``max_approvals``; the reason is returned as the step error.
     """
-    from deep_agent.headless.client import (
-        CallableToken,
-        LoopbackClient,
-        LoopbackError,
-        NoAuthToken,
-        TokenSource,
-    )
+    from deep_agent.headless.client import LoopbackClient, LoopbackError
     from deep_agent.headless.policy import (
         ApprovePolicy,
         agent_policy,
@@ -134,23 +290,22 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     )
     from deep_agent.src.settings import settings
 
-    auth = get_auth_provider()
-    tokens: TokenSource = (
-        CallableToken(auth.agent_headers) if auth.enabled else NoAuthToken()
-    )
-    sa_username = call.service_account or temporal_config.sa_username
     info = activity.info()
+    run_ref = RunReference(
+        schedule_id=call.auth.schedule_id,
+        workflow_id=info.workflow_id,
+        workflow_run_id=info.workflow_run_id,
+        step_id=call.step_id,
+    )
+    # Same labels as any scheduled run; the thread belongs to the owner (the
+    # identity in the delegation ticket), not to the service account.
+    metadata = ScheduledRunIdentity.thread_metadata(
+        call.auth.owner, call.auth.service_account, run_ref, call.workflow_name
+    )
     requested = ApprovePolicy(**call.approve_policy) if call.approve_policy else None
     req = HeadlessRequest(
-        run_body=build_run_body(
-            message=call.message, configurable={"user_id": sa_username}
-        ),
-        metadata={
-            "user_identity": sa_username,
-            "source": "temporal_workflow",
-            "workflow_name": call.workflow_name,
-            "workflow_run_id": info.workflow_run_id,
-        },
+        run_body=build_run_body(message=call.message, run_metadata=metadata),
+        metadata=metadata,
         policy=agent_policy().narrow(requested),
         auto_approve=True,
         max_approvals=clamp_max_approvals(call.max_approvals),
@@ -187,29 +342,37 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         seen["thread_id"] = thread_id
         activity.heartbeat(thread_id, run_id, approvals, started_at)
 
-    async with LoopbackClient(tokens) as client:
-        runner = HeadlessRunner(
-            client,
-            poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS,
-            heartbeat=_heartbeat,
-        )
-        try:
-            result = await runner.run(req, resume_from=resume_from)
-        except LoopbackError as exc:
-            raise ApplicationError(
-                f"Agent call failed: {exc}",
-                {"thread_id": seen["thread_id"] or runner.thread_id},
-                non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
-            ) from exc
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            # Transport failure (e.g. connection reset), or a malformed 2xx
-            # body (e.g. a token response without access_token): retryable,
-            # and still tells the workflow which thread to mark failed if
-            # retries run out.
-            raise ApplicationError(
-                f"Agent call failed: {type(exc).__name__}: {exc}",
-                {"thread_id": seen["thread_id"] or runner.thread_id},
-            ) from exc
+    tokens = _RunTokens(call.auth)
+    try:
+        async with LoopbackClient(tokens) as client:
+            runner = HeadlessRunner(
+                client,
+                poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS,
+                heartbeat=_heartbeat,
+            )
+            try:
+                result = await runner.run(req, resume_from=resume_from)
+            except IdentityError as exc:
+                raise await _identity_failure(
+                    exc, call.auth, {"thread_id": seen["thread_id"] or runner.thread_id}
+                ) from None
+            except LoopbackError as exc:
+                raise ApplicationError(
+                    f"Agent call failed: {exc}",
+                    {"thread_id": seen["thread_id"] or runner.thread_id},
+                    non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
+                ) from exc
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                # Transport failure (e.g. connection reset), or a malformed 2xx
+                # body (e.g. a token response without access_token): retryable,
+                # and still tells the workflow which thread to mark failed if
+                # retries run out.
+                raise ApplicationError(
+                    f"Agent call failed: {type(exc).__name__}: {exc}",
+                    {"thread_id": seen["thread_id"] or runner.thread_id},
+                ) from exc
+    finally:
+        await tokens.aclose()
 
     raw = result.as_dict()
     if result.status == "success":

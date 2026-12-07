@@ -70,6 +70,17 @@ class TestBlueprintWorkflowQuery:
         assert wf.status().current_step == "running"
 
 
+AUTH = {
+    "owner": {
+        "sub": "owner-sub",
+        "email": "jdoe@example.com",
+        "preferred_username": "jdoe",
+    },
+    "service_account": "team-sa",
+    "schedule_id": "sched-test",
+}
+
+
 class TestBlueprintWorkflowRun:
     """Each agent step runs as one heartbeating run_agent_headless activity."""
 
@@ -105,7 +116,9 @@ class TestBlueprintWorkflowRun:
 
     async def test_success_uses_single_activity_and_marks_success(self):
         wf = BlueprintWorkflow()
-        result = await wf.run({"name": "wf", "prompt": "hello", "timeout_minutes": 2})
+        result = await wf.run(
+            {**AUTH, "name": "wf", "prompt": "hello", "timeout_minutes": 2}
+        )
 
         assert result.current_step == "completed"
         assert result.step_outputs["invoke"] == "AI response"
@@ -128,7 +141,7 @@ class TestBlueprintWorkflowRun:
             raw={"thread_id": "t1"},
         )
         wf = BlueprintWorkflow()
-        result = await wf.run({"name": "wf", "prompt": "hello"})
+        result = await wf.run({**AUTH, "name": "wf", "prompt": "hello"})
 
         assert result.current_step == "failed"
         assert "mcp_auth_required" in result.error
@@ -141,6 +154,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         await wf.run(
             {
+                **AUTH,
                 "name": "wf",
                 "prompt": "hello",
                 "approve_policy": {"mode": "allowlist", "tools": ["search"]},
@@ -155,6 +169,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         await wf.run(
             {
+                **AUTH,
                 "name": "wf",
                 "approve_policy": {"mode": "all"},
                 "steps": [
@@ -174,6 +189,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         result = await wf.run(
             {
+                **AUTH,
                 "name": "multi",
                 "steps": [
                     {"id": "step1", "type": "agent", "prompt": "hello"},
@@ -193,6 +209,7 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         result = await wf.run(
             {
+                **AUTH,
                 "name": "multi-fail",
                 "steps": [
                     {"id": "step1", "type": "agent", "prompt": "hello"},
@@ -207,15 +224,56 @@ class TestBlueprintWorkflowRun:
 
     async def test_retries_bounded_to_one(self):
         wf = BlueprintWorkflow()
-        await wf.run({"name": "zero-retry", "prompt": "hi", "retries": 0})
+        await wf.run({**AUTH, "name": "zero-retry", "prompt": "hi", "retries": 0})
         kwargs = next(c[2] for c in self.calls if c[0] is self._run_activity)
         assert kwargs["retry_policy"].maximum_attempts == 1
 
     async def test_no_steps_no_prompt(self):
         wf = BlueprintWorkflow()
-        result = await wf.run({"name": "empty"})
+        result = await wf.run({**AUTH, "name": "empty"})
         assert result.current_step == "completed"
         assert result.steps_completed == []
+        assert self.calls == []
+
+    async def test_run_auth_reaches_activity_and_status(self):
+        wf = BlueprintWorkflow()
+        await wf.run({**AUTH, "name": "wf", "prompt": "hello"})
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        status = next(c[1] for c in self.calls if c[0] is self._status_activity)
+        assert call.auth.owner.sub == "owner-sub"
+        assert call.auth.service_account == "team-sa"
+        assert call.auth.schedule_id == "sched-test"
+        assert status.auth == call.auth
+
+    async def test_unnamed_steps_get_distinct_ids(self):
+        """Two steps without id must not share a step id (and so a thread)."""
+        wf = BlueprintWorkflow()
+        result = await wf.run(
+            {
+                **AUTH,
+                "name": "unnamed",
+                "steps": [
+                    {"type": "agent", "prompt": "first"},
+                    {"type": "agent", "prompt": "second"},
+                ],
+            }
+        )
+        calls = [c[1] for c in self.calls if c[0] is self._run_activity]
+        assert [c.step_id for c in calls] == ["agent-0", "agent-1"]
+        assert result.steps_completed == ["agent-0", "agent-1"]
+
+    async def test_missing_owner_fails_without_fallback(self):
+        wf = BlueprintWorkflow()
+        result = await wf.run(
+            {"name": "legacy", "prompt": "hi", "service_account": "team-sa"}
+        )
+        assert result.current_step == "failed"
+        assert "service account" in result.error
+        assert self.calls == []
+
+    async def test_status_update_skipped_without_owner(self):
+        wf = BlueprintWorkflow()
+        await wf._update_status("thread-1", "success")  # no owner → no activity
         assert self.calls == []
 
 
@@ -263,7 +321,7 @@ class TestHeadlessActivityFailure:
             yield
 
     async def test_thread_marked_failed_from_error_details(self):
-        result = await BlueprintWorkflow().run({"name": "wf", "prompt": "hi"})
+        result = await BlueprintWorkflow().run({**AUTH, "name": "wf", "prompt": "hi"})
         assert result.current_step == "failed"
         assert self.status_calls == [("t-failed", "failed")]
 

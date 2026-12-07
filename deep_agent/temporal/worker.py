@@ -19,6 +19,8 @@ from deep_agent.temporal.activities import (
 )
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.constants import VAULT_BACKEND_LOCAL
 from deep_agent.temporal.identity.errors import SchedulingDisabled
 from deep_agent.temporal.tools.workflow_tools import agent_task_queue
 from deep_agent.temporal.workflow import BlueprintWorkflow
@@ -45,6 +47,7 @@ async def _run_worker() -> None:
     except SchedulingDisabled as exc:
         logger.error("temporal_worker_disabled", reason=str(exc))
         return
+    _warn_if_local_vault()
     backoff = _INITIAL_BACKOFF_S
     attempt = 0
     while True:
@@ -99,6 +102,29 @@ async def _run_worker() -> None:
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
+
+
+def _warn_if_local_vault() -> None:
+    """Warn that the local vault only works with one pod.
+
+    It stores SA credentials on this pod's disk. With more than one pod, a
+    service account registered on one pod is missing on the others, so their
+    runs fail and the schedule is paused. Use the HashiCorp backend (or a
+    shared volume) when running several pods.
+    """
+    try:
+        backend = identity.settings.vault_backend
+    except SchedulingDisabled:
+        return
+    if backend == VAULT_BACKEND_LOCAL:
+        logger.warning(
+            "scheduling_local_vault",
+            message=(
+                "SCHEDULE_VAULT_BACKEND=local keeps service accounts on this "
+                "pod's disk; use 'hashicorp' (or a shared volume) when running "
+                "more than one pod"
+            ),
+        )
 
 
 def start_worker() -> None:
