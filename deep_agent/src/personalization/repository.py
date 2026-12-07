@@ -149,8 +149,8 @@ class PersonalizationRepository:
                 await conn.execute(CREATE_MEMORIES_TABLE)
                 await conn.execute(MIGRATE_MEMORIES_TABLE)
                 await conn.execute(CREATE_PREFERENCES_TABLE)
-                await conn.execute(MIGRATE_CONSENT_SCOPE)
                 await conn.execute(CREATE_CONSENT_TABLE)
+                await conn.execute(MIGRATE_CONSENT_SCOPE)
                 await conn.commit()
             _TABLES_ENSURED = True
             logger.info("Personalization tables ensured")

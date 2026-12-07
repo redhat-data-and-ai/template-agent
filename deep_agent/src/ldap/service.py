@@ -93,7 +93,7 @@ def _ensure_bound(last_attempt: bool = True) -> Any:
 
     tls_validate = ssl.CERT_REQUIRED if ldap_settings.LDAP_TLS_VERIFY else ssl.CERT_NONE
     ca_file = ldap_settings.LDAP_CA_CERT_PATH or None
-    if ca_file and not Path(ca_file).exists():
+    if ca_file and not Path(ca_file).is_file():
         ca_file = None
     tls = Tls(validate=tls_validate, ca_certs_file=ca_file)
     server = Server(
