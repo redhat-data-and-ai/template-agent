@@ -48,7 +48,11 @@ class TestEnforcement:
         request = MagicMock()
         request.headers = {"authorization": "Bearer x"}
         req = CreateWorkflowRequest(
-            name="wf", prompt="hi", cron="0 9 * * *", service_account="team-bot"
+            name="wf",
+            prompt="hi",
+            cron="0 9 * * *",
+            service_account="team-bot",
+            consent_accepted=True,
         )
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),

@@ -165,6 +165,33 @@ class TestBlueprintWorkflowRun:
         assert call.approve_policy == {"mode": "allowlist", "tools": ["search"]}
         assert call.max_approvals == 7
 
+    async def test_auto_approve_flag_reaches_activity(self):
+        wf = BlueprintWorkflow()
+        await wf.run({**AUTH, "name": "wf", "prompt": "hi", "auto_approve": False})
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.auto_approve is False
+
+    async def test_schedule_without_flag_keeps_auto_approving(self):
+        wf = BlueprintWorkflow()
+        await wf.run({**AUTH, "name": "wf", "prompt": "hi"})
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.auto_approve is True
+
+    async def test_step_auto_approve_overrides_blueprint(self):
+        wf = BlueprintWorkflow()
+        await wf.run(
+            {
+                **AUTH,
+                "name": "wf",
+                "auto_approve": False,
+                "steps": [
+                    {"id": "s1", "type": "agent", "prompt": "go", "auto_approve": True}
+                ],
+            }
+        )
+        call = next(c[1] for c in self.calls if c[0] is self._run_activity)
+        assert call.auto_approve is True
+
     async def test_step_level_policy_overrides_blueprint(self):
         wf = BlueprintWorkflow()
         await wf.run(

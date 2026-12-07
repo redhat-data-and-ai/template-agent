@@ -224,6 +224,13 @@ class TestRunAgentHeadless:
         assert req.policy.tools == ["x"]
         assert req.max_approvals == 1000
 
+    @pytest.mark.parametrize("flag", [True, False])
+    async def test_auto_approve_flag_passed_to_runner(self, flag):
+        await run_agent_headless(
+            AgentCall(auth=AUTH, agent="a", message="hi", auto_approve=flag)
+        )
+        assert self._req().auto_approve is flag
+
     async def test_stopped_returns_error(self):
         self.runner.run.return_value = RunResult(
             "t1",

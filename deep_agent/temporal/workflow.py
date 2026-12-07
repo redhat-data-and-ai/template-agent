@@ -116,6 +116,7 @@ class BlueprintWorkflow:
                 auth=self._auth,
                 approve_policy=blueprint.get("approve_policy"),
                 max_approvals=blueprint.get("max_approvals"),
+                auto_approve=blueprint.get("auto_approve", True),
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
@@ -157,6 +158,9 @@ class BlueprintWorkflow:
                     ),
                     max_approvals=step.get(
                         "max_approvals", blueprint.get("max_approvals")
+                    ),
+                    auto_approve=step.get(
+                        "auto_approve", blueprint.get("auto_approve", True)
                     ),
                 )
                 resp = await self._invoke_agent(call, retry)

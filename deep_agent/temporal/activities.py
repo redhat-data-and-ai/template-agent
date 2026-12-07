@@ -307,7 +307,7 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         run_body=build_run_body(message=call.message, run_metadata=metadata),
         metadata=metadata,
         policy=agent_policy().narrow(requested),
-        auto_approve=True,
+        auto_approve=call.auto_approve,
         max_approvals=clamp_max_approvals(call.max_approvals),
         timeout_s=call.timeout,
         # Stable across retries of this activity, unique per step and per run.

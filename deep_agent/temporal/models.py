@@ -30,6 +30,9 @@ class AgentCall(BaseModel):
     # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
     approve_policy: dict | None = None
     max_approvals: int | None = None
+    # Blueprint "auto_approve" flag. False stops the run at the first approval
+    # prompt; schedules created before the flag existed keep auto-approving.
+    auto_approve: bool = True
 
 
 class StepResponse(BaseModel):
