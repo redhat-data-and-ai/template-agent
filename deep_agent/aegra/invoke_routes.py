@@ -1,10 +1,11 @@
 """``POST /invoke`` — headless agent invocation with policy-based auto-approve.
 
-External callers (scripts, CI, webhooks) reach this through Gateway → Agent
-Engine, which only forwards. All execution and auto-approve logic lives in
+For external callers (scripts, CI, webhooks), directly or through a proxy in
+front of the agent. All execution and auto-approve logic lives in
 ``deep_agent.headless`` and is shared with the Temporal worker.
 
-Disabled unless ``HEADLESS_INVOKE_ENABLED=true``.
+Disabled unless ``HEADLESS_INVOKE_ENABLED=true``: the route is not registered
+at all (see ``http_app``), and the handler also refuses with 404.
 
 * **async** (``"async": true``): returns ``thread_id`` / ``run_id``
   immediately and keeps driving the run in the background. Poll
@@ -68,7 +69,7 @@ def _spawn(coro: Coroutine[Any, Any, None]) -> None:
 
 
 class InvokeBody(BaseModel):
-    """Request body; field names match Agent Engine's ``InvokeRequest``."""
+    """Request body for ``POST /invoke``. Unknown fields are ignored."""
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 

@@ -2,7 +2,7 @@
 
 One implementation shared by both headless entry points:
 
-* ``POST /invoke`` (external callers, forwarded by Agent Engine)
+* ``POST /invoke`` (external callers)
 * the Temporal worker (scheduled runs, in-process)
 
 Loop: start (or resume) a run on the agent's own API over loopback, wait for

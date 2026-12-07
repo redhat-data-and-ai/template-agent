@@ -279,9 +279,11 @@ if _temporal_cfg.enabled:
     app.include_router(workflow_router)
     app.add_exception_handler(IdentityError, identity_error_handler)
 
-from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
+if settings.HEADLESS_INVOKE_ENABLED:
+    # Off: no route at all (absent from the API docs), not just a 404.
+    from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
 
-app.include_router(invoke_router)
+    app.include_router(invoke_router)
 
 
 @app.get("/version")

@@ -283,6 +283,50 @@ class TestSync:
         assert [p["type"] for p in payloads] == ["approved", "finished"]
 
 
+_ROUTE_PROBE = """
+import json
+from fastapi.testclient import TestClient
+from deep_agent.aegra.http_app import app
+r = TestClient(app).post("/invoke", json={})
+print("PROBE" + json.dumps({"in_docs": "/invoke" in app.openapi()["paths"],
+                            "status": r.status_code, "body": r.json()}))
+"""
+
+
+class TestRouteRegistration:
+    """The real app registers /invoke only when HEADLESS_INVOKE_ENABLED is on."""
+
+    @staticmethod
+    def _probe(enabled: bool) -> dict:
+        import os
+        import subprocess
+        import sys
+
+        # A fresh interpreter: http_app reads the flag once, at import.
+        env = {**os.environ, "HEADLESS_INVOKE_ENABLED": str(enabled).lower()}
+        out = subprocess.run(
+            [sys.executable, "-c", _ROUTE_PROBE],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
+        line = next(ln for ln in out.splitlines() if ln.startswith("PROBE"))
+        return json.loads(line[len("PROBE") :])
+
+    def test_disabled_route_is_not_registered(self):
+        probe = self._probe(False)
+        assert probe["in_docs"] is False
+        # A plain "no such route" 404, which proxies treat as "not available".
+        assert probe["status"] == 404
+        assert probe["body"] == {"detail": "Not Found"}
+
+    def test_enabled_route_is_registered(self):
+        probe = self._probe(True)
+        assert probe["in_docs"] is True
+        assert probe["status"] != 404  # reached the handler (rejected later)
+
+
 class TestAsgiDisconnect:
     """The real StreamingResponse path: the server reports http.disconnect."""
 
