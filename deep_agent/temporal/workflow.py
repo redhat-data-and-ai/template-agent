@@ -1,7 +1,8 @@
 """BlueprintWorkflow — single Temporal workflow that executes any workflow config.
 
 Step types:
-  - agent: invoke the agent directly (split activities)
+  - agent: invoke the agent directly (same pod) via the headless runner,
+    which auto-approves HITL pauses by policy
   - approval: human gate with Signals (zero CPU/RAM while waiting)
 """
 
@@ -15,16 +16,12 @@ from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
-        get_agent_result,
-        poll_agent_status,
-        submit_agent_invoke,
+        run_agent_headless,
         update_thread_status,
     )
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
-        PollInput,
-        ResultInput,
         RunAuth,
         StatusUpdateInput,
         StepResponse,
@@ -39,6 +36,33 @@ DEFAULT_RETRY = RetryPolicy(
     backoff_coefficient=2.0,
     maximum_interval=timedelta(minutes=1),
 )
+
+# Headroom beyond the agent timeout for cancel + bookkeeping.
+_HEADLESS_TIMEOUT_BUFFER_S = 120
+_HEADLESS_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
+
+
+def _thread_id_from_failure(exc: BaseException) -> str:
+    """Return the thread_id a failed headless activity left behind.
+
+    ``run_agent_headless`` raises ``ApplicationError(msg, {"thread_id": ...})``;
+    Temporal wraps it in an ``ActivityError`` whose ``cause`` carries the
+    details, so walk the cause chain. When the last attempt timed out instead
+    (no error raised), the ``TimeoutError`` cause carries the last heartbeat,
+    ``(thread_id, run_id, ...)``.
+    """
+    current: BaseException | None = exc
+    for _ in range(5):
+        if current is None:
+            break
+        for detail in getattr(current, "details", None) or ():
+            if isinstance(detail, dict) and detail.get("thread_id"):
+                return str(detail["thread_id"])
+        beat = getattr(current, "last_heartbeat_details", None) or ()
+        if beat and isinstance(beat[0], str) and beat[0]:
+            return beat[0]
+        current = getattr(current, "cause", None) or current.__cause__
+    return ""
 
 
 @workflow.defn
@@ -90,6 +114,9 @@ class BlueprintWorkflow:
                 timeout=timeout_s,
                 workflow_name=self._state.workflow_name,
                 auth=self._auth,
+                approve_policy=blueprint.get("approve_policy"),
+                max_approvals=blueprint.get("max_approvals"),
+                auto_approve=blueprint.get("auto_approve", True),
             )
             self._state.current_step = "invoke"
             resp = await self._invoke_agent(call, retry)
@@ -126,6 +153,15 @@ class BlueprintWorkflow:
                     step_id=step_id,
                     workflow_name=self._state.workflow_name,
                     auth=self._auth,
+                    approve_policy=step.get(
+                        "approve_policy", blueprint.get("approve_policy")
+                    ),
+                    max_approvals=step.get(
+                        "max_approvals", blueprint.get("max_approvals")
+                    ),
+                    auto_approve=step.get(
+                        "auto_approve", blueprint.get("auto_approve", True)
+                    ),
                 )
                 resp = await self._invoke_agent(call, retry)
                 if resp.error:
@@ -168,17 +204,17 @@ class BlueprintWorkflow:
         return self._state
 
     async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
-        """Submit -> poll -> get result using three separate activities.
+        """Run one agent step and record its status on the thread.
 
-        Each activity has its own retry and short timeout. Poll uses
-        workflow.sleep (deterministic replay safe) between attempts.
         Catches terminal activity failures (e.g. non-retryable 401) and
         records failed status on the thread before returning an error.
         """
         self._last_thread_id = ""
         try:
-            return await self._invoke_agent_inner(call, retry)
+            return await self._invoke_agent_headless(call, retry)
         except Exception as exc:
+            if not self._last_thread_id:
+                self._last_thread_id = _thread_id_from_failure(exc)
             if self._last_thread_id:
                 await self._update_status(self._last_thread_id, "failed")
             return StepResponse(
@@ -187,80 +223,29 @@ class BlueprintWorkflow:
                 error=f"Activity failed: {exc}",
             )
 
-    async def _invoke_agent_inner(
+    async def _invoke_agent_headless(
         self, call: AgentCall, retry: RetryPolicy
     ) -> StepResponse:
-        """Execute the submit/poll/get activity chain."""
-        submit = await workflow.execute_activity(
-            submit_agent_invoke,
+        """One heartbeating activity runs the agent and auto-approves by policy.
+
+        A single long-running activity keeps the event history small
+        (versus one activity per poll) and a retried attempt resumes from
+        its last heartbeat instead of starting a duplicate run.
+        """
+        resp: StepResponse = await workflow.execute_activity(
+            run_agent_headless,
             call,
-            start_to_close_timeout=timedelta(seconds=60),
+            start_to_close_timeout=timedelta(
+                seconds=call.timeout + _HEADLESS_TIMEOUT_BUFFER_S
+            ),
+            heartbeat_timeout=_HEADLESS_HEARTBEAT_TIMEOUT,
             retry_policy=retry,
         )
-        self._last_thread_id = submit.thread_id
-
-        poll_input = PollInput(
-            auth=call.auth,
-            agent=call.agent,
-            org=call.org,
-            environment=call.environment,
-            thread_id=submit.thread_id,
-            run_id=submit.run_id,
-        )
-
-        max_polls = call.timeout // 5
-        for _ in range(max_polls):
-            poll = await workflow.execute_activity(
-                poll_agent_status,
-                poll_input,
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=retry,
-            )
-
-            if poll.status in ("success", "completed"):
-                break
-
-            if poll.status in ("error", "failed"):
-                error_msg = "Agent failed"
-                if poll.run_data:
-                    error_msg = poll.run_data.get(
-                        "error_message", f"Failed: {poll.status}"
-                    )
-                await self._update_status(submit.thread_id, "failed")
-                return StepResponse(
-                    step_id=call.agent,
-                    output="",
-                    error=error_msg,
-                    raw=poll.run_data,
-                )
-
-            await workflow.sleep(timedelta(seconds=5))
-        else:
-            await self._update_status(submit.thread_id, "failed")
-            return StepResponse(
-                step_id=call.agent,
-                output="",
-                error=f"Polling timed out after {max_polls} attempts",
-            )
-
-        result_input = ResultInput(
-            auth=call.auth,
-            agent=call.agent,
-            org=call.org,
-            environment=call.environment,
-            thread_id=submit.thread_id,
-        )
-        result = await workflow.execute_activity(
-            get_agent_result,
-            result_input,
-            start_to_close_timeout=timedelta(seconds=30),
-            retry_policy=retry,
-        )
-        await self._update_status(
-            submit.thread_id, "failed" if result.error else "success"
-        )
-        result_response: StepResponse = result
-        return result_response
+        thread_id = str((resp.raw or {}).get("thread_id") or "")
+        self._last_thread_id = thread_id
+        if thread_id:
+            await self._update_status(thread_id, "failed" if resp.error else "success")
+        return resp
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""

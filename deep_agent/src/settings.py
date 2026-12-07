@@ -256,6 +256,18 @@ class Settings(BaseSettings):
     # ── CLI ───────────────────────────────────────────────────────────
     ENABLE_CLI: bool = Field(default=True)
 
+    # ── Headless invoke / auto-approve ────────────────────────────────
+    # POST /invoke is off by default: it lets callers auto-approve HITL
+    # tool calls without a human, so agents must opt in.
+    HEADLESS_INVOKE_ENABLED: bool = Field(default=False)
+    # Agent-level auto-approve policy; callers can only narrow it.
+    HEADLESS_APPROVE_MODE: Literal["all", "allowlist", "none"] = Field(default="all")
+    # Comma-separated tool names used when HEADLESS_APPROVE_MODE=allowlist.
+    HEADLESS_APPROVE_TOOLS: str = Field(default="")
+    HEADLESS_MAX_APPROVALS: int = Field(default=100, ge=1, le=1000)
+    HEADLESS_TIMEOUT_SECONDS: int = Field(default=300, ge=10, le=3600)
+    HEADLESS_POLL_INTERVAL_SECONDS: float = Field(default=5.0, gt=0, le=30)
+
     # ── Lifecycle Persistence ─────────────────────────────────────────
     LIFECYCLE_PERSISTENCE_ENABLED: bool = Field(default=True)
     LIFECYCLE_LEASE_SECONDS: int = Field(default=300)

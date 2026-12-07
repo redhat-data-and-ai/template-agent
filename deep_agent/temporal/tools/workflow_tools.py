@@ -200,6 +200,11 @@ async def create_workflow(
     ``owner`` comes from the caller's validated JWT; ``created_by`` in the
     schedule note is derived from it.
     """
+    from deep_agent.headless.preflight import unattended_blockers
+
+    blocker = unattended_blockers()
+    if blocker:
+        return {"status": "error", "message": blocker}
     created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()
