@@ -150,6 +150,7 @@ class TestExtractFromMessages:
                 "content": "",
                 "tool_calls": [
                     {"name": "write_todos", "args": {}},
+                    {"name": "clarify", "args": {"question": "Units?"}},
                     {"name": "calculate_bmi", "args": {"height_cm": 175}},
                 ],
             }

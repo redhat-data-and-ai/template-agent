@@ -510,7 +510,8 @@ def _build_default_subagent(
 
     from deep_agent.src.agent.clarify import attach_clarify
 
-    resolved_tools = attach_clarify(resolved_tools)
+    if resolved_tools:
+        resolved_tools = attach_clarify(resolved_tools)
 
     subagent_params: dict[str, Any] = {
         "name": name,
@@ -575,7 +576,8 @@ def _build_compiled_subagent(
 
     from deep_agent.src.agent.clarify import attach_clarify
 
-    resolved_tools = attach_clarify(resolved_tools)
+    if resolved_tools:
+        resolved_tools = attach_clarify(resolved_tools)
 
     create_kwargs = {
         "name": name,

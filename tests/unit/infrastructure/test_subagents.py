@@ -155,7 +155,6 @@ class TestLoadSubagents:
                 model=mock_model,
                 description="Test analyst",
                 system_prompt="Test prompt",
-                tools=[clarify],
             )
 
     def test_load_subagent_with_tools(self):
@@ -277,7 +276,6 @@ class TestLoadSubagents:
                 model=mock_model,
                 description="Analyst",
                 system_prompt="Prompt",
-                tools=[clarify],
                 skills=["/skills/bmi-report"],
             )
 
@@ -374,7 +372,6 @@ class TestLoadSubagents:
                 model=mock_model,
                 description="Analyst",
                 system_prompt="Prompt",
-                tools=[clarify],
             )
 
     def test_load_subagent_uses_empty_description_when_missing(self):
@@ -422,7 +419,6 @@ class TestLoadSubagents:
                 model=mock_model,
                 description="",
                 system_prompt="Prompt",
-                tools=[clarify],
             )
 
 

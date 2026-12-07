@@ -262,6 +262,7 @@ _INTERNAL_TOOLS = {
     "glob",  # filesystem
     "execute_command",  # shell
     "compact_conversation",  # memory management
+    "clarify",  # question pause, not a scored tool
 }
 MAX_HITL_APPROVALS = 50
 AGENT_BASE_URL = "http://localhost:5002"

@@ -155,7 +155,7 @@ def build_user_identity_middleware() -> Any | None:
 #: ``excluded_tools`` can be recognised rather than flagged as a typo.
 #: Filesystem tool names are discovered from FilesystemMiddleware itself.
 _KNOWN_NON_FS_TOOLS: frozenset[str] = frozenset(
-    {"write_todos", "task", "compact_conversation"}
+    {"write_todos", "task", "compact_conversation", "clarify"}
 )
 
 
