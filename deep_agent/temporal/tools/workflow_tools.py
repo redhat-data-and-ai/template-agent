@@ -475,8 +475,10 @@ async def update_workflow(
                 blueprint["notification"] = notification
                 changed = True
 
-            if changed and isinstance(action, ScheduleActionStartWorkflow):
-                action.args = [blueprint]
+            if isinstance(action, ScheduleActionStartWorkflow):
+                if changed:
+                    action.args = [blueprint]
+                action.task_queue = temporal_config.task_queue
 
             if cron is not None:
                 schedule.spec = ScheduleSpec(cron_expressions=[cron])
