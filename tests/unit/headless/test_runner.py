@@ -376,8 +376,12 @@ class TestIdempotency:
         client.latest = "r1"
         latest_run = client.latest_run
 
+        calls = []
+
         async def slow_latest_run(thread_id):
-            clock.now += 4
+            if not calls:  # only the recovery lookup is slow
+                clock.now += 4
+            calls.append(thread_id)
             return await latest_run(thread_id)
 
         client.latest_run = slow_latest_run
@@ -644,3 +648,96 @@ class TestInFlightResume:
         runner = _runner(client)
         await runner.run(_req())
         assert await runner.in_flight_resume(1) == ""
+
+
+def _chain_client(statuses: dict, states: dict) -> FakeClient:
+    """r3 resumes r2, which resumes r1 (two approvals already made)."""
+    client = FakeClient(
+        {"r1": ["interrupted"], "r2": ["interrupted"], **statuses}, states
+    )
+    client.run_tags = {
+        "r2": ["headless_resume_of:r1"],
+        "r3": ["headless_resume_of:r2"],
+    }
+    client.latest = client.current = "r3"
+    return client
+
+
+class TestReusedRunApprovals:
+    """start() reusing a resumed run counts the approvals already made."""
+
+    async def test_reuse_counts_resume_depth(self):
+        client = _chain_client(
+            {"r3": ["interrupted"]}, {"r3": _interrupt_state("tool")}
+        )
+        result = await _runner(client).run(_req(idempotency_key="k1", max_approvals=2))
+        assert result.stop_reason == StopReason.MAX_APPROVALS_EXCEEDED
+        assert result.approvals == 2
+        assert client.started == []  # no resume past the limit
+
+    async def test_reuse_under_limit_keeps_approving(self):
+        client = _chain_client(
+            {"r3": ["interrupted"], "r4": ["success"]},
+            {"r3": _interrupt_state("tool"), "r4": DONE_STATE},
+        )
+        client.next_runs = iter(["r4"])
+        result = await _runner(client).run(_req(idempotency_key="k1", max_approvals=3))
+        assert result.status == "success"
+        assert result.approvals == 3
+
+    async def test_missing_parent_stops_the_walk(self):
+        client = _chain_client(
+            {"r3": ["interrupted"]}, {"r3": _interrupt_state("tool")}
+        )
+        get_run = client.get_run
+
+        async def r1_gone(thread_id, run_id):
+            if run_id == "r1":
+                raise LoopbackError(404, "gone")
+            return await get_run(thread_id, run_id)
+
+        client.get_run = r1_gone
+        runner = _runner(client)
+        await runner.start(_req(idempotency_key="k1"))
+        assert runner._reused_approvals == 2  # hops counted, not the lookup
+
+
+class TestRecoveryKeepalive:
+    """Recovery walks heartbeat so a long chain doesn't time the activity out."""
+
+    async def test_resume_depth_beats_before_any_resume_point(self):
+        client = _chain_client({"r3": ["success"]}, {"r3": DONE_STATE})
+        beats: list = []
+        runner = _runner(client, beats=beats)
+        await runner.start(_req(idempotency_key="k1"))
+        assert beats and all(b == ("", "", 0) for b in beats)
+
+    async def test_follow_resumes_repeats_last_point(self):
+        client = _chain_client({"r3": ["success"]}, {"r3": DONE_STATE})
+        client.latest = "r3"
+        beats: list = []
+        await _runner(client, beats=beats).run(
+            _req(), resume_from=ResumePoint("t1", "r1", approvals=0)
+        )
+        assert beats[0] == ("t1", "r1", 0)  # keep-alive before first poll
+
+
+class TestRecordNewerRun:
+    """_record must not overwrite a newer run's status on the thread."""
+
+    async def test_skips_when_newer_run_exists(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+        client.latest = "r9"  # e.g. a user resumed the thread meanwhile
+        result = await _runner(client).run(_req())
+        assert result.status == "success"
+        assert client.patched == []
+
+    async def test_records_when_lookup_fails(self):
+        client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
+
+        async def broken(thread_id):
+            raise LoopbackError(503, "down")
+
+        client.latest_run = broken
+        await _runner(client).run(_req())
+        assert client.patched and client.patched[-1]["headless_run_id"] == "r1"

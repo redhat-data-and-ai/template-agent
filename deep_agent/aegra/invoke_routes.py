@@ -22,7 +22,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -251,11 +251,47 @@ async def invoke(
 
     if body.async_mode:
         return _start_background(runner, client, req, thread_id, run_id)
-    return StreamingResponse(
-        _stream(runner, client, req, thread_id, run_id),
+    state = _DriveState(run_id)
+    return _HeadlessStream(
+        _stream(runner, client, req, thread_id, run_id, state=state),
+        on_unread=lambda: _abandon(
+            None, runner, client, thread_id, state, "client_disconnected"
+        ),
+        state=state,
         media_type="text/event-stream",
         headers={"X-Thread-ID": thread_id},
     )
+
+
+class _HeadlessStream(StreamingResponse):
+    """SSE response that still cleans up when its body is never read.
+
+    ``_stream`` owns cleanup once it runs, but it only runs when the server
+    first reads the body. If the caller disconnects before that (e.g. while
+    the response headers are being sent), the generator never starts and the
+    run would be left going with an open client. ``on_unread`` covers that.
+    """
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        on_unread: Callable[[], Coroutine[Any, Any, None]],
+        state: _DriveState,
+        **kwargs: Any,
+    ) -> None:
+        """Wrap ``content``; ``state.started`` tells whether it was read."""
+        super().__init__(content, **kwargs)
+        self._on_unread = on_unread
+        self._state = state
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        """Send the response; clean up if the body was never started."""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if not self._state.started:
+                _spawn(self._on_unread())
 
 
 def _start_background(
@@ -307,6 +343,7 @@ class _DriveState:
 
     def __init__(self, run_id: str) -> None:
         self.current = run_id
+        self.started = False  # _stream has begun (it then owns cleanup)
         self.finished = False
         self.reason = "client_disconnected"
 
@@ -390,9 +427,12 @@ async def _stream(
     req: HeadlessRequest,
     thread_id: str,
     run_id: str,
+    *,
+    state: _DriveState | None = None,
 ) -> AsyncIterator[bytes]:
+    state = state or _DriveState(run_id)
+    state.started = True
     out: asyncio.Queue[bytes | None] = asyncio.Queue()
-    state = _DriveState(run_id)
     driver = asyncio.create_task(
         _drive_stream(runner, client, req, thread_id, run_id, out, state)
     )
@@ -462,17 +502,21 @@ async def _active_run(client: LoopbackClient, thread_id: str, run_id: str) -> st
 
 
 async def _abandon(
-    driver: asyncio.Task[None],
+    driver: asyncio.Task[None] | None,
     runner: HeadlessRunner,
     client: LoopbackClient,
     thread_id: str,
     state: _DriveState,
     reason: str,
 ) -> None:
-    """Cancel an unfinished sync run and record why it stopped."""
+    """Cancel an unfinished sync run and record why it stopped.
+
+    ``driver`` is None when the stream never started (nothing to stop yet).
+    """
     try:
-        driver.cancel()
-        await asyncio.gather(driver, return_exceptions=True)
+        if driver is not None:
+            driver.cancel()
+            await asyncio.gather(driver, return_exceptions=True)
         if state.finished:
             # The driver finished the run while we were stopping it.
             return

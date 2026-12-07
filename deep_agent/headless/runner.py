@@ -193,6 +193,10 @@ class HeadlessRunner:
         # A resume POST still in flight when drive() was cancelled (see
         # in_flight_resume).
         self._resume_task: asyncio.Future[dict[str, Any]] | None = None
+        # Approvals already spent by the run start() reused (see start()).
+        self._reused_approvals = 0
+        # Last resume point heartbeated; repeated by _keepalive().
+        self._last_beat: tuple[str, str, int] | None = None
         self._poll = poll_interval
         self._heartbeat = heartbeat
         self._clock = clock
@@ -221,8 +225,14 @@ class HeadlessRunner:
                 latest = await self._client.latest_run(thread_id)
                 if latest and latest.get("run_id"):
                     run_id = str(latest["run_id"])
+                    # It may be a resume: each hop back to the first run is
+                    # an approval that attempt already made.
+                    self._reused_approvals = await self._resume_depth(thread_id, latest)
                     logger.info(
-                        "headless_run_reused", thread_id=thread_id, run_id=run_id
+                        "headless_run_reused",
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        approvals=self._reused_approvals,
                     )
                     return thread_id, run_id
         run = await self._client.start_run(thread_id, req.run_body)
@@ -250,12 +260,16 @@ class HeadlessRunner:
         if resume_from:
             thread_id, run_id = resume_from.thread_id, resume_from.run_id
             approvals_used = resume_from.approvals
+            # Keep-alives during the walk repeat this point, so a crash
+            # mid-walk recovers from the same place.
+            self._last_beat = (thread_id, run_id, approvals_used)
             # Approvals made after the last heartbeat (which still names an
             # older run) aren't counted yet: follow our own resumes forward.
             run_id, unrecorded = await self._follow_resumes(thread_id, run_id)
             approvals_used += unrecorded
         else:
             thread_id, run_id = await self.start(req)
+            approvals_used = self._reused_approvals
         result: RunResult | None = None
         async for event in self.drive(
             req, thread_id, run_id, approvals_used=approvals_used, deadline=deadline
@@ -284,8 +298,44 @@ class HeadlessRunner:
             hops += 1
             if parent == run_id:
                 return newest, hops
+            self._keepalive()
             current = await self._client.get_run(thread_id, parent)
         return run_id, 0
+
+    async def _resume_depth(self, thread_id: str, run: dict[str, Any]) -> int:
+        """Count resume hops from ``run`` back to the run that started it all.
+
+        Each hop is one approval. Stops at the first run without our resume
+        tag (the original run), at a missing run, or at ``_MAX_RESUME_HOPS``.
+        """
+        hops = 0
+        current: dict[str, Any] | None = run
+        while current and hops < _MAX_RESUME_HOPS:
+            parent = resumed_from(current)
+            if not parent:
+                break
+            hops += 1
+            self._keepalive()
+            try:
+                current = await self._client.get_run(thread_id, parent)
+            except LoopbackError:
+                break  # parent gone: count what we could see
+        return hops
+
+    def _beat(self, thread_id: str, run_id: str, approvals: int) -> None:
+        """Heartbeat a resume point and remember it for keep-alives."""
+        self._last_beat = (thread_id, run_id, approvals)
+        if self._heartbeat:
+            self._heartbeat(thread_id, run_id, approvals)
+
+    def _keepalive(self) -> None:
+        """Heartbeat during long lookups without moving the resume point.
+
+        Repeats the last point, or an empty one before there is any (which a
+        retry treats as "no heartbeat" and recovers through ``start()``).
+        """
+        if self._heartbeat:
+            self._heartbeat(*(self._last_beat or ("", "", 0)))
 
     async def drive(
         self,
@@ -462,8 +512,7 @@ class HeadlessRunner:
     ) -> str | None:
         """Poll until the run leaves pending/running; None on timeout."""
         while True:
-            if self._heartbeat:
-                self._heartbeat(thread_id, run_id, approvals)
+            self._beat(thread_id, run_id, approvals)
             try:
                 run = await self._client.get_run(thread_id, run_id)
                 status = str(run.get("status") or "")
@@ -488,6 +537,21 @@ class HeadlessRunner:
         status: str = result.status
         if result.stop_reason:
             status = f"stopped:{result.stop_reason.value}"
+        try:
+            latest = await self._client.latest_run(result.thread_id)
+        except (LoopbackError, httpx.HTTPError):
+            latest = None  # can't tell: record anyway
+        latest_id = str((latest or {}).get("run_id") or "")
+        if latest_id and latest_id != result.run_id:
+            # Same rule as abandon cleanup: a newer run owns the thread now,
+            # and its status must not be overwritten by ours.
+            logger.info(
+                "headless_record_skipped_newer_run",
+                thread_id=result.thread_id,
+                run_id=result.run_id,
+                newer_run_id=latest_id,
+            )
+            return
         try:
             await self._client.patch_thread_metadata(
                 result.thread_id,

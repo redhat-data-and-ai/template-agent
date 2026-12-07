@@ -1,6 +1,7 @@
 """Tests for POST /invoke."""
 
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -376,6 +377,57 @@ class TestAsgiDisconnect:
 
         assert sent[0]["status"] == 200
         assert any(b"event: values" in m.get("body", b"") for m in sent)
+        assert client.cancelled == ["r1"]
+        assert client.patched == [
+            {
+                "headless_status": "cancelled:client_disconnected",
+                "headless_run_id": "r1",
+            }
+        ]
+        assert client.closed
+
+
+class TestUnreadStream:
+    """The caller leaves before the server reads the body: no run left behind."""
+
+    async def test_disconnect_before_body_cancels_run(self, env):
+        drive_started = []
+
+        async def drive(req, thread_id, run_id):
+            drive_started.append(True)  # pragma: no cover
+            yield RunEvent("run_started", "r1")  # pragma: no cover
+
+        env.runner.drive = drive
+        client = FakeClient()
+        body = json.dumps({"message": "hi"}).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                raise OSError("client gone")  # dropped before the body
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/invoke",
+            "raw_path": b"/invoke",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"host", b"test")],
+            "client": ("127.0.0.1", 1234),
+            "server": ("test", 80),
+        }
+        with patch(f"{M}.LoopbackClient", return_value=client):
+            with contextlib.suppress(Exception):
+                await env.app(scope, receive, send)
+            await asyncio.gather(*list(invoke_routes._background_tasks))
+
+        assert drive_started == []  # the stream never started
         assert client.cancelled == ["r1"]
         assert client.patched == [
             {
