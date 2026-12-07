@@ -8,10 +8,10 @@ from deep_agent.temporal.config import TemporalConfig, _slugify
 
 class TestSlugify:
     def test_basic(self):
-        assert _slugify("aurora-dva-test") == "aurora-dva-test"
+        assert _slugify("acme-sales-bot") == "acme-sales-bot"
 
     def test_uppercase(self):
-        assert _slugify("Aurora-DVA-Test") == "aurora-dva-test"
+        assert _slugify("Acme-Sales-Bot") == "acme-sales-bot"
 
     def test_special_chars(self):
         assert _slugify("my_agent.v2!") == "my-agent-v2"
@@ -96,12 +96,12 @@ class TestTemporalConfig:
             assert cfg.namespace == "custom-ns"
 
     def test_task_queue_derived_from_agent(self):
-        env = {"DEPLOYED_AGENT_ORG": "aurora", "DEPLOYED_AGENT_NAME": "dva-test"}
+        env = {"DEPLOYED_AGENT_ORG": "acme", "DEPLOYED_AGENT_NAME": "sales-bot"}
         with patch.dict(os.environ, env, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             os.environ.pop("TEMPORAL_NAMESPACE", None)
             cfg = TemporalConfig()
-            assert cfg.task_queue == "aurora--dva-test-tq"
+            assert cfg.task_queue == "acme--sales-bot-tq"
 
     def test_task_queue_explicit_override(self):
         with patch.dict(os.environ, {"TEMPORAL_TASK_QUEUE": "custom-q"}, clear=False):
@@ -117,16 +117,16 @@ class TestTemporalConfig:
             assert cfg.task_queue == "--local-agent-tq"
 
     def test_task_queue_no_collision_hyphenated_names(self):
-        env1 = {"DEPLOYED_AGENT_ORG": "aurora", "DEPLOYED_AGENT_NAME": "hr-bot"}
-        env2 = {"DEPLOYED_AGENT_ORG": "aurora-hr", "DEPLOYED_AGENT_NAME": "bot"}
+        env1 = {"DEPLOYED_AGENT_ORG": "acme", "DEPLOYED_AGENT_NAME": "hr-bot"}
+        env2 = {"DEPLOYED_AGENT_ORG": "acme-hr", "DEPLOYED_AGENT_NAME": "bot"}
         with patch.dict(os.environ, env1, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             q1 = TemporalConfig().task_queue
         with patch.dict(os.environ, env2, clear=False):
             os.environ.pop("TEMPORAL_TASK_QUEUE", None)
             q2 = TemporalConfig().task_queue
-        assert q1 == "aurora--hr-bot-tq"
-        assert q2 == "aurora-hr--bot-tq"
+        assert q1 == "acme--hr-bot-tq"
+        assert q2 == "acme-hr--bot-tq"
         assert q1 != q2
 
     def test_agent_name_from_env(self):

@@ -40,7 +40,7 @@ class TemporalConfig:
     def namespace(self) -> str:
         """Temporal namespace scoped to this agent.
 
-        Defaults to ``{org}-{agent}`` (e.g. ``aurora-local-agent``).
+        Defaults to ``{org}-{agent}`` (e.g. ``acme-sales-bot``).
         Override with ``TEMPORAL_NAMESPACE`` for custom naming.
         """
         explicit = os.environ.get("TEMPORAL_NAMESPACE", "")
@@ -53,8 +53,8 @@ class TemporalConfig:
         """Task queue the Worker polls. Defaults to {org}--{agent}-tq for isolation.
 
         Uses '--' between org and agent to avoid collisions when names contain
-        hyphens (e.g., aurora/hr-bot → aurora--hr-bot-tq vs aurora-hr/bot →
-        aurora-hr--bot-tq).
+        hyphens (e.g., acme/hr-bot → acme--hr-bot-tq vs acme-hr/bot →
+        acme-hr--bot-tq).
         """
         explicit = os.environ.get("TEMPORAL_TASK_QUEUE")
         if explicit:
