@@ -23,7 +23,19 @@ def authorized_developer():
     container = MagicMock()
     container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
     container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
-    with patch("deep_agent.aegra.workflow_routes.identity", container):
+    mock_repo = MagicMock()
+    mock_repo.store_consent = AsyncMock()
+    with (
+        patch("deep_agent.aegra.workflow_routes.identity", container),
+        patch(
+            "deep_agent.aegra.workflow_routes.PersonalizationRepository",
+            return_value=mock_repo,
+        ),
+        patch(
+            "deep_agent.aegra.workflow_routes.settings",
+            MagicMock(database_uri="postgresql://test/test"),
+        ),
+    ):
         yield container
 
 
@@ -162,7 +174,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            name="new-wf", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -186,7 +200,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            name="new-wf", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -213,7 +229,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            name="new-wf", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),

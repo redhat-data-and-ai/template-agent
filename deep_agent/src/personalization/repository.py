@@ -74,12 +74,28 @@ CREATE TABLE IF NOT EXISTS user_consents (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id     TEXT NOT NULL,
     action      TEXT NOT NULL CHECK (action IN ('approved', 'revoked')),
+    scope       TEXT NOT NULL DEFAULT 'general',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_user_consents_user_id
     ON user_consents (user_id);
 CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_created_at
     ON user_consents (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_scope
+    ON user_consents (user_id, scope, created_at DESC);
+"""
+
+MIGRATE_CONSENT_SCOPE = """
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'user_consents' AND column_name = 'scope'
+    ) THEN
+        ALTER TABLE user_consents ADD COLUMN scope TEXT NOT NULL DEFAULT 'general';
+        CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_scope
+            ON user_consents (user_id, scope, created_at DESC);
+    END IF;
+END $$;
 """
 
 _pool_registry: dict[str, AsyncConnectionPool] = {}
@@ -134,6 +150,7 @@ class PersonalizationRepository:
                 await conn.execute(MIGRATE_MEMORIES_TABLE)
                 await conn.execute(CREATE_PREFERENCES_TABLE)
                 await conn.execute(CREATE_CONSENT_TABLE)
+                await conn.execute(MIGRATE_CONSENT_SCOPE)
                 await conn.commit()
             _TABLES_ENSURED = True
             logger.info("Personalization tables ensured")
@@ -438,29 +455,39 @@ class PersonalizationRepository:
 
     # ── Consent ───────────────────────────────────────────────
 
-    async def store_consent(self, user_id: str, action: ConsentAction) -> ConsentRecord:
+    async def store_consent(
+        self, user_id: str, action: ConsentAction, scope: str = "general"
+    ) -> ConsentRecord:
         """Append a consent event (approved/revoked) for audit trail."""
         await self.ensure_tables()
-        record = ConsentRecord(user_id=user_id, action=action)
+        record = ConsentRecord(user_id=user_id, action=action, scope=scope)
         pool = await _get_pool(self._uri)
         async with pool.connection() as conn:
             await conn.execute(
-                "INSERT INTO user_consents (id, user_id, action, created_at) "
-                "VALUES (%s, %s, %s, %s)",
-                (str(record.id), record.user_id, record.action, record.created_at),
+                "INSERT INTO user_consents (id, user_id, action, scope, created_at) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    str(record.id),
+                    record.user_id,
+                    record.action,
+                    record.scope,
+                    record.created_at,
+                ),
             )
             await conn.commit()
         return record
 
-    async def get_consent_status(self, user_id: str) -> ConsentRecord | None:
-        """Return the most recent consent event for *user_id*, or None."""
+    async def get_consent_status(
+        self, user_id: str, scope: str = "general"
+    ) -> ConsentRecord | None:
+        """Return the most recent consent event for *user_id* and *scope*."""
         await self.ensure_tables()
         pool = await _get_pool(self._uri)
         async with pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM user_consents WHERE user_id = %s "
+                "SELECT * FROM user_consents WHERE user_id = %s AND scope = %s "
                 "ORDER BY created_at DESC LIMIT 1",
-                (user_id,),
+                (user_id, scope),
             )
             row = await cur.fetchone()
             if row:
