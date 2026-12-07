@@ -37,11 +37,21 @@ def client(authorizer):
     app.include_router(workflow_routes.router)
     app.add_exception_handler(IdentityError, identity_error_handler)
     container = MagicMock(authorizer=authorizer)
+    mock_repo = MagicMock()
+    mock_repo.store_consent = AsyncMock()
     with (
         patch.object(workflow_routes, "identity", container),
         patch.object(workflow_routes, "_check_temporal"),
         patch.object(
             workflow_routes, "count_user_workflows", AsyncMock(return_value=0)
+        ),
+        patch.object(
+            workflow_routes, "PersonalizationRepository", return_value=mock_repo
+        ),
+        patch.object(
+            workflow_routes,
+            "settings",
+            MagicMock(database_uri="postgresql://test/test"),
         ),
     ):
         yield TestClient(app)
@@ -63,6 +73,7 @@ class TestCreate:
                     "name": "daily",
                     "prompt": "hi",
                     "cron": "0 3 * * *",
+                    "consent_accepted": True,
                     "service_account": "team-bot",
                     "owner": {"sub": "mallory"},  # ignored
                 },
@@ -73,7 +84,12 @@ class TestCreate:
     def test_missing_sa_is_400(self, client):
         resp = client.post(
             "/api/workflows",
-            json={"name": "daily", "prompt": "hi", "cron": "* * * * *"},
+            json={
+                "name": "daily",
+                "prompt": "hi",
+                "cron": "* * * * *",
+                "consent_accepted": True,
+            },
         )
         assert resp.status_code == 400
 
@@ -85,6 +101,7 @@ class TestCreate:
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",
+                "consent_accepted": True,
                 "service_account": "x",
             },
         )
@@ -100,6 +117,7 @@ class TestDeveloperOnly:
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",
+                "consent_accepted": True,
                 "service_account": "team-bot",
             },
         )
@@ -325,6 +343,7 @@ class TestScheduleIdIsPerUser:
                     "name": "d",
                     "prompt": "hi",
                     "cron": "* * * * *",
+                    "consent_accepted": True,
                     "service_account": "team-bot",
                 },
             )

@@ -193,6 +193,7 @@ async def create_workflow(
     overlap_policy: str = "skip",
     paused: bool = False,
     notification: dict[str, Any] | None = None,
+    auto_approve: bool = False,
 ) -> dict[str, Any]:
     """Create a schedule that runs the agent on ``cron``.
 
@@ -244,6 +245,7 @@ async def create_workflow(
         }
         if notification:
             blueprint["notification"] = notification
+        blueprint["auto_approve"] = auto_approve
 
         await client.create_schedule(
             id=schedule_id,

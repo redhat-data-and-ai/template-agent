@@ -170,6 +170,7 @@ services:
       # volume here they land on the container filesystem and vanish on the
       # next restart, while POST /upload still returns 200.
       - agent_upload_data:/app/data
+      - agent_vault_data:/app/.vault
     networks:
       - agent-network
 
@@ -248,6 +249,8 @@ volumes:
   agent_pgvector_data:
     driver: local
   agent_redis_data:
+    driver: local
+  agent_vault_data:
     driver: local
 
 networks:
