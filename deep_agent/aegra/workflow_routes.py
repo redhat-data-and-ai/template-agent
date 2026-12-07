@@ -238,12 +238,12 @@ async def create_workflow(
     """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
     _validate_name(req.name)
+    owner = await identity.authorizer.authorize_schedule(request, req.service_account)
     if not req.consent_accepted:
         raise HTTPException(
             status_code=400,
             detail="You must accept the consent to use agent by SA triggering this workflow.",
         )
-    owner = await identity.authorizer.authorize_schedule(request, req.service_account)
     _schedule_id(owner.ldap_uid, req.name)  # 400 early if no valid ID can be built
 
     limit = temporal_config.max_workflows_per_user
