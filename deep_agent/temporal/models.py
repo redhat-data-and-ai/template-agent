@@ -26,6 +26,13 @@ class AgentCall(BaseModel):
     step_id: str = "invoke"
     workflow_name: str = ""
     auth: RunAuth
+    # Optional per-workflow auto-approve narrowing ({"mode", "tools"}); it can
+    # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
+    approve_policy: dict | None = None
+    max_approvals: int | None = None
+    # Blueprint "auto_approve" flag. False stops the run at the first approval
+    # prompt; schedules created before the flag existed keep auto-approving.
+    auto_approve: bool = True
 
 
 class StepResponse(BaseModel):
@@ -36,42 +43,6 @@ class StepResponse(BaseModel):
     output: str = ""
     raw: dict | None = None
     error: str | None = None
-
-
-class SubmitResult(BaseModel):
-    """Result from submitting an agent invoke."""
-
-    thread_id: str
-    run_id: str
-    invoke_data: dict | None = None
-
-
-class PollInput(BaseModel):
-    """Input for polling agent run status."""
-
-    auth: RunAuth
-    agent: str = ""
-    org: str = ""
-    environment: str = ""
-    thread_id: str
-    run_id: str
-
-
-class PollResult(BaseModel):
-    """Result from polling agent run status."""
-
-    status: str
-    run_data: dict | None = None
-
-
-class ResultInput(BaseModel):
-    """Input for getting agent result."""
-
-    auth: RunAuth
-    agent: str = ""
-    org: str = ""
-    environment: str = ""
-    thread_id: str
 
 
 class StatusUpdateInput(BaseModel):

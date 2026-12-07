@@ -1,4 +1,4 @@
-"""Unit tests for Temporal activities (in-process calls as owner + SA)."""
+"""Unit tests for Temporal activities: owner + SA identity and thread status."""
 
 from __future__ import annotations
 
@@ -13,13 +13,7 @@ from deep_agent.temporal import activities
 from deep_agent.temporal.identity import errors
 from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.identity.errors import AccessDenied
-from deep_agent.temporal.models import (
-    AgentCall,
-    PollInput,
-    ResultInput,
-    RunAuth,
-    StatusUpdateInput,
-)
+from deep_agent.temporal.models import RunAuth, StatusUpdateInput
 
 AUTH = RunAuth(
     owner=Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice"),
@@ -34,6 +28,9 @@ def _resp(status: int, body=None) -> httpx.Response:
         json=body if body is not None else {},
         request=httpx.Request("GET", "http://x"),
     )
+
+
+_STATUS = StatusUpdateInput(auth=AUTH, thread_id="t", workflow_status="success")
 
 
 @pytest.fixture()
@@ -61,115 +58,6 @@ def activity_info():
         yield info
 
 
-class TestSubmit:
-    async def test_creates_owner_thread_and_run(self, agent, activity_info):
-        agent.post = AsyncMock(side_effect=[_resp(200), _resp(200, {"run_id": "r1"})])
-        agent.get = AsyncMock(return_value=_resp(200, []))
-
-        result = await activities.submit_agent_invoke(
-            AgentCall(agent="a", message="hi", auth=AUTH)
-        )
-
-        assert result.run_id == "r1"
-        thread_call = agent.post.await_args_list[0]
-        assert thread_call.args[0] == "/threads"
-        body = thread_call.kwargs["json"]
-        assert body["if_exists"] == "do_nothing"
-        assert body["thread_id"] == result.thread_id
-        assert body["metadata"]["owner"] == "alice-sub"
-        assert body["metadata"]["actor"] == "team-bot"
-        assert body["metadata"]["source"] == "temporal_workflow"
-        assert "workflow_name" not in body["metadata"]
-
-    async def test_workflow_name_set_at_thread_creation(self, agent, activity_info):
-        agent.post = AsyncMock(side_effect=[_resp(200), _resp(200, {"run_id": "r1"})])
-        agent.get = AsyncMock(return_value=_resp(200, []))
-
-        await activities.submit_agent_invoke(
-            AgentCall(agent="a", message="hi", workflow_name="weekly-report", auth=AUTH)
-        )
-
-        thread_meta = agent.post.await_args_list[0].kwargs["json"]["metadata"]
-        run_meta = agent.post.await_args_list[1].kwargs["json"]["metadata"]
-        assert thread_meta["workflow_name"] == "weekly-report"
-        assert run_meta["workflow_name"] == "weekly-report"
-        agent.patch.assert_not_called()  # no separate metadata PATCH
-
-    async def test_retry_reuses_existing_run(self, agent, activity_info):
-        agent.post = AsyncMock(return_value=_resp(200))
-        agent.get = AsyncMock(return_value=_resp(200, [{"run_id": "existing"}]))
-
-        result = await activities.submit_agent_invoke(
-            AgentCall(agent="a", message="hi", auth=AUTH)
-        )
-
-        assert result.run_id == "existing"
-        assert agent.post.await_count == 1  # thread only, no second run
-
-    async def test_failed_run_list_retries_without_new_run(self, agent, activity_info):
-        """A lost creation response + failing list must not submit twice."""
-        agent.post = AsyncMock(return_value=_resp(200))
-        agent.get = AsyncMock(return_value=_resp(503))
-
-        with pytest.raises(ApplicationError) as exc:
-            await activities.submit_agent_invoke(
-                AgentCall(agent="a", message="hi", auth=AUTH)
-            )
-
-        assert not exc.value.non_retryable  # Temporal retries the step
-        assert agent.post.await_count == 1  # thread only, no run created
-
-    async def test_forbidden_is_non_retryable(self, agent, activity_info):
-        agent.post = AsyncMock(return_value=_resp(403))
-        with pytest.raises(ApplicationError) as exc:
-            await activities.submit_agent_invoke(
-                AgentCall(agent="a", message="hi", auth=AUTH)
-            )
-        assert exc.value.non_retryable
-
-
-class TestPollResultStatus:
-    async def test_poll(self, agent):
-        agent.get = AsyncMock(return_value=_resp(200, {"status": "success"}))
-        result = await activities.poll_agent_status(
-            PollInput(auth=AUTH, agent="a", thread_id="t", run_id="r")
-        )
-        assert result.status == "success"
-        agent.get.assert_awaited_once_with("/threads/t/runs/r")
-
-    async def test_result_last_ai_message(self, agent):
-        state = {
-            "values": {
-                "messages": [
-                    {"type": "human", "content": "q"},
-                    {"type": "ai", "content": "answer"},
-                ]
-            }
-        }
-        agent.get = AsyncMock(return_value=_resp(200, state))
-        result = await activities.get_agent_result(
-            ResultInput(auth=AUTH, agent="a", thread_id="t")
-        )
-        assert result.output == "answer"
-
-    async def test_result_http_error(self, agent):
-        agent.get = AsyncMock(return_value=_resp(500))
-        result = await activities.get_agent_result(
-            ResultInput(auth=AUTH, agent="a", thread_id="t")
-        )
-        assert "HTTP 500" in result.error
-
-    async def test_update_status(self, agent):
-        agent.patch = AsyncMock(return_value=_resp(200))
-        with patch.object(activities.activity, "logger"):
-            await activities.update_thread_status(
-                StatusUpdateInput(auth=AUTH, thread_id="t", workflow_status="success")
-            )
-        agent.patch.assert_awaited_once_with(
-            "/threads/t", json={"metadata": {"workflow_status": "success"}}
-        )
-
-
 class TestAuthFailure:
     async def test_identity_error_pauses_schedule_and_fails_run(self):
         run_identity = MagicMock()
@@ -187,9 +75,7 @@ class TestAuthFailure:
             patch.object(activities, "_pause_schedule", pause),
             pytest.raises(ApplicationError) as exc,
         ):
-            await activities.poll_agent_status(
-                PollInput(auth=AUTH, agent="a", thread_id="t", run_id="r")
-            )
+            await activities.update_thread_status(_STATUS)
 
         assert exc.value.non_retryable
         assert exc.value.type == "AccessDenied"
@@ -238,35 +124,6 @@ class TestHelpers:
                 assert client.headers["x-delegation-ticket"] == "t"
 
 
-class TestDirectInvokeBehaviour:
-    """Behaviour first covered by #517's tests, on the per-owner path."""
-
-    async def test_missing_run_id_is_a_clear_error(self, agent, activity_info):
-        agent.post = AsyncMock(side_effect=[_resp(200), _resp(200, {})])
-        agent.get = AsyncMock(return_value=_resp(200, []))
-        with pytest.raises(ApplicationError, match="no run_id"):
-            await activities.submit_agent_invoke(
-                AgentCall(agent="a", message="hi", auth=AUTH)
-            )
-
-    @pytest.mark.parametrize(("status", "retryable"), [(500, True), (401, False)])
-    async def test_poll_http_errors(self, agent, status, retryable):
-        agent.get = AsyncMock(return_value=_resp(status))
-        with pytest.raises(ApplicationError) as exc:
-            await activities.poll_agent_status(
-                PollInput(auth=AUTH, thread_id="t", run_id="r")
-            )
-        assert exc.value.non_retryable is (not retryable)
-
-    async def test_result_without_ai_message_falls_back(self, agent):
-        state = {"values": {"messages": [{"type": "human", "content": "q"}]}}
-        agent.get = AsyncMock(return_value=_resp(200, state))
-        result = await activities.get_agent_result(
-            ResultInput(auth=AUTH, thread_id="t")
-        )
-        assert result.output == "Agent completed"
-
-
 def _failing_identity(error: Exception) -> MagicMock:
     run_identity = MagicMock()
 
@@ -299,9 +156,7 @@ class TestWhichFailuresPause:
             patch.object(activities, "_pause_schedule", pause),
             pytest.raises(ApplicationError) as exc,
         ):
-            await activities.poll_agent_status(
-                PollInput(auth=AUTH, thread_id="t", run_id="r")
-            )
+            await activities.update_thread_status(_STATUS)
         assert not exc.value.non_retryable  # Temporal retries it
         assert exc.value.type == type(error).__name__
         pause.assert_not_awaited()  # schedule stays active
@@ -323,8 +178,158 @@ class TestWhichFailuresPause:
             patch.object(activities, "_pause_schedule", pause),
             pytest.raises(ApplicationError) as exc,
         ):
-            await activities.poll_agent_status(
-                PollInput(auth=AUTH, thread_id="t", run_id="r")
-            )
+            await activities.update_thread_status(_STATUS)
         assert exc.value.non_retryable
         pause.assert_awaited_once()
+
+
+class TestUpdateThreadStatus:
+    """Transient failures are retried by Temporal; other 4xx are dropped."""
+
+    async def test_patches_workflow_status(self, agent):
+        agent.patch = AsyncMock(return_value=_resp(200))
+        with patch.object(activities.activity, "logger"):
+            await activities.update_thread_status(_STATUS)
+        agent.patch.assert_awaited_once_with(
+            "/threads/t", json={"metadata": {"workflow_status": "success"}}
+        )
+
+    async def test_transport_error_is_retryable(self, agent):
+        agent.patch = AsyncMock(side_effect=httpx.ConnectError("refused"))
+        with (
+            patch.object(activities.activity, "logger"),
+            pytest.raises(ApplicationError) as err,
+        ):
+            await activities.update_thread_status(_STATUS)
+        assert not err.value.non_retryable
+        assert "ConnectError" in str(err.value)
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    async def test_transient_status_is_retryable(self, agent, status):
+        agent.patch = AsyncMock(return_value=_resp(status))
+        with (
+            patch.object(activities.activity, "logger"),
+            pytest.raises(ApplicationError) as err,
+        ):
+            await activities.update_thread_status(_STATUS)
+        assert not err.value.non_retryable
+        assert str(status) in str(err.value)
+
+    @pytest.mark.parametrize("status", [400, 403, 404])
+    async def test_client_error_is_logged_and_dropped(self, agent, status):
+        agent.patch = AsyncMock(return_value=_resp(status))
+        with patch.object(activities.activity, "logger") as log:
+            await activities.update_thread_status(_STATUS)
+        log.warning.assert_called_once()
+
+
+def _jwt(exp: float) -> str:
+    import jwt
+
+    return jwt.encode({"exp": exp}, "k" * 32, algorithm="HS256")
+
+
+class _Sessions:
+    """Fake ``run_identity.headers``: numbered tickets, records revokes."""
+
+    def __init__(self, token_exp: float | None = None, error=None):
+        self.issued = 0
+        self.revoked: list[str] = []
+        self.token_exp = token_exp
+        self.error = error
+
+    @asynccontextmanager
+    async def headers(self, _owner, _sa):
+        if self.error:
+            raise self.error
+        self.issued += 1
+        ticket = f"ticket-{self.issued}"
+        bearer = _jwt(self.token_exp) if self.token_exp else "opaque"
+        try:
+            yield {"x-delegation-ticket": ticket, "Authorization": f"Bearer {bearer}"}
+        finally:
+            self.revoked.append(ticket)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class TestRunTokens:
+    """One long headless activity renews its delegation ticket."""
+
+    @staticmethod
+    def _tokens(sessions, clock):
+        container = MagicMock(run_identity=sessions)
+        patcher = patch.object(activities, "identity", container)
+        patcher.start()
+        return activities._RunTokens(AUTH, clock=clock), patcher
+
+    async def test_reuses_ticket_while_fresh(self):
+        sessions, clock = _Sessions(), _Clock()
+        tokens, patcher = self._tokens(sessions, clock)
+        try:
+            first = await tokens.headers()
+            clock.now = 100
+            second = await tokens.headers()
+        finally:
+            patcher.stop()
+        assert first == second and sessions.issued == 1
+        assert first["x-delegation-ticket"] == "ticket-1"
+
+    async def test_renews_before_ticket_ttl_and_revokes_old(self):
+        from deep_agent.temporal.identity.constants import (
+            DELEGATION_TICKET_TTL_SECONDS,
+        )
+
+        sessions, clock = _Sessions(), _Clock()
+        tokens, patcher = self._tokens(sessions, clock)
+        try:
+            await tokens.headers()
+            clock.now = DELEGATION_TICKET_TTL_SECONDS - 30  # inside the margin
+            renewed = await tokens.headers()
+            await tokens.aclose()
+        finally:
+            patcher.stop()
+        assert renewed["x-delegation-ticket"] == "ticket-2"
+        assert sessions.revoked == ["ticket-1", "ticket-2"]
+
+    async def test_renews_when_sa_token_is_about_to_expire(self):
+        import time
+
+        sessions, clock = _Sessions(token_exp=time.time() + 10), _Clock()
+        tokens, patcher = self._tokens(sessions, clock)
+        try:
+            await tokens.headers()
+            sessions.token_exp = time.time() + 600  # broker hands a fresh one
+            renewed = await tokens.headers()
+            again = await tokens.headers()
+        finally:
+            patcher.stop()
+        assert renewed["x-delegation-ticket"] == "ticket-2"
+        assert again["x-delegation-ticket"] == "ticket-2"  # fresh: kept
+
+    async def test_aclose_without_use_does_nothing(self):
+        sessions = _Sessions()
+        tokens, patcher = self._tokens(sessions, _Clock())
+        try:
+            await tokens.aclose()
+        finally:
+            patcher.stop()
+        assert sessions.issued == 0 and sessions.revoked == []
+
+    async def test_identity_error_propagates(self):
+        tokens, patcher = self._tokens(_Sessions(error=AccessDenied("gone")), _Clock())
+        try:
+            with pytest.raises(AccessDenied):
+                await tokens.headers()
+        finally:
+            patcher.stop()
+
+    def test_bearer_expiry_of_non_jwt_is_zero(self):
+        assert activities._bearer_expiry("Bearer opaque") == 0.0
+        assert activities._bearer_expiry("Bearer " + _jwt(123)) == 123.0
