@@ -23,6 +23,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from deep_agent.src.personalization.repository import PersonalizationRepository
+from deep_agent.src.settings import settings
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.identity import identity
@@ -273,9 +275,6 @@ async def create_workflow(
             status_code=400,
             detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
         )
-
-    from deep_agent.src.personalization.repository import PersonalizationRepository
-    from deep_agent.src.settings import settings
 
     repo = PersonalizationRepository(settings.database_uri)
     await repo.store_consent(owner.ldap_uid, "approved", scope="workflow")

@@ -24,7 +24,19 @@ def authorized_developer():
     container = MagicMock()
     container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
     container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
-    with patch("deep_agent.aegra.workflow_routes.identity", container):
+    mock_repo = MagicMock()
+    mock_repo.store_consent = AsyncMock()
+    with (
+        patch("deep_agent.aegra.workflow_routes.identity", container),
+        patch(
+            "deep_agent.aegra.workflow_routes.PersonalizationRepository",
+            return_value=mock_repo,
+        ),
+        patch(
+            "deep_agent.aegra.workflow_routes.settings",
+            MagicMock(database_uri="postgresql://test/test"),
+        ),
+    ):
         yield container
 
 
@@ -39,7 +51,9 @@ class TestCreateWorkflowValidation:
     @pytest.mark.asyncio
     async def test_rejects_empty_cron(self):
         request = self._make_request()
-        req = CreateWorkflowRequest(name="test", prompt="hello", cron="")
+        req = CreateWorkflowRequest(
+            name="test", prompt="hello", cron="", consent_accepted=True
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -60,6 +74,7 @@ class TestCreateWorkflowValidation:
             name="test",
             prompt="hello",
             cron="",
+            consent_accepted=True,
             schedule=ScheduleConfig(cron="0 9 * * MON"),
         )
 
@@ -88,6 +103,7 @@ class TestCreateWorkflowValidation:
             name="test",
             prompt="hello",
             cron="0 9 * * *",
+            consent_accepted=True,
             schedule=ScheduleConfig(cron="0 9 * * *", overlap_policy="invalid"),
         )
 
@@ -111,6 +127,7 @@ class TestCreateWorkflowValidation:
             prompt="hello",
             description="A test workflow",
             cron="0 9 * * MON",
+            consent_accepted=True,
             schedule=ScheduleConfig(
                 cron="0 9 * * MON",
                 timezone="America/New_York",
