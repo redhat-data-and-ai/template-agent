@@ -63,6 +63,7 @@ class TestCreate:
                     "name": "daily",
                     "prompt": "hi",
                     "cron": "0 3 * * *",
+                    "consent_accepted": True,
                     "service_account": "team-bot",
                     "owner": {"sub": "mallory"},  # ignored
                 },
@@ -73,7 +74,12 @@ class TestCreate:
     def test_missing_sa_is_400(self, client):
         resp = client.post(
             "/api/workflows",
-            json={"name": "daily", "prompt": "hi", "cron": "* * * * *"},
+            json={
+                "name": "daily",
+                "prompt": "hi",
+                "cron": "* * * * *",
+                "consent_accepted": True,
+            },
         )
         assert resp.status_code == 400
 
@@ -85,6 +91,7 @@ class TestCreate:
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",
+                "consent_accepted": True,
                 "service_account": "x",
             },
         )
@@ -100,6 +107,7 @@ class TestDeveloperOnly:
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",
+                "consent_accepted": True,
                 "service_account": "team-bot",
             },
         )
@@ -325,6 +333,7 @@ class TestScheduleIdIsPerUser:
                     "name": "d",
                     "prompt": "hi",
                     "cron": "* * * * *",
+                    "consent_accepted": True,
                     "service_account": "team-bot",
                 },
             )

@@ -141,6 +141,7 @@ services:
       - REDIS_BROKER_ENABLED=true
       # Custom CA — mount a PEM at ./certs/ca.pem to trust corporate CAs
       - CUSTOM_CA_PATH=${CUSTOM_CA_PATH:-/etc/custom-ca/ca.pem}
+      - LDAP_CA_CERT_PATH=${LDAP_CA_CERT_PATH:-/etc/custom-ca/ca.pem}
       # OTEL (enable via env — make container sets these when Jaeger profile is active)
       - ENABLE_OTEL=${ENABLE_OTEL:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4317}
@@ -170,6 +171,7 @@ services:
       # volume here they land on the container filesystem and vanish on the
       # next restart, while POST /upload still returns 200.
       - agent_upload_data:/app/data
+      - agent_vault_data:/app/.vault
     networks:
       - agent-network
 
@@ -248,6 +250,8 @@ volumes:
   agent_pgvector_data:
     driver: local
   agent_redis_data:
+    driver: local
+  agent_vault_data:
     driver: local
 
 networks:

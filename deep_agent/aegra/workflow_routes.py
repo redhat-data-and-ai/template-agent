@@ -169,6 +169,14 @@ class CreateWorkflowRequest(BaseModel):
     retries: int = Field(default=3, ge=1)
     schedule: ScheduleConfig | None = None
     notification: NotificationConfig | None = None
+    auto_approve: bool = Field(
+        default=False,
+        description="Auto-approve HITL tool interrupts during headless execution",
+    )
+    consent_accepted: bool = Field(
+        default=False,
+        description="User must accept responsibility for automated execution by SA",
+    )
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -228,6 +236,11 @@ async def create_workflow(
     """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
     _validate_name(req.name)
+    if not req.consent_accepted:
+        raise HTTPException(
+            status_code=400,
+            detail="You must accept the consent to use agent by SA triggering this workflow.",
+        )
     owner = await identity.authorizer.authorize_schedule(request, req.service_account)
     _schedule_id(owner.ldap_uid, req.name)  # 400 early if no valid ID can be built
 
@@ -261,6 +274,12 @@ async def create_workflow(
             detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
         )
 
+    from deep_agent.src.personalization.repository import PersonalizationRepository
+    from deep_agent.src.settings import settings
+
+    repo = PersonalizationRepository(settings.database_uri)
+    await repo.store_consent(owner.ldap_uid, "approved", scope="workflow")
+
     result = await _create_wf(
         req.name,
         req.prompt,
@@ -275,6 +294,7 @@ async def create_workflow(
         overlap_policy=overlap_policy,
         paused=paused,
         notification=req.notification.model_dump() if req.notification else None,
+        auto_approve=req.auto_approve,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500

@@ -54,4 +54,5 @@ class ConsentRecord(BaseModel):
     id: uuid.UUID = Field(default_factory=uuid.uuid4)
     user_id: str
     action: ConsentAction
+    scope: str = "general"
     created_at: datetime = Field(default_factory=_utcnow)
