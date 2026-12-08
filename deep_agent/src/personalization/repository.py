@@ -81,8 +81,6 @@ CREATE INDEX IF NOT EXISTS idx_user_consents_user_id
     ON user_consents (user_id);
 CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_created_at
     ON user_consents (user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_scope
-    ON user_consents (user_id, scope, created_at DESC);
 """
 
 MIGRATE_CONSENT_SCOPE = """
@@ -92,10 +90,13 @@ DO $$ BEGIN
         WHERE table_name = 'user_consents' AND column_name = 'scope'
     ) THEN
         ALTER TABLE user_consents ADD COLUMN scope TEXT NOT NULL DEFAULT 'general';
-        CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_scope
-            ON user_consents (user_id, scope, created_at DESC);
     END IF;
 END $$;
+"""
+
+CREATE_CONSENT_SCOPE_IDX = """
+CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_scope
+    ON user_consents (user_id, scope, created_at DESC);
 """
 
 _pool_registry: dict[str, AsyncConnectionPool] = {}
@@ -151,6 +152,7 @@ class PersonalizationRepository:
                 await conn.execute(CREATE_PREFERENCES_TABLE)
                 await conn.execute(CREATE_CONSENT_TABLE)
                 await conn.execute(MIGRATE_CONSENT_SCOPE)
+                await conn.execute(CREATE_CONSENT_SCOPE_IDX)
                 await conn.commit()
             _TABLES_ENSURED = True
             logger.info("Personalization tables ensured")
