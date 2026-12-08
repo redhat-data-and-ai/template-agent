@@ -411,3 +411,29 @@ class TestRouteErrorHandling:
         ):
             resp = client.post("/api/workflows/daily/trigger")
         assert resp.status_code == 200
+
+
+class TestTemporalUnavailable:
+    def test_get_workflow_temporal_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "get_temporal_client",
+                AsyncMock(side_effect=Exception("connection refused")),
+            ),
+        ):
+            resp = client.get("/api/workflows/daily")
+        assert resp.status_code == 503
+
+    def test_list_runs_temporal_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "get_temporal_client",
+                AsyncMock(side_effect=Exception("connection refused")),
+            ),
+        ):
+            resp = client.get("/api/workflows/daily/runs")
+        assert resp.status_code == 503
