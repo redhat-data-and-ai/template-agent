@@ -406,7 +406,28 @@ async def send_notification(inp: NotificationInput) -> None:
         or (inp.status == "timed_out" and config.get("on_timeout", True))
     )
     if not should_notify:
+        activity.logger.info(
+            "notification_skipped_by_config",
+            extra={
+                "workflow_name": inp.workflow_name,
+                "status": inp.status,
+                "on_success": config.get("on_success", False),
+                "on_failure": config.get("on_failure", True),
+                "on_timeout": config.get("on_timeout", True),
+            },
+        )
         return
+
+    activity.logger.info(
+        "notification_sending",
+        extra={
+            "workflow_name": inp.workflow_name,
+            "status": inp.status,
+            "thread_id": inp.thread_id,
+            "recipients": config.get("email_recipients", ""),
+            "reason": inp.error_message[:100] if inp.error_message else "",
+        },
+    )
 
     await asyncio.to_thread(
         send_workflow_notification,
