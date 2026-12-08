@@ -9,10 +9,6 @@ early_access: true
 reviews:
   profile: assertive
   request_changes_workflow: false
-  base_branches:
-    - main
-    - deep-agent
-    - rc-.*
   high_level_summary: false
   poem: false
   review_status: false
