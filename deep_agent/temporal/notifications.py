@@ -107,8 +107,6 @@ def send_workflow_notification(
             logger.warning(
                 "notification_recipients_blocked",
                 workflow_name=workflow_name,
-                blocked=blocked,
-                allowed_domains=list(domain_set),
             )
             recipient_list = [r for r in recipient_list if r not in blocked]
             if not recipient_list:
@@ -173,14 +171,12 @@ def send_workflow_notification(
             logger.warning(
                 "notification_partially_refused",
                 workflow_name=workflow_name,
-                refused=list(refused.keys()),
             )
 
         logger.info(
             "notification_sent",
             workflow_name=workflow_name,
             status=status,
-            recipients=recipient_list,
         )
         return True
     except Exception as exc:

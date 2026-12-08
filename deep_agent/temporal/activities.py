@@ -431,7 +431,6 @@ async def send_notification(inp: NotificationInput) -> None:
             "workflow_name": inp.workflow_name,
             "status": inp.status,
             "thread_id": inp.thread_id,
-            "recipient_count": len((config.get("email_recipients") or "").split(",")),
         },
     )
 
