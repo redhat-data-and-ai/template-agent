@@ -185,6 +185,7 @@ def send_workflow_notification(
             workflow_name=workflow_name,
             status=status,
             smtp_host=host,
+            error_type=type(exc).__name__,
             error=str(exc),
         )
         return False
