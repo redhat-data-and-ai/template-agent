@@ -291,7 +291,8 @@ class BlueprintWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
         except Exception:
-            pass
+            workflow.logger.warning("notification_activity_failed")
+            self._state.notification_error = "Email notification failed"
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""

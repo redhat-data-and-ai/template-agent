@@ -304,6 +304,17 @@ async def create_workflow(
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
         raise HTTPException(status_code=status_code, detail=result["message"])
+
+    if limit > 0:
+        actual = await count_user_workflows(owner)
+        if actual > limit:
+            sid = _schedule_id(owner.ldap_uid, req.name)
+            await _delete_wf(sid)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
+            )
+
     return result
 
 
@@ -369,7 +380,7 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     except Exception as exc:
         if "not found" in str(exc).lower():
             raise HTTPException(status_code=404, detail="Workflow not found")
-        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
+        raise HTTPException(status_code=503, detail="Temporal unavailable")
 
     blueprint = _decode_blueprint(desc.schedule.action)
 
@@ -439,28 +450,48 @@ async def update_workflow(
 async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Delete a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
-    return await _delete_wf(sid)
+    result = await _delete_wf(sid)
+    if result.get("status") == "error":
+        raise HTTPException(
+            status_code=503, detail=result.get("message", "Delete failed")
+        )
+    return result
 
 
 @router.post("/{workflow_id}/trigger")
 async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Trigger an immediate workflow run."""
     _, sid = await _require_manager(request, workflow_id)
-    return await _trigger_wf(sid)
+    result = await _trigger_wf(sid)
+    if result.get("status") == "error":
+        raise HTTPException(
+            status_code=503, detail=result.get("message", "Trigger failed")
+        )
+    return result
 
 
 @router.post("/{workflow_id}/pause")
 async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Pause a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
-    return await _pause_wf(sid)
+    result = await _pause_wf(sid)
+    if result.get("status") == "error":
+        raise HTTPException(
+            status_code=503, detail=result.get("message", "Pause failed")
+        )
+    return result
 
 
 @router.post("/{workflow_id}/resume")
 async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Resume a paused workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
-    return await _resume_wf(sid)
+    result = await _resume_wf(sid)
+    if result.get("status") == "error":
+        raise HTTPException(
+            status_code=503, detail=result.get("message", "Resume failed")
+        )
+    return result
 
 
 @router.get("/{workflow_id}/runs", response_model=list[WorkflowRunSummary])
@@ -470,8 +501,8 @@ async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSumma
     safe_sid = sid.replace("\\", "\\\\").replace('"', '\\"')
     try:
         client = await get_temporal_client()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Temporal unavailable: {exc}")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Temporal unavailable")
     runs: list[WorkflowRunSummary] = []
     async for wf in client.list_workflows(
         query=f'TemporalScheduledById = "{safe_sid}"',
