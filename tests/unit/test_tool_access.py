@@ -282,7 +282,7 @@ class TestMisconfigurationIsLoud:
         """`task` and `write_todos` are real tools, just not filesystem ones."""
         with caplog.at_level(logging.WARNING):
             build_restricted_filesystem_middleware(
-                self._backend(), frozenset({"task", "write_todos", "delete"})
+                self._backend(), frozenset({"task", "write_todos", "clarify", "delete"})
             )
         assert "match no built-in tool" not in caplog.text
 

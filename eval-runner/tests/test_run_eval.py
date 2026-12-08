@@ -305,10 +305,28 @@ def test_collect_from_events_internal_tools_excluded() -> None:
                 "run_id": "r2",
                 "data": {"input": {}},
             },
-        )
+        ),
+        (
+            "events",
+            {
+                "event": "on_tool_start",
+                "name": "clarify",
+                "run_id": "r3",
+                "data": {"input": {"question": "Units?"}},
+            },
+        ),
+        (
+            "events",
+            {
+                "event": "on_tool_start",
+                "name": "calculate_bmi",
+                "run_id": "r4",
+                "data": {"input": {"height_cm": 175}},
+            },
+        ),
     ]
     texts, tcs, ctxs, _abc = run_eval._collect_from_events(events)
-    assert tcs == []
+    assert [tc["tool_name"] for tc in tcs] == ["calculate_bmi"]
 
 
 def test_collect_from_events_tool_result_captured_as_context() -> None:
