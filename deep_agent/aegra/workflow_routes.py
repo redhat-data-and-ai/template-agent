@@ -315,7 +315,8 @@ async def create_workflow(
             sid = _schedule_id(owner.ldap_uid, req.name)
             rollback = await _delete_wf(sid)
             if rollback.get("status") == "error":
-                logger.warning("workflow_quota_rollback_failed", schedule_id=sid)
+                logger.error("workflow_quota_rollback_failed", schedule_id=sid)
+                await _pause_wf(sid)
             raise HTTPException(
                 status_code=429,
                 detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
