@@ -400,6 +400,16 @@ async def send_notification(inp: NotificationInput) -> None:
     from deep_agent.temporal.notifications import send_workflow_notification
 
     config = inp.notification_config
+
+    channels = config.get("channels") or []
+    email_enabled = "email" in channels
+    if not email_enabled:
+        activity.logger.info(
+            "notification_skipped_email_disabled",
+            extra={"workflow_name": inp.workflow_name, "status": inp.status},
+        )
+        return
+
     should_notify = (
         (inp.status in ("success", "completed") and config.get("on_success"))
         or (inp.status in ("failed", "rejected") and config.get("on_failure", True))
@@ -411,9 +421,6 @@ async def send_notification(inp: NotificationInput) -> None:
             extra={
                 "workflow_name": inp.workflow_name,
                 "status": inp.status,
-                "on_success": config.get("on_success", False),
-                "on_failure": config.get("on_failure", True),
-                "on_timeout": config.get("on_timeout", True),
             },
         )
         return
@@ -424,8 +431,7 @@ async def send_notification(inp: NotificationInput) -> None:
             "workflow_name": inp.workflow_name,
             "status": inp.status,
             "thread_id": inp.thread_id,
-            "recipients": config.get("email_recipients", ""),
-            "reason": inp.error_message[:100] if inp.error_message else "",
+            "recipient_count": len((config.get("email_recipients") or "").split(",")),
         },
     )
 
@@ -434,11 +440,8 @@ async def send_notification(inp: NotificationInput) -> None:
         workflow_name=inp.workflow_name,
         status=inp.status,
         thread_id=inp.thread_id,
-        run_id=inp.run_id,
         error_message=inp.error_message,
-        output_preview=inp.output_preview,
         smtp_to=config.get("email_recipients", ""),
-        schedule_id=inp.schedule_id,
         agent_org=inp.agent_org,
         agent_name=inp.agent_name,
     )

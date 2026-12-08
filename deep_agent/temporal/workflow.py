@@ -268,27 +268,29 @@ class BlueprintWorkflow:
         """
         if not self._notification_config:
             return
+        channels = self._notification_config.get("channels") or []
+        if "email" not in channels:
+            return
         try:
-            info = workflow.info()
             await workflow.execute_activity(
                 send_notification,
                 NotificationInput(
                     workflow_name=self._state.workflow_name,
                     status=self._state.current_step,
                     thread_id=self._last_thread_id,
-                    run_id=info.run_id,
                     error_message=self._state.error or "",
-                    output_preview=self._last_output()[:200],
-                    schedule_id=self._auth.schedule_id if self._auth else "",
                     agent_org=self._blueprint.get("org", ""),
                     agent_name=self._blueprint.get("agent", ""),
                     notification_config=self._notification_config,
                 ),
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=DEFAULT_RETRY,
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=1),
             )
         except Exception:
-            pass
+            workflow.logger.warning(
+                "notification_activity_failed",
+                workflow_name=self._state.workflow_name,
+            )
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""

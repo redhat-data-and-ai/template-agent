@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import os
 import smtplib
+import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -30,11 +31,8 @@ def send_workflow_notification(
     workflow_name: str,
     status: str,
     thread_id: str = "",
-    run_id: str = "",
     error_message: str = "",
-    output_preview: str = "",
     smtp_to: str = "",
-    schedule_id: str = "",
     agent_org: str = "",
     agent_name: str = "",
 ) -> bool:
@@ -68,6 +66,25 @@ def send_workflow_notification(
     if not recipient_list:
         return False
 
+    allowed_domains = _env("SMTP_ALLOWED_DOMAINS", "").strip()
+    if allowed_domains:
+        domain_set = {
+            d.strip().lower() for d in allowed_domains.split(",") if d.strip()
+        }
+        blocked = [
+            r for r in recipient_list if r.split("@")[-1].lower() not in domain_set
+        ]
+        if blocked:
+            logger.warning(
+                "notification_recipients_blocked",
+                workflow_name=workflow_name,
+                blocked=blocked,
+                allowed_domains=list(domain_set),
+            )
+            recipient_list = [r for r in recipient_list if r not in blocked]
+            if not recipient_list:
+                return False
+
     status_label = {
         "success": "Completed Successfully",
         "completed": "Completed Successfully",
@@ -94,8 +111,9 @@ def send_workflow_notification(
         agent_ui = f"{agent_ui_base.rstrip('/')}/chat/{thread_id}"
 
     text_body = f"Workflow: {workflow_name}\nStatus: {status_label}\n"
-    if agent_org and agent_name:
-        text_body += f"Agent: {agent_org}/{agent_name}\n"
+    agent_display = f"{agent_org}/{agent_name}" if agent_org else agent_name
+    if agent_display:
+        text_body += f"Agent: {agent_display}\n"
     if thread_id:
         text_body += f"Thread ID: {thread_id}\n"
     if error_message:
@@ -142,13 +160,14 @@ def send_workflow_notification(
     msg.attach(MIMEText(html_body, "html"))
 
     try:
+        tls_ctx = ssl.create_default_context() if use_tls else None
         with (
-            smtplib.SMTP_SSL(host, port, timeout=15)
+            smtplib.SMTP_SSL(host, port, timeout=15, context=tls_ctx)
             if use_tls and port == 465
             else smtplib.SMTP(host, port, timeout=15)
         ) as smtp:
             if use_tls and port != 465:
-                smtp.starttls()
+                smtp.starttls(context=tls_ctx)
             if user and password:
                 smtp.login(user, password)
             refused = smtp.sendmail(sender, recipient_list, msg.as_string())
