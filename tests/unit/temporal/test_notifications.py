@@ -62,7 +62,6 @@ class TestSendNotification:
         body = mock_smtp.sendmail.call_args[0][2]
         assert "Failed" in body
         assert "Activity failed: timeout" in body
-        assert "Recommended actions" in body
 
     def test_sends_email_on_timeout(self):
         mock_smtp = MagicMock()
@@ -82,7 +81,6 @@ class TestSendNotification:
         assert result is True
         body = mock_smtp.sendmail.call_args[0][2]
         assert "Timed Out" in body
-        assert "timeout_minutes" in body
 
     def test_skips_when_smtp_not_configured(self, monkeypatch):
         monkeypatch.delenv("SMTP_HOST")
@@ -181,25 +179,6 @@ class TestSendNotification:
 
         body = mock_smtp.sendmail.call_args[0][2]
         assert "acme/bot" in body
-
-    def test_includes_output_preview_on_success(self):
-        mock_smtp = MagicMock()
-        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
-        mock_smtp.__exit__ = MagicMock(return_value=False)
-        mock_smtp.sendmail = MagicMock(return_value={})
-
-        with patch(
-            "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
-        ):
-            send_workflow_notification(
-                workflow_name="test-wf",
-                status="success",
-                output_preview="Your BMI is 23.5",
-                smtp_to="user@test.com",
-            )
-
-        body = mock_smtp.sendmail.call_args[0][2]
-        assert "Your BMI is 23.5" in body
 
     def test_tls_starttls(self, monkeypatch):
         monkeypatch.setenv("SMTP_USE_TLS", "true")

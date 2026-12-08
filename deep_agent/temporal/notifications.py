@@ -85,26 +85,6 @@ def send_workflow_notification(
         "rejected": "🚫",
     }.get(status, "ℹ️")
 
-    action_text = {
-        "failed": (
-            "Recommended actions:\n"
-            "1. Check the agent logs for the thread ID above\n"
-            "2. Review the error message for root cause\n"
-            "3. If SA credentials expired, rotate them in the Workflows UI\n"
-            "4. If the schedule was auto-paused, resume it after fixing the issue"
-        ),
-        "timed_out": (
-            "Recommended actions:\n"
-            "1. Increase timeout_minutes in the workflow settings\n"
-            "2. Check if the agent is stuck on an MCP tool that needs browser login\n"
-            "3. Review the thread in the UI for the last agent response"
-        ),
-        "rejected": (
-            "The workflow was rejected during an approval gate.\n"
-            "Review the rejection reason and re-submit if appropriate."
-        ),
-    }.get(status, "")
-
     subject = f"{status_emoji} [Temporal] Workflow {workflow_name} - {status_label}"
 
     agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "")
@@ -118,26 +98,17 @@ def send_workflow_notification(
         text_body += f"Agent: {agent_org}/{agent_name}\n"
     if thread_id:
         text_body += f"Thread ID: {thread_id}\n"
-    if run_id:
-        text_body += f"Run ID: {run_id}\n"
     if error_message:
         text_body += f"\nError: {error_message}\n"
-    if output_preview:
-        text_body += f"\nOutput:\n{output_preview[:500]}\n"
-    if action_text:
-        text_body += f"\n{action_text}\n"
     if agent_ui:
-        text_body += f"Agent UI: {agent_ui}\n"
+        text_body += f"\nView thread: {agent_ui}\n"
     text_body += "\n---\nAI Factory - Temporal Workflow Notifications"
 
     esc_name = html.escape(workflow_name)
     esc_status = html.escape(status_label)
     esc_thread = html.escape(thread_id)
-    esc_run = html.escape(run_id)
     esc_error = html.escape(error_message)
-    esc_output = html.escape(output_preview[:500])
     esc_agent = html.escape(f"{agent_org}/{agent_name}" if agent_org else agent_name)
-    esc_action = html.escape(action_text).replace("\n", "<br/>")
 
     status_color = {
         "failed": "#d32f2f",
@@ -155,11 +126,8 @@ def send_workflow_notification(
 <tr><td style="padding:6px 12px;color:#666;">Status</td><td style="padding:6px 12px;font-weight:bold;">{esc_status}</td></tr>
 {"<tr><td style='padding:6px 12px;color:#666;'>Agent</td><td style='padding:6px 12px;'>" + esc_agent + "</td></tr>" if esc_agent else ""}
 {"<tr><td style='padding:6px 12px;color:#666;'>Thread</td><td style='padding:6px 12px;'><code>" + esc_thread + "</code></td></tr>" if thread_id else ""}
-{"<tr><td style='padding:6px 12px;color:#666;'>Run</td><td style='padding:6px 12px;'><code>" + esc_run + "</code></td></tr>" if run_id else ""}
 </table>
 {"<div style='background:#ffebee;border-left:4px solid #d32f2f;padding:12px;margin:12px 0;border-radius:4px;'><strong>Error:</strong> " + esc_error + "</div>" if error_message else ""}
-{"<div style='background:#f5f5f5;padding:12px;margin:12px 0;border-radius:4px;'><strong>Output:</strong><pre style='margin:8px 0;white-space:pre-wrap;'>" + esc_output + "</pre></div>" if output_preview else ""}
-{"<div style='background:#fff3e0;border-left:4px solid #f57c00;padding:12px;margin:12px 0;border-radius:4px;'><strong>What to do:</strong><br/>" + esc_action + "</div>" if action_text else ""}
 {"<p>&#128172; <a href='" + html.escape(agent_ui) + "' style='color:#1976d2;'>View conversation thread</a></p>" if agent_ui else ""}
 </div>
 <hr style="border:none;border-top:1px solid #eee;margin:16px 0;"/>
