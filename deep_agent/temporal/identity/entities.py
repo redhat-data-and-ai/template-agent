@@ -78,13 +78,8 @@ class Owner:
 
     @property
     def ldap_uid(self) -> str:
-        """ID used for LDAP role lookup."""
+        """``preferred_username``, else ``sub``. LDAP lookups and thread labels."""
         return self.preferred_username or self.sub
-
-    @property
-    def email_local_part(self) -> str:
-        """``jdoe`` for ``jdoe@example.com``. Used as a thread label."""
-        return self.email.split("@", 1)[0] if self.email else self.ldap_uid
 
 
 @dataclass(frozen=True)
