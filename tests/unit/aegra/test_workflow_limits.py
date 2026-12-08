@@ -400,3 +400,44 @@ class TestGetQuota:
             await get_quota(self._make_request())
 
         count.assert_awaited_once_with(OWNER)
+
+    @pytest.mark.asyncio
+    async def test_post_create_rollback_delete_fails_pauses(self):
+        request = self._make_request()
+        from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
+
+        req = CreateWorkflowRequest(
+            name="new-wf", prompt="hello", cron="0 9 * * *", consent_accepted=True
+        )
+
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as mock_cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes._create_wf",
+                new_callable=AsyncMock,
+                return_value={"status": "success", "id": "sched-new-wf"},
+            ),
+            patch(
+                "deep_agent.aegra.workflow_routes.count_user_workflows",
+                new_callable=AsyncMock,
+                side_effect=[1, 3],
+            ),
+            patch(
+                "deep_agent.aegra.workflow_routes._delete_wf",
+                new_callable=AsyncMock,
+                return_value={"status": "error", "message": "delete failed"},
+            ),
+            patch(
+                "deep_agent.aegra.workflow_routes._pause_wf",
+                new_callable=AsyncMock,
+                return_value={"status": "success"},
+            ) as mock_pause,
+            pytest.raises(HTTPException) as exc,
+        ):
+            mock_cfg.enabled = True
+            mock_cfg.max_workflows_per_user = 2
+            await create_workflow(request, req)
+
+        assert exc.value.status_code == 429
+        mock_pause.assert_awaited_once()

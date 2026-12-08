@@ -311,3 +311,20 @@ class TestSendNotification:
         assert result is True
         recipients = mock_smtp.sendmail.call_args[0][1]
         assert recipients == ["good@acme.com"]
+
+    def test_partial_refusal_returns_false(self):
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+        mock_smtp.sendmail = MagicMock(return_value={"bad@test.com": (550, "rejected")})
+
+        with patch(
+            "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
+        ):
+            result = send_workflow_notification(
+                workflow_name="test-wf",
+                status="completed",
+                smtp_to="good@test.com, bad@test.com",
+            )
+
+        assert result is False
