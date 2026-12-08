@@ -23,6 +23,7 @@ test-unit:
   interruptible: true
   variables:
     GIT_DEPTH: 1
+    PYTEST_XDIST_AUTO_NUM_WORKERS: 4
   cache:
     key:
       files:
