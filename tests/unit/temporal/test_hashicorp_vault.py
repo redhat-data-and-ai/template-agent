@@ -38,6 +38,18 @@ class FakeVault:
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path
+        if path == "/v1/auth/approle/login":
+            body = json.loads(request.content)
+            if body != {"role_id": "role-1", "secret_id": "secret-1"}:
+                return httpx.Response(
+                    400, json={"errors": ["invalid role or secret ID"]}
+                )
+            self.logins += 1
+            token = f"approle-{self.logins}"
+            self.valid_tokens.add(token)
+            return httpx.Response(
+                200, json={"auth": {"client_token": token, "lease_duration": 3600}}
+            )
         if path == "/v1/auth/kubernetes/login":
             self.logins += 1
             token = f"k8s-{self.logins}"
@@ -213,6 +225,77 @@ class TestAuth:
         ):
             _store(FakeVault(), token="", k8s_role="sales-agent").read("alice", "x")
 
+    def test_approle_login_and_token_reuse(self):
+        fake = FakeVault()
+        store = _store(fake, approle_role_id="role-1", token="secret-1")
+        store.write("alice", ServiceAccountRecord("team-bot", "x"))
+        store.read("alice", "team-bot")
+        assert fake.logins == 1  # token cached between calls
+        assert fake.requests[0].url.path == "/v1/auth/approle/login"
+        assert fake.requests[-1].headers["X-Vault-Token"] == "approle-1"
+
+    def test_token_is_the_approle_secret_id(self):
+        fake = FakeVault()
+        store = _store(fake, token="secret-1", approle_role_id="role-1")
+        store.read("alice", "x")
+        # SCHEDULE_VAULT_TOKEN is the secret_id: sent to login, never as X-Vault-Token
+        assert json.loads(fake.requests[0].content)["secret_id"] == "secret-1"
+        assert all(r.headers.get("X-Vault-Token") != "secret-1" for r in fake.requests)
+        assert fake.logins == 1
+
+    def test_approle_wins_over_kubernetes(self):
+        fake = FakeVault()
+        _store(
+            fake,
+            token="secret-1",
+            k8s_role="sales-agent",
+            approle_role_id="role-1",
+        ).read("alice", "x")
+        assert fake.requests[0].url.path == "/v1/auth/approle/login"
+
+    def test_approle_relogin_once_on_403(self):
+        fake = FakeVault()
+        store = _store(fake, approle_role_id="role-1", token="secret-1")
+        store.read("alice", "x")
+        fake.valid_tokens.clear()  # token revoked
+        assert store.read("alice", "x") is None
+        assert fake.logins == 2
+
+    def test_approle_custom_mount_and_namespace(self):
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/v1/auth/corp-approle/login":
+                return httpx.Response(
+                    200, json={"auth": {"client_token": "t", "lease_duration": 60}}
+                )
+            return httpx.Response(404)
+
+        config = VaultConfig(
+            addr="https://v",
+            mount="secret",
+            prefix=PREFIX,
+            token="s",
+            approle_role_id="r",
+            approle_mount="corp-approle",
+            namespace="team-ns",
+        )
+        store = HashiCorpVaultStore(
+            config,
+            client=httpx.Client(
+                base_url="https://v", transport=httpx.MockTransport(handler)
+            ),
+        )
+        assert store.read("alice", "x") is None
+        assert seen[0].headers["X-Vault-Namespace"] == "team-ns"
+
+    def test_approle_bad_secret_is_503(self):
+        with pytest.raises(VaultAccessDenied):
+            _store(FakeVault(), approle_role_id="role-1", token="wrong").read(
+                "alice", "x"
+            )
+
     def test_unreachable_vault_is_503(self):
         def boom(_request):
             raise httpx.ConnectError("down")
@@ -241,6 +324,9 @@ class TestAuth:
         [
             VaultConfig(addr="", mount="secret", prefix=PREFIX, token="t"),
             VaultConfig(addr="https://v", mount="secret", prefix=PREFIX),
+            VaultConfig(
+                addr="https://v", mount="secret", prefix=PREFIX, approle_role_id="r"
+            ),
         ],
     )
     def test_misconfiguration_rejected(self, config):
@@ -252,6 +338,14 @@ class TestAuth:
             addr="https://v", mount="secret", prefix=PREFIX, token="s3cret"
         )
         assert "s3cret" not in repr(config)
+        approle = VaultConfig(
+            addr="https://v",
+            mount="secret",
+            prefix=PREFIX,
+            approle_role_id="r",
+            token="s3cret-id",
+        )
+        assert "s3cret-id" not in repr(approle)
 
 
 class TestReviewFixes:

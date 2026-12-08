@@ -37,6 +37,8 @@ THREAD_SOURCE_SCHEDULE = "temporal_workflow"  # value the UI groups on
 VAULT_BACKEND_LOCAL = "local"
 VAULT_BACKEND_HASHICORP = "hashicorp"
 VAULT_DEFAULT_KV_MOUNT = "secret"
+# Local backend folder when SCHEDULE_VAULT_PATH is empty.
+LOCAL_VAULT_DEFAULT_PATH = ".vault"
 VAULT_HTTP_TIMEOUT_SECONDS = 10
 VAULT_TOKEN_RENEW_SKEW_SECONDS = 60
 VAULT_K8S_JWT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"

@@ -4,8 +4,15 @@ Layout (``prefix`` defaults to ``<org|_>/<agent>/sa``)::
 
     <mount>/data/<prefix>/<owner sub>/<sa_name>   →  {"ciphertext": "..."}
 
-The pod authenticates as itself (static token or Kubernetes auth); the user
-only decides which folder is used, exactly as with ``LocalVault``.
+The pod authenticates as itself; the user only decides which folder is
+used, exactly as with ``LocalVault``. Auth method, first one configured wins:
+
+1. AppRole: ``approle_role_id``, with ``token`` as the secret_id
+2. Kubernetes: ``k8s_role``
+3. Static token: ``token``
+
+``token`` comes from ``SCHEDULE_VAULT_TOKEN``, the same setting the local
+backend uses for its folder token.
 
 Vault policy the pod needs::
 
@@ -60,6 +67,8 @@ class VaultConfig:
     token: str = field(default="", repr=False)
     k8s_role: str = ""
     k8s_auth_mount: str = "kubernetes"
+    approle_role_id: str = ""  # set → AppRole login, ``token`` is the secret_id
+    approle_mount: str = "approle"
     namespace: str = ""
     tls_verify: bool = True
 
@@ -71,9 +80,15 @@ class HashiCorpVaultStore(SecretStore):
         """``client`` is injectable for tests."""
         if not config.addr:
             raise RuntimeError("SCHEDULE_VAULT_ADDR is required for the Vault backend")
-        if not (config.token or config.k8s_role):
+        if config.approle_role_id and not config.token:
             raise RuntimeError(
-                "Set SCHEDULE_VAULT_TOKEN or SCHEDULE_VAULT_K8S_ROLE for the Vault backend"
+                "SCHEDULE_VAULT_TOKEN must hold the AppRole secret_id "
+                "when SCHEDULE_VAULT_ROLE_ID is set"
+            )
+        if not (config.approle_role_id or config.k8s_role or config.token):
+            raise RuntimeError(
+                "Set SCHEDULE_VAULT_ROLE_ID + SCHEDULE_VAULT_TOKEN (AppRole), "
+                "SCHEDULE_VAULT_K8S_ROLE or SCHEDULE_VAULT_TOKEN for the Vault backend"
             )
         self._cfg = config
         self._http = client or httpx.Client(
@@ -81,8 +96,14 @@ class HashiCorpVaultStore(SecretStore):
             timeout=VAULT_HTTP_TIMEOUT_SECONDS,
             verify=config.tls_verify,
         )
-        self._token = config.token
-        self._token_expires_at = float("inf") if config.token else 0.0
+        # AppRole / Kubernetes log in on first use; a static token never expires.
+        self._token = "" if self._logs_in else config.token
+        self._token_expires_at = 0.0 if self._logs_in else float("inf")
+
+    @property
+    def _logs_in(self) -> bool:
+        """True when the token comes from a login (AppRole or Kubernetes)."""
+        return bool(self._cfg.approle_role_id or self._cfg.k8s_role)
 
     # ── SecretStore ──────────────────────────────────────────────────────────
 
@@ -245,7 +266,7 @@ class HashiCorpVaultStore(SecretStore):
             except httpx.HTTPError as exc:
                 logger.error("vault_unreachable", reason=type(exc).__name__)
                 raise VaultAccessDenied() from None
-            if resp.status_code == _FORBIDDEN and attempt == 0 and self._cfg.k8s_role:
+            if resp.status_code == _FORBIDDEN and attempt == 0 and self._logs_in:
                 self._token_expires_at = 0.0  # token revoked or expired → log in again
                 continue
             if resp.is_success or resp.status_code in allow:
@@ -263,25 +284,36 @@ class HashiCorpVaultStore(SecretStore):
     def _current_token(self) -> str:
         if time.time() < self._token_expires_at - VAULT_TOKEN_RENEW_SKEW_SECONDS:
             return self._token
-        self._k8s_login()
+        self._login()
         return self._token
 
-    def _k8s_login(self) -> None:
-        """Log in with the pod's Kubernetes service account token."""
+    def _login(self) -> None:
+        """Get a Vault token with AppRole, else the pod's Kubernetes token."""
+        cfg = self._cfg
+        method = "approle" if cfg.approle_role_id else "kubernetes"
         try:
-            jwt = Path(VAULT_K8S_JWT_PATH).read_text().strip()
+            if method == "approle":
+                mount = cfg.approle_mount
+                body = {
+                    "role_id": cfg.approle_role_id,
+                    "secret_id": cfg.token,
+                }
+            else:
+                mount = cfg.k8s_auth_mount
+                jwt = Path(VAULT_K8S_JWT_PATH).read_text().strip()
+                body = {"role": cfg.k8s_role, "jwt": jwt}
             resp = self._http.post(
-                f"/v1/auth/{self._cfg.k8s_auth_mount}/login",
-                json={"role": self._cfg.k8s_role, "jwt": jwt},
-                headers={"X-Vault-Namespace": self._cfg.namespace}
-                if self._cfg.namespace
-                else None,
+                f"/v1/auth/{mount}/login",
+                json=body,
+                headers={"X-Vault-Namespace": cfg.namespace} if cfg.namespace else None,
             )
             resp.raise_for_status()
             auth = resp.json()["auth"]
-        except (OSError, httpx.HTTPError, KeyError, ValueError) as exc:
-            logger.error("vault_login_failed", reason=type(exc).__name__)
+            token = str(auth["client_token"])
+            lease = int(auth.get("lease_duration", 0))
+        except (OSError, httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            logger.error("vault_login_failed", method=method, reason=type(exc).__name__)
             raise VaultAccessDenied() from None
-        self._token = auth["client_token"]
-        self._token_expires_at = time.time() + int(auth.get("lease_duration", 0))
-        logger.info("vault_login_succeeded", role=self._cfg.k8s_role)
+        self._token = token
+        self._token_expires_at = time.time() + lease
+        logger.info("vault_login_succeeded", method=method)

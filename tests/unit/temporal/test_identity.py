@@ -805,9 +805,10 @@ class TestIdentitySettings:
             SCHEDULE_VAULT_BACKEND="local",
             SCHEDULE_VAULT_ADDR="",
             SCHEDULE_VAULT_KV_MOUNT="secret",
-            SCHEDULE_VAULT_PATH_PREFIX="",
             SCHEDULE_VAULT_K8S_ROLE="",
             SCHEDULE_VAULT_K8S_AUTH_MOUNT="kubernetes",
+            SCHEDULE_VAULT_ROLE_ID="",
+            SCHEDULE_VAULT_APPROLE_MOUNT="approle",
             SCHEDULE_VAULT_NAMESPACE="",
             SCHEDULE_VAULT_TLS_VERIFY=True,
         )
@@ -821,21 +822,43 @@ class TestIdentitySettings:
         ):
             return IdentitySettings.load()
 
+    def _hashicorp(self, **overrides):
+        overrides.setdefault("SCHEDULE_VAULT_PATH", "")
+        return self._load(SCHEDULE_VAULT_BACKEND="hashicorp", **overrides)
+
     def test_vault_defaults(self):
         s = self._load()
         assert s.vault_backend == "local"
-        assert s.vault_config.prefix == "_/sales-agent/sa"
-        assert s.vault_config.mount == "secret"
+        assert s.vault_config is None  # local: path and token are the folder's
+        assert str(s.vault_path) == ".vault"
+        h = self._hashicorp()
+        assert h.vault_config.prefix == "_/sales-agent/sa"
+        assert h.vault_config.mount == "secret"
+
+    def test_local_path_defaults_to_dot_vault(self):
+        assert str(self._load(SCHEDULE_VAULT_PATH="").vault_path) == ".vault"
+        assert str(self._load(SCHEDULE_VAULT_PATH="/tmp/v").vault_path) == "/tmp/v"
 
     def test_vault_prefix_with_org_and_override(self):
         assert (
-            self._load(DEPLOYED_AGENT_ORG="acme").vault_config.prefix
+            self._hashicorp(DEPLOYED_AGENT_ORG="acme").vault_config.prefix
             == "acme/sales-agent/sa"
         )
         assert (
-            self._load(SCHEDULE_VAULT_PATH_PREFIX="/custom/sa/").vault_config.prefix
-            == "custom/sa"
+            self._hashicorp(SCHEDULE_VAULT_PATH="team/agent/sa/").vault_config.prefix
+            == "team/agent/sa"
         )
+
+    @pytest.mark.parametrize("path", ["/Users/me/.vault", ".vault", "./v", "~/v"])
+    def test_hashicorp_rejects_leftover_local_folder(self, path):
+        with pytest.raises(ValueError, match="looks like a local folder"):
+            self._hashicorp(SCHEDULE_VAULT_PATH=path)
+
+    def test_token_is_shared_between_backends(self):
+        assert self._load(SCHEDULE_VAULT_TOKEN="t-1").vault_token == "t-1"
+        h = self._hashicorp(SCHEDULE_VAULT_TOKEN=" t-1 ", SCHEDULE_VAULT_ROLE_ID="r")
+        assert h.vault_config.token == "t-1"  # used as the AppRole secret_id
+        assert h.vault_config.approle_role_id == "r"
 
     def test_unknown_vault_backend_rejected(self):
         with pytest.raises(ValueError, match="SCHEDULE_VAULT_BACKEND"):
@@ -1308,8 +1331,22 @@ class TestEntities:
 
     def test_owner_fallbacks(self):
         assert Owner(sub="s").ldap_uid == "s"
-        assert Owner(sub="s", preferred_username="p").email_local_part == "p"
-        assert Owner(sub="s", email="jdoe@x.org").email_local_part == "jdoe"
+
+    @pytest.mark.parametrize(
+        ("owner", "expected"),
+        [
+            (
+                Owner(sub="s", email="first.last@x.com", preferred_username="flast"),
+                "flast",
+            ),
+            (Owner(sub="s", email="first.last@x.com"), "s"),  # email never used
+            (Owner(sub="s"), "s"),
+        ],
+    )
+    def test_thread_label_is_username_else_sub(self, owner, expected):
+        ref = RunReference("sched-a", "wf-a", "run-1", "invoke")
+        meta = ScheduledRunIdentity.thread_metadata(owner, "team-bot", ref)
+        assert meta["user_identity"] == expected
 
     def test_token_bundle_from_sso_response(self):
         bundle = TokenBundle.from_sso_response(
