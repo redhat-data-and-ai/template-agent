@@ -402,7 +402,7 @@ async def send_notification(inp: NotificationInput) -> None:
     config = inp.notification_config
     should_notify = (
         (inp.status in ("success", "completed") and config.get("on_success"))
-        or (inp.status == "failed" and config.get("on_failure", True))
+        or (inp.status in ("failed", "rejected") and config.get("on_failure", True))
         or (inp.status == "timed_out" and config.get("on_timeout", True))
     )
     if not should_notify:

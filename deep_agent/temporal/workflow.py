@@ -263,19 +263,22 @@ class BlueprintWorkflow:
         """Send notification based on workflow outcome and notification config.
 
         Non-critical: failures are silently ignored so the workflow result
-        is never affected by notification errors.
+        is never affected by notification errors. Only runs for blueprints
+        that include a notification block — older runs without one skip this.
         """
         if not self._notification_config:
             return
         try:
+            info = workflow.info()
             await workflow.execute_activity(
                 send_notification,
                 NotificationInput(
                     workflow_name=self._state.workflow_name,
                     status=self._state.current_step,
                     thread_id=self._last_thread_id,
+                    run_id=info.run_id,
                     error_message=self._state.error or "",
-                    output_preview=self._state.step_outputs.get("invoke", "")[:200],
+                    output_preview=self._last_output()[:200],
                     schedule_id=self._auth.schedule_id if self._auth else "",
                     agent_org=self._blueprint.get("org", ""),
                     agent_name=self._blueprint.get("agent", ""),
