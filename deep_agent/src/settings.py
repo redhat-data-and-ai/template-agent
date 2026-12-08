@@ -305,24 +305,35 @@ class Settings(BaseSettings):
     )
 
     # ── Scheduled runs (service accounts) ─────────────────────────────
-    SCHEDULE_VAULT_PATH: str = Field(default=".vault")
+    SCHEDULE_VAULT_PATH: str = Field(
+        default="",
+        description="local: folder (default .vault). hashicorp: path prefix "
+        "inside the KV mount (default <org>/<agent>/sa).",
+    )
     SCHEDULE_DEVELOPER_ROLES: str = Field(
         default="owners,admins,builders",
         description="LDAP roles that may add service accounts and schedule workflows.",
     )
-    SCHEDULE_VAULT_TOKEN: Optional[str] = Field(default=None, repr=False)
+    SCHEDULE_VAULT_TOKEN: Optional[str] = Field(
+        default=None,
+        repr=False,
+        description="local: folder token. hashicorp: AppRole secret_id when "
+        "SCHEDULE_VAULT_ROLE_ID is set, else a static Vault token.",
+    )
     SCHEDULE_VAULT_BACKEND: str = Field(
         default="local",
         description="Where SA ciphertext is stored: 'local' (folder) or 'hashicorp' (Vault KV v2).",
     )
     SCHEDULE_VAULT_ADDR: str = Field(default="")
     SCHEDULE_VAULT_KV_MOUNT: str = Field(default="secret")
-    SCHEDULE_VAULT_PATH_PREFIX: str = Field(
-        default="",
-        description="Defaults to <org>/<agent>/sa, or _/<agent>/sa if no org.",
-    )
     SCHEDULE_VAULT_K8S_ROLE: str = Field(default="")
     SCHEDULE_VAULT_K8S_AUTH_MOUNT: str = Field(default="kubernetes")
+    SCHEDULE_VAULT_ROLE_ID: str = Field(
+        default="",
+        description="Vault AppRole role_id; its secret_id goes in "
+        "SCHEDULE_VAULT_TOKEN. Takes precedence over Kubernetes auth.",
+    )
+    SCHEDULE_VAULT_APPROLE_MOUNT: str = Field(default="approle")
     SCHEDULE_VAULT_NAMESPACE: str = Field(default="")
     SCHEDULE_VAULT_TLS_VERIFY: bool = Field(default=True)
     SA_CREDENTIAL_ENCRYPTION_KEY: Optional[str] = Field(

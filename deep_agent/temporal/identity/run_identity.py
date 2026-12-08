@@ -89,7 +89,7 @@ class ScheduledRunIdentity:
     ) -> dict[str, str]:
         """Thread labels. Visibility comes from ``user_id``, not these."""
         metadata = {
-            "user_identity": owner.email_local_part,
+            "user_identity": owner.ldap_uid,
             "owner": owner.sub,
             "source": THREAD_SOURCE_SCHEDULE,
             "actor": sa_name,

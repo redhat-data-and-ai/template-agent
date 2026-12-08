@@ -6,10 +6,12 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from deep_agent.src.ldap.prompt_config import ROLE_HIERARCHY
 from deep_agent.temporal.identity.constants import (
     DEFAULT_AGENT_NAME,
+    LOCAL_VAULT_DEFAULT_PATH,
     SSO_TOKEN_URL_ENV,
     VAULT_BACKEND_HASHICORP,
     VAULT_BACKEND_LOCAL,
@@ -56,7 +58,9 @@ class IdentitySettings:
             sso_token_url=os.environ.get(SSO_TOKEN_URL_ENV, "").strip(),
             sso_client_id=auth.SSO_CLIENT_ID,
             sso_client_secret=auth.SSO_CLIENT_SECRET,
-            vault_path=Path(app.SCHEDULE_VAULT_PATH),
+            vault_path=Path(
+                app.SCHEDULE_VAULT_PATH.strip() or LOCAL_VAULT_DEFAULT_PATH
+            ),
             vault_token=app.SCHEDULE_VAULT_TOKEN or "",
             encryption_key=(app.SA_CREDENTIAL_ENCRYPTION_KEY or "").strip(),
             encryption_key_previous=(
@@ -65,20 +69,51 @@ class IdentitySettings:
             namespace=namespace,
             agent_port=app.AGENT_PORT,
             vault_backend=backend,
-            vault_config=VaultConfig(
-                addr=app.SCHEDULE_VAULT_ADDR.strip(),
-                mount=app.SCHEDULE_VAULT_KV_MOUNT.strip().strip("/"),
-                prefix=(
-                    app.SCHEDULE_VAULT_PATH_PREFIX.strip().strip("/")
-                    or "/".join((*namespace.storage_parts, "sa"))
-                ),
-                token=app.SCHEDULE_VAULT_TOKEN or "",
-                k8s_role=app.SCHEDULE_VAULT_K8S_ROLE.strip(),
-                k8s_auth_mount=app.SCHEDULE_VAULT_K8S_AUTH_MOUNT.strip().strip("/"),
-                namespace=app.SCHEDULE_VAULT_NAMESPACE.strip(),
-                tls_verify=app.SCHEDULE_VAULT_TLS_VERIFY,
+            vault_config=(
+                vault_config(app, namespace)
+                if backend == VAULT_BACKEND_HASHICORP
+                else None
             ),
         )
+
+
+def vault_config(app: Any, namespace: AgentNamespace) -> VaultConfig:
+    """Build the HashiCorp Vault config from the app's ``SCHEDULE_VAULT_*`` values.
+
+    ``SCHEDULE_VAULT_PATH`` and ``SCHEDULE_VAULT_TOKEN`` are shared with the
+    local backend: here they are the path inside the KV mount and the AppRole
+    secret_id (or a static token).
+    """
+    return VaultConfig(
+        addr=app.SCHEDULE_VAULT_ADDR.strip(),
+        mount=app.SCHEDULE_VAULT_KV_MOUNT.strip().strip("/"),
+        prefix=_vault_prefix(app, namespace),
+        token=(app.SCHEDULE_VAULT_TOKEN or "").strip(),
+        k8s_role=app.SCHEDULE_VAULT_K8S_ROLE.strip(),
+        k8s_auth_mount=app.SCHEDULE_VAULT_K8S_AUTH_MOUNT.strip().strip("/"),
+        approle_role_id=app.SCHEDULE_VAULT_ROLE_ID.strip(),
+        approle_mount=app.SCHEDULE_VAULT_APPROLE_MOUNT.strip().strip("/"),
+        namespace=app.SCHEDULE_VAULT_NAMESPACE.strip(),
+        tls_verify=app.SCHEDULE_VAULT_TLS_VERIFY,
+    )
+
+
+def _vault_prefix(app: Any, namespace: AgentNamespace) -> str:
+    """``SCHEDULE_VAULT_PATH``, else ``<org>/<agent>/sa``.
+
+    Raises:
+        ValueError: ``SCHEDULE_VAULT_PATH`` still looks like a local folder
+            (left over from the local backend), so nothing is written to an
+            unintended Vault path.
+    """
+    path = app.SCHEDULE_VAULT_PATH.strip()
+    if path.startswith(("/", ".", "~")):
+        raise ValueError(
+            f"SCHEDULE_VAULT_PATH={path!r} looks like a local folder; with "
+            "SCHEDULE_VAULT_BACKEND=hashicorp it must be the path inside the KV "
+            "mount, e.g. 'team/agent/sa'"
+        )
+    return path.strip("/") or "/".join((*namespace.storage_parts, "sa"))
 
 
 def parse_roles(raw: str, setting: str) -> frozenset[str]:
