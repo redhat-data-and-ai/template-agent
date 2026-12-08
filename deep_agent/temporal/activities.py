@@ -417,4 +417,7 @@ async def send_notification(inp: NotificationInput) -> None:
         error_message=inp.error_message,
         output_preview=inp.output_preview,
         smtp_to=config.get("email_recipients", ""),
+        schedule_id=inp.schedule_id,
+        agent_org=inp.agent_org,
+        agent_name=inp.agent_name,
     )

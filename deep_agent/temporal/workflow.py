@@ -77,6 +77,7 @@ class BlueprintWorkflow:
         self._approval: ApprovalDecision | None = None
         self._auth: RunAuth | None = None
         self._notification_config: dict = {}
+        self._blueprint: dict = {}
         self._last_thread_id: str = ""
 
     @workflow.signal
@@ -93,6 +94,7 @@ class BlueprintWorkflow:
     async def run(self, blueprint: dict) -> WorkflowState:
         """Execute the blueprint — agent steps and optional approval gates."""
         self._state.workflow_name = blueprint.get("name", "workflow")
+        self._blueprint = blueprint
         self._notification_config = blueprint.get("notification") or {}
 
         timeout_s = blueprint.get("timeout_minutes", 5) * 60
@@ -274,6 +276,9 @@ class BlueprintWorkflow:
                     thread_id=self._last_thread_id,
                     error_message=self._state.error or "",
                     output_preview=self._state.step_outputs.get("invoke", "")[:200],
+                    schedule_id=self._auth.schedule_id if self._auth else "",
+                    agent_org=self._blueprint.get("org", ""),
+                    agent_name=self._blueprint.get("agent", ""),
                     notification_config=self._notification_config,
                 ),
                 start_to_close_timeout=timedelta(seconds=30),

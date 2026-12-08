@@ -70,6 +70,9 @@ class NotificationInput(BaseModel):
     run_id: str = ""
     error_message: str = ""
     output_preview: str = ""
+    schedule_id: str = ""
+    agent_org: str = ""
+    agent_name: str = ""
     notification_config: dict = Field(default_factory=dict)
 
 
