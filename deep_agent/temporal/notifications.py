@@ -6,20 +6,49 @@ SMTP host, port and from address come from env vars only
 Internal SMTP relays typically need no auth. For external SMTP,
 set SMTP_USER and SMTP_PASSWORD.
 The blueprint controls only on_success, on_failure and recipients.
+HTML body rendered from a Jinja2 template at templates/notification_email.html.
 """
 
 from __future__ import annotations
 
-import html
 import os
 import smtplib
 import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 
 import structlog
+from jinja2 import Environment, FileSystemLoader
 
 logger = structlog.get_logger()
+
+_TEMPLATE_DIR = Path(__file__).parent / "templates"
+_jinja_env = Environment(
+    loader=FileSystemLoader(str(_TEMPLATE_DIR)),
+    autoescape=True,
+)
+
+_STATUS_LABELS = {
+    "completed": "Completed Successfully",
+    "failed": "Failed",
+    "timed_out": "Timed Out",
+    "rejected": "Rejected",
+    "started": "Started",
+}
+
+_STATUS_EMOJIS = {
+    "completed": "✅",
+    "failed": "❌",
+    "timed_out": "⏰",
+    "rejected": "🚫",
+}
+
+_STATUS_COLORS = {
+    "failed": "#d32f2f",
+    "timed_out": "#f57c00",
+    "rejected": "#d32f2f",
+}
 
 
 def _env(name: str, default: str = "") -> str:
@@ -85,31 +114,19 @@ def send_workflow_notification(
             if not recipient_list:
                 return False
 
-    status_label = {
-        "completed": "Completed Successfully",
-        "failed": "Failed",
-        "timed_out": "Timed Out",
-        "rejected": "Rejected",
-        "started": "Started",
-    }.get(status, status.title())
-
-    status_emoji = {
-        "completed": "✅",
-        "failed": "❌",
-        "timed_out": "⏰",
-        "rejected": "🚫",
-    }.get(status, "ℹ️")
-
-    subject = f"{status_emoji} [Temporal] Workflow {workflow_name} - {status_label}"
+    status_label = _STATUS_LABELS.get(status, status.title())
+    status_emoji = _STATUS_EMOJIS.get(status, "ℹ️")
+    status_color = _STATUS_COLORS.get(status, "#2e7d32")
+    agent_display = f"{agent_org}/{agent_name}" if agent_org else agent_name
 
     agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "")
-
     agent_ui = ""
     if agent_ui_base and thread_id:
         agent_ui = f"{agent_ui_base.rstrip('/')}/chat/{thread_id}"
 
+    subject = f"{status_emoji} [Temporal] Workflow {workflow_name} - {status_label}"
+
     text_body = f"Workflow: {workflow_name}\nStatus: {status_label}\n"
-    agent_display = f"{agent_org}/{agent_name}" if agent_org else agent_name
     if agent_display:
         text_body += f"Agent: {agent_display}\n"
     if thread_id:
@@ -120,35 +137,17 @@ def send_workflow_notification(
         text_body += f"\nView thread: {agent_ui}\n"
     text_body += "\n---\nAI Factory - Temporal Workflow Notifications"
 
-    esc_name = html.escape(workflow_name)
-    esc_status = html.escape(status_label)
-    esc_thread = html.escape(thread_id)
-    esc_error = html.escape(error_message)
-    esc_agent = html.escape(f"{agent_org}/{agent_name}" if agent_org else agent_name)
-
-    status_color = {
-        "failed": "#d32f2f",
-        "timed_out": "#f57c00",
-        "rejected": "#d32f2f",
-    }.get(status, "#2e7d32")
-
-    html_body = f"""<html><body style="font-family:sans-serif;color:#333;max-width:600px;">
-<div style="background:{status_color};color:white;padding:12px 16px;border-radius:8px 8px 0 0;">
-<h2 style="margin:0;">{status_emoji} Workflow {esc_status}</h2>
-</div>
-<div style="border:1px solid #ddd;border-top:none;padding:16px;border-radius:0 0 8px 8px;">
-<p style="font-size:18px;font-weight:bold;margin:4px 0;">{esc_name}</p>
-<table style="border-collapse:collapse;width:100%;margin:12px 0;">
-<tr><td style="padding:6px 12px;color:#666;">Status</td><td style="padding:6px 12px;font-weight:bold;">{esc_status}</td></tr>
-{"<tr><td style='padding:6px 12px;color:#666;'>Agent</td><td style='padding:6px 12px;'>" + esc_agent + "</td></tr>" if esc_agent else ""}
-{"<tr><td style='padding:6px 12px;color:#666;'>Thread</td><td style='padding:6px 12px;'><code>" + esc_thread + "</code></td></tr>" if thread_id else ""}
-</table>
-{"<div style='background:#ffebee;border-left:4px solid #d32f2f;padding:12px;margin:12px 0;border-radius:4px;'><strong>Error:</strong> " + esc_error + "</div>" if error_message else ""}
-{"<p>&#128172; <a href='" + html.escape(agent_ui) + "' style='color:#1976d2;'>View conversation thread</a></p>" if agent_ui else ""}
-</div>
-<hr style="border:none;border-top:1px solid #eee;margin:16px 0;"/>
-<small style="color:#999;">AI Factory - Temporal Workflow Notifications</small>
-</body></html>"""
+    template = _jinja_env.get_template("notification_email.html")
+    html_body = template.render(
+        workflow_name=workflow_name,
+        status_label=status_label,
+        status_emoji=status_emoji,
+        status_color=status_color,
+        agent_display=agent_display,
+        thread_id=thread_id,
+        error_message=error_message,
+        agent_ui=agent_ui,
+    )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
