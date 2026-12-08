@@ -306,10 +306,16 @@ async def create_workflow(
         raise HTTPException(status_code=status_code, detail=result["message"])
 
     if limit > 0:
-        actual = await count_user_workflows(owner)
+        try:
+            actual = await count_user_workflows(owner)
+        except Exception:
+            logger.warning("workflow_quota_recount_failed", workflow_name=req.name)
+            return result
         if actual > limit:
             sid = _schedule_id(owner.ldap_uid, req.name)
-            await _delete_wf(sid)
+            rollback = await _delete_wf(sid)
+            if rollback.get("status") == "error":
+                logger.warning("workflow_quota_rollback_failed", schedule_id=sid)
             raise HTTPException(
                 status_code=429,
                 detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
@@ -452,9 +458,8 @@ async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _delete_wf(sid)
     if result.get("status") == "error":
-        raise HTTPException(
-            status_code=503, detail=result.get("message", "Delete failed")
-        )
+        logger.warning("workflow_delete_failed", schedule_id=sid)
+        raise HTTPException(status_code=503, detail="Failed to delete workflow")
     return result
 
 
@@ -464,9 +469,8 @@ async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]
     _, sid = await _require_manager(request, workflow_id)
     result = await _trigger_wf(sid)
     if result.get("status") == "error":
-        raise HTTPException(
-            status_code=503, detail=result.get("message", "Trigger failed")
-        )
+        logger.warning("workflow_trigger_failed", schedule_id=sid)
+        raise HTTPException(status_code=503, detail="Failed to trigger workflow")
     return result
 
 
@@ -476,9 +480,8 @@ async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _pause_wf(sid)
     if result.get("status") == "error":
-        raise HTTPException(
-            status_code=503, detail=result.get("message", "Pause failed")
-        )
+        logger.warning("workflow_pause_failed", schedule_id=sid)
+        raise HTTPException(status_code=503, detail="Failed to pause workflow")
     return result
 
 
@@ -488,9 +491,8 @@ async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _resume_wf(sid)
     if result.get("status") == "error":
-        raise HTTPException(
-            status_code=503, detail=result.get("message", "Resume failed")
-        )
+        logger.warning("workflow_resume_failed", schedule_id=sid)
+        raise HTTPException(status_code=503, detail="Failed to resume workflow")
     return result
 
 
