@@ -106,6 +106,7 @@ async def _get_pool(uri: str) -> AsyncConnectionPool:
                     "keepalives_count": 3,
                 },
                 open=False,
+                check=AsyncConnectionPool.check_connection,
             )
             await pool.open()
             _pool_registry[uri] = pool
