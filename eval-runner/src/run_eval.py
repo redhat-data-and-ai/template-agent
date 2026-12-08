@@ -289,6 +289,7 @@ _INTERNAL_TOOLS = frozenset(
         "grep",
         "execute_command",
         "compact_conversation",
+        "clarify",
     }
 )
 
