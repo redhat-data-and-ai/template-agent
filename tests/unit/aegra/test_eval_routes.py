@@ -856,6 +856,7 @@ class TestTriggerEval:
         (evals_dir / "system.yaml").write_text("llm: {}")
 
         er._table_ensured = True
+        er._dataset_items_table_ensured = True
 
         cache_cursor = _make_cursor(rows=[None])
         cache_cursor.fetchone = AsyncMock(return_value=None)
@@ -886,6 +887,7 @@ class TestTriggerEval:
         assert result["eval_status"] == "in_progress"
         assert "queued" not in result
         er._table_ensured = False
+        er._dataset_items_table_ensured = False
 
 
 # ── force_trigger_eval endpoint ───────────────────────────────────────────────
