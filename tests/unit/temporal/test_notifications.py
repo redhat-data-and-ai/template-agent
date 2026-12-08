@@ -162,7 +162,7 @@ class TestSendNotification:
         assert "<script>" not in html_part
         assert "&lt;script&gt;" in html_part
 
-    def test_includes_agent_and_schedule_info(self):
+    def test_includes_agent_info(self):
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
         mock_smtp.__exit__ = MagicMock(return_value=False)
@@ -174,7 +174,6 @@ class TestSendNotification:
             send_workflow_notification(
                 workflow_name="daily-report",
                 status="success",
-                schedule_id="sched-acme:bot:user:daily-report",
                 agent_org="acme",
                 agent_name="bot",
                 smtp_to="user@test.com",
@@ -182,7 +181,6 @@ class TestSendNotification:
 
         body = mock_smtp.sendmail.call_args[0][2]
         assert "acme/bot" in body
-        assert "sched-acme:bot:user:daily-report" in body
 
     def test_includes_output_preview_on_success(self):
         mock_smtp = MagicMock()

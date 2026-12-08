@@ -107,12 +107,13 @@ def send_workflow_notification(
 
     subject = f"{status_emoji} [Temporal] Workflow {workflow_name} - {status_label}"
 
-    temporal_ui = _env("TEMPORAL_WEB_URL", "")
-    agent_ui = _env("AGENT_UI_URL", "")
+    agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "")
+
+    agent_ui = ""
+    if agent_ui_base and thread_id:
+        agent_ui = f"{agent_ui_base.rstrip('/')}/chat/{thread_id}"
 
     text_body = f"Workflow: {workflow_name}\nStatus: {status_label}\n"
-    if schedule_id:
-        text_body += f"Schedule: {schedule_id}\n"
     if agent_org and agent_name:
         text_body += f"Agent: {agent_org}/{agent_name}\n"
     if thread_id:
@@ -125,8 +126,6 @@ def send_workflow_notification(
         text_body += f"\nOutput:\n{output_preview[:500]}\n"
     if action_text:
         text_body += f"\n{action_text}\n"
-    if temporal_ui:
-        text_body += f"\nTemporal UI: {temporal_ui}\n"
     if agent_ui:
         text_body += f"Agent UI: {agent_ui}\n"
     text_body += "\n---\nAI Factory - Temporal Workflow Notifications"
@@ -137,7 +136,6 @@ def send_workflow_notification(
     esc_run = html.escape(run_id)
     esc_error = html.escape(error_message)
     esc_output = html.escape(output_preview[:500])
-    esc_schedule = html.escape(schedule_id)
     esc_agent = html.escape(f"{agent_org}/{agent_name}" if agent_org else agent_name)
     esc_action = html.escape(action_text).replace("\n", "<br/>")
 
@@ -156,15 +154,13 @@ def send_workflow_notification(
 <table style="border-collapse:collapse;width:100%;margin:12px 0;">
 <tr><td style="padding:6px 12px;color:#666;">Status</td><td style="padding:6px 12px;font-weight:bold;">{esc_status}</td></tr>
 {"<tr><td style='padding:6px 12px;color:#666;'>Agent</td><td style='padding:6px 12px;'>" + esc_agent + "</td></tr>" if esc_agent else ""}
-{"<tr><td style='padding:6px 12px;color:#666;'>Schedule</td><td style='padding:6px 12px;'><code>" + esc_schedule + "</code></td></tr>" if schedule_id else ""}
 {"<tr><td style='padding:6px 12px;color:#666;'>Thread</td><td style='padding:6px 12px;'><code>" + esc_thread + "</code></td></tr>" if thread_id else ""}
 {"<tr><td style='padding:6px 12px;color:#666;'>Run</td><td style='padding:6px 12px;'><code>" + esc_run + "</code></td></tr>" if run_id else ""}
 </table>
 {"<div style='background:#ffebee;border-left:4px solid #d32f2f;padding:12px;margin:12px 0;border-radius:4px;'><strong>Error:</strong> " + esc_error + "</div>" if error_message else ""}
 {"<div style='background:#f5f5f5;padding:12px;margin:12px 0;border-radius:4px;'><strong>Output:</strong><pre style='margin:8px 0;white-space:pre-wrap;'>" + esc_output + "</pre></div>" if output_preview else ""}
 {"<div style='background:#fff3e0;border-left:4px solid #f57c00;padding:12px;margin:12px 0;border-radius:4px;'><strong>What to do:</strong><br/>" + esc_action + "</div>" if action_text else ""}
-{"<p><a href='" + html.escape(temporal_ui) + "'>View in Temporal UI</a></p>" if temporal_ui else ""}
-{"<p><a href='" + html.escape(agent_ui) + "'>View in Agent UI</a></p>" if agent_ui else ""}
+{"<p>&#128172; <a href='" + html.escape(agent_ui) + "' style='color:#1976d2;'>View conversation thread</a></p>" if agent_ui else ""}
 </div>
 <hr style="border:none;border-top:1px solid #eee;margin:16px 0;"/>
 <small style="color:#999;">AI Factory - Temporal Workflow Notifications</small>
