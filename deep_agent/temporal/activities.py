@@ -36,6 +36,7 @@ from deep_agent.temporal.identity.errors import IdentityError
 from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
+    NotificationInput,
     RunAuth,
     StatusUpdateInput,
     StepResponse,
@@ -388,3 +389,32 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         extra={"thread_id": result.thread_id, "status": result.status, "error": error},
     )
     return StepResponse(step_id=call.agent, output="", error=error, raw=raw)
+
+
+@activity.defn
+async def send_notification(inp: NotificationInput) -> None:
+    """Send email notification for workflow status change.
+
+    Non-critical: failures are logged but never retried or raised.
+    """
+    from deep_agent.temporal.notifications import send_workflow_notification
+
+    config = inp.notification_config
+    should_notify = (
+        (inp.status in ("success", "completed") and config.get("on_success"))
+        or (inp.status == "failed" and config.get("on_failure", True))
+        or (inp.status == "timed_out" and config.get("on_timeout", True))
+    )
+    if not should_notify:
+        return
+
+    await asyncio.to_thread(
+        send_workflow_notification,
+        workflow_name=inp.workflow_name,
+        status=inp.status,
+        thread_id=inp.thread_id,
+        run_id=inp.run_id,
+        error_message=inp.error_message,
+        output_preview=inp.output_preview,
+        smtp_to=config.get("email_recipients", ""),
+    )

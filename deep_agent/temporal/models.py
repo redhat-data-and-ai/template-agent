@@ -61,6 +61,18 @@ class ApprovalDecision(BaseModel):
     reason: str = ""
 
 
+class NotificationInput(BaseModel):
+    """Input for the send_notification activity."""
+
+    workflow_name: str
+    status: str
+    thread_id: str = ""
+    run_id: str = ""
+    error_message: str = ""
+    output_preview: str = ""
+    notification_config: dict = Field(default_factory=dict)
+
+
 class WorkflowState(BaseModel):
     """Workflow execution state returned by BlueprintWorkflow."""
 
