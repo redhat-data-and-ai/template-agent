@@ -17,11 +17,13 @@ from temporalio.common import RetryPolicy
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
         run_agent_headless,
+        send_notification,
         update_thread_status,
     )
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
+        NotificationInput,
         RunAuth,
         StatusUpdateInput,
         StepResponse,
@@ -74,6 +76,9 @@ class BlueprintWorkflow:
         self._state = WorkflowState(workflow_name="", current_step="initializing")
         self._approval: ApprovalDecision | None = None
         self._auth: RunAuth | None = None
+        self._notification_config: dict = {}
+        self._blueprint: dict = {}
+        self._last_thread_id: str = ""
 
     @workflow.signal
     async def approve(self, decision: ApprovalDecision) -> None:
@@ -89,6 +94,8 @@ class BlueprintWorkflow:
     async def run(self, blueprint: dict) -> WorkflowState:
         """Execute the blueprint — agent steps and optional approval gates."""
         self._state.workflow_name = blueprint.get("name", "workflow")
+        self._blueprint = blueprint
+        self._notification_config = blueprint.get("notification") or {}
 
         timeout_s = blueprint.get("timeout_minutes", 5) * 60
         max_attempts = max(int(blueprint.get("retries", 3)), 1)
@@ -103,6 +110,7 @@ class BlueprintWorkflow:
         if self._auth is None:
             self._state.error = MISSING_AUTH_ERROR
             self._state.current_step = "failed"
+            await self._notify()
             return self._state
 
         if "steps" not in blueprint and "prompt" in blueprint:
@@ -124,9 +132,11 @@ class BlueprintWorkflow:
             if resp.error:
                 self._state.error = resp.error
                 self._state.current_step = "failed"
+                await self._notify()
                 return self._state
             self._state.steps_completed.append("invoke")
             self._state.current_step = "completed"
+            await self._notify()
             return self._state
 
         for index, step in enumerate(blueprint.get("steps", [])):
@@ -168,6 +178,7 @@ class BlueprintWorkflow:
                     self._state.step_outputs[step_id] = resp.output
                     self._state.error = resp.error
                     self._state.current_step = "failed"
+                    await self._notify()
                     return self._state
                 self._state.step_outputs[step_id] = resp.output
                 self._state.steps_completed.append(step_id)
@@ -186,6 +197,7 @@ class BlueprintWorkflow:
                     self._state.waiting_for_approval = False
                     self._state.current_step = "timed_out"
                     self._state.error = "Approval timed out"
+                    await self._notify()
                     return self._state
 
                 self._state.waiting_for_approval = False
@@ -198,9 +210,11 @@ class BlueprintWorkflow:
                     if not decision.approved:
                         self._state.current_step = "rejected"
                         self._state.error = f"Rejected by {decision.reviewer}"
+                        await self._notify()
                         return self._state
 
         self._state.current_step = "completed"
+        await self._notify()
         return self._state
 
     async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
@@ -246,6 +260,38 @@ class BlueprintWorkflow:
         if thread_id:
             await self._update_status(thread_id, "failed" if resp.error else "success")
         return resp
+
+    async def _notify(self) -> None:
+        """Send notification based on workflow outcome and notification config.
+
+        Non-critical: failures are silently ignored so the workflow result
+        is never affected by notification errors. Only runs for blueprints
+        that include a notification block — older runs without one skip this.
+        """
+        if not self._notification_config:
+            return
+        if not workflow.patched("workflow-notifications-v1"):
+            return
+        channels = self._notification_config.get("channels") or []
+        if "email" not in channels:
+            return
+        try:
+            await workflow.execute_activity(
+                send_notification,
+                NotificationInput(
+                    workflow_name=self._state.workflow_name,
+                    status=self._state.current_step,
+                    thread_id=self._last_thread_id,
+                    error_message=self._state.error or "",
+                    agent_org=self._blueprint.get("org", ""),
+                    agent_name=self._blueprint.get("agent", ""),
+                    notification_config=self._notification_config,
+                ),
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except Exception:
+            pass
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""
