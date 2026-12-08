@@ -141,6 +141,8 @@ class BlueprintWorkflow:
 
         for index, step in enumerate(blueprint.get("steps", [])):
             step_type = step.get("type", "agent")
+            # The step ID keys the run's thread; without an id, use the position
+            # so two unnamed agent steps don't share a thread (and a run).
             step_id = step.get("id") or f"{step_type}-{index}"
 
             if step_type == "agent":
@@ -267,6 +269,8 @@ class BlueprintWorkflow:
         that include a notification block — older runs without one skip this.
         """
         if not self._notification_config:
+            return
+        if not workflow.patched("workflow-notifications-v1"):
             return
         channels = self._notification_config.get("channels") or []
         if "email" not in channels:
