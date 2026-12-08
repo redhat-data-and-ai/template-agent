@@ -86,7 +86,6 @@ def send_workflow_notification(
                 return False
 
     status_label = {
-        "success": "Completed Successfully",
         "completed": "Completed Successfully",
         "failed": "Failed",
         "timed_out": "Timed Out",
@@ -95,7 +94,6 @@ def send_workflow_notification(
     }.get(status, status.title())
 
     status_emoji = {
-        "success": "✅",
         "completed": "✅",
         "failed": "❌",
         "timed_out": "⏰",

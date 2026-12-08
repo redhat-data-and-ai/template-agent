@@ -30,7 +30,7 @@ class TestSendNotification:
         ):
             result = send_workflow_notification(
                 workflow_name="test-wf",
-                status="success",
+                status="completed",
                 thread_id="t-123",
                 smtp_to="user@test.com",
             )
@@ -85,20 +85,20 @@ class TestSendNotification:
     def test_skips_when_smtp_not_configured(self, monkeypatch):
         monkeypatch.delenv("SMTP_HOST")
         result = send_workflow_notification(
-            workflow_name="test-wf", status="success", smtp_to="user@test.com"
+            workflow_name="test-wf", status="completed", smtp_to="user@test.com"
         )
         assert result is False
 
     def test_skips_when_no_recipients(self):
         result = send_workflow_notification(
-            workflow_name="test-wf", status="success", smtp_to=""
+            workflow_name="test-wf", status="completed", smtp_to=""
         )
         assert result is False
 
     def test_skips_when_no_sender(self, monkeypatch):
         monkeypatch.delenv("SMTP_FROM")
         result = send_workflow_notification(
-            workflow_name="test-wf", status="success", smtp_to="user@test.com"
+            workflow_name="test-wf", status="completed", smtp_to="user@test.com"
         )
         assert result is False
 
@@ -108,7 +108,7 @@ class TestSendNotification:
             side_effect=ConnectionRefusedError("refused"),
         ):
             result = send_workflow_notification(
-                workflow_name="test-wf", status="success", smtp_to="user@test.com"
+                workflow_name="test-wf", status="completed", smtp_to="user@test.com"
             )
         assert result is False
 
@@ -123,7 +123,7 @@ class TestSendNotification:
         ):
             result = send_workflow_notification(
                 workflow_name="test-wf",
-                status="success",
+                status="completed",
                 smtp_to="a@test.com, b@test.com, c@test.com",
             )
 
@@ -171,7 +171,7 @@ class TestSendNotification:
         ):
             send_workflow_notification(
                 workflow_name="daily-report",
-                status="success",
+                status="completed",
                 agent_org="acme",
                 agent_name="bot",
                 smtp_to="user@test.com",
@@ -193,7 +193,7 @@ class TestSendNotification:
             "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
         ):
             result = send_workflow_notification(
-                workflow_name="test-wf", status="success", smtp_to="user@test.com"
+                workflow_name="test-wf", status="completed", smtp_to="user@test.com"
             )
 
         assert result is True
@@ -212,7 +212,7 @@ class TestSendNotification:
             "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
         ):
             send_workflow_notification(
-                workflow_name="test-wf", status="success", smtp_to="user@test.com"
+                workflow_name="test-wf", status="completed", smtp_to="user@test.com"
             )
 
         mock_smtp.login.assert_called_once_with("smtpuser", "smtppass")
@@ -220,7 +220,7 @@ class TestSendNotification:
     def test_invalid_port_returns_false(self, monkeypatch):
         monkeypatch.setenv("SMTP_PORT", "not-a-number")
         result = send_workflow_notification(
-            workflow_name="test-wf", status="success", smtp_to="user@test.com"
+            workflow_name="test-wf", status="completed", smtp_to="user@test.com"
         )
         assert result is False
 
@@ -253,7 +253,7 @@ class TestSendNotification:
             "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
         ):
             result = send_workflow_notification(
-                workflow_name="test-wf", status="success", smtp_to=""
+                workflow_name="test-wf", status="completed", smtp_to=""
             )
 
         assert result is True
@@ -265,7 +265,7 @@ class TestSendNotification:
 
         result = send_workflow_notification(
             workflow_name="test-wf",
-            status="success",
+            status="completed",
             smtp_to="attacker@evil.com",
         )
         assert result is False
@@ -283,7 +283,7 @@ class TestSendNotification:
         ):
             result = send_workflow_notification(
                 workflow_name="test-wf",
-                status="success",
+                status="completed",
                 smtp_to="user@redhat.com",
             )
 
@@ -304,7 +304,7 @@ class TestSendNotification:
         ):
             result = send_workflow_notification(
                 workflow_name="test-wf",
-                status="success",
+                status="completed",
                 smtp_to="good@redhat.com, bad@evil.com",
             )
 
