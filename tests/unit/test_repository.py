@@ -74,8 +74,8 @@ class TestEnsureTables:
         ):
             await repo.ensure_tables()
             assert (
-                mock_conn.execute.call_count == 6
-            )  # rules + memories + migration + preferences + consent + consent_scope_migration
+                mock_conn.execute.call_count == 7
+            )  # rules + memories + migration + preferences + consent + consent_scope_migration + consent_scope_idx
             mock_conn.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
