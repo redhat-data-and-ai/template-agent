@@ -261,7 +261,7 @@ class TestSendNotification:
         assert recipients == ["default@test.com"]
 
     def test_domain_allowlist_blocks_external(self, monkeypatch):
-        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "redhat.com,ibm.com")
+        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "acme.com,ibm.com")
 
         result = send_workflow_notification(
             workflow_name="test-wf",
@@ -271,7 +271,7 @@ class TestSendNotification:
         assert result is False
 
     def test_domain_allowlist_allows_internal(self, monkeypatch):
-        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "redhat.com")
+        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "acme.com")
 
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
@@ -284,15 +284,15 @@ class TestSendNotification:
             result = send_workflow_notification(
                 workflow_name="test-wf",
                 status="completed",
-                smtp_to="user@redhat.com",
+                smtp_to="user@acme.com",
             )
 
         assert result is True
         recipients = mock_smtp.sendmail.call_args[0][1]
-        assert recipients == ["user@redhat.com"]
+        assert recipients == ["user@acme.com"]
 
     def test_domain_allowlist_filters_mixed(self, monkeypatch):
-        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "redhat.com")
+        monkeypatch.setenv("SMTP_ALLOWED_DOMAINS", "acme.com")
 
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
@@ -305,9 +305,9 @@ class TestSendNotification:
             result = send_workflow_notification(
                 workflow_name="test-wf",
                 status="completed",
-                smtp_to="good@redhat.com, bad@evil.com",
+                smtp_to="good@acme.com, bad@evil.com",
             )
 
         assert result is True
         recipients = mock_smtp.sendmail.call_args[0][1]
-        assert recipients == ["good@redhat.com"]
+        assert recipients == ["good@acme.com"]
