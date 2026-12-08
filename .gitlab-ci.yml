@@ -45,11 +45,15 @@ test-unit:
     paths:
       - coverage.xml
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web"'
 
 sonarqube:
   extends: .sonarqube_analysis
   interruptible: true
+  variables:
+    SONAR_USER_HOME: ${CI_PROJECT_DIR}/.sonar
+  before_script:
+    - export HOME=${CI_PROJECT_DIR}
   cache:
     key: sonar
     fallback_keys:
@@ -60,4 +64,4 @@ sonarqube:
     - job: test-unit
       artifacts: true
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web"'
