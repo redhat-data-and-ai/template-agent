@@ -83,7 +83,7 @@ class TestMessageDeduplicator:
 
     def test_message_without_id_always_unseen(self, deduplicator):
         """Test that messages without stable IDs are never marked as seen."""
-        msg_no_id = AIMessage(content="No ID")
+        msg_no_id = AIMessage(content="No ID", id=None)
 
         # Should always be unseen since no stable ID
         assert not deduplicator.is_seen(msg_no_id)
