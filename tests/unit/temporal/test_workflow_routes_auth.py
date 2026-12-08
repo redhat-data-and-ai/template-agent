@@ -349,3 +349,65 @@ class TestScheduleIdIsPerUser:
             )
         assert resp.status_code == 400
         create.assert_not_awaited()
+
+
+class TestRouteErrorHandling:
+    def test_trigger_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "_trigger_wf",
+                AsyncMock(return_value={"status": "error", "message": "fail"}),
+            ),
+        ):
+            resp = client.post("/api/workflows/daily/trigger")
+        assert resp.status_code == 503
+
+    def test_pause_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "_pause_wf",
+                AsyncMock(return_value={"status": "error", "message": "fail"}),
+            ),
+        ):
+            resp = client.post("/api/workflows/daily/pause")
+        assert resp.status_code == 503
+
+    def test_resume_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "_resume_wf",
+                AsyncMock(return_value={"status": "error", "message": "fail"}),
+            ),
+        ):
+            resp = client.post("/api/workflows/daily/resume")
+        assert resp.status_code == 503
+
+    def test_delete_error_returns_503(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "_delete_wf",
+                AsyncMock(return_value={"status": "error", "message": "fail"}),
+            ),
+        ):
+            resp = client.delete("/api/workflows/daily")
+        assert resp.status_code == 503
+
+    def test_trigger_success_returns_200(self, client):
+        with (
+            _schedule_owned_by(ALICE),
+            patch.object(
+                workflow_routes,
+                "_trigger_wf",
+                AsyncMock(return_value={"status": "success"}),
+            ),
+        ):
+            resp = client.post("/api/workflows/daily/trigger")
+        assert resp.status_code == 200
