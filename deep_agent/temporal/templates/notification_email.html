@@ -1,0 +1,17 @@
+<html><body style="font-family:sans-serif;color:#333;max-width:600px;">
+<div style="background:{{ status_color }};color:white;padding:12px 16px;border-radius:8px 8px 0 0;">
+<h2 style="margin:0;">{{ status_emoji }} Workflow {{ status_label }}</h2>
+</div>
+<div style="border:1px solid #ddd;border-top:none;padding:16px;border-radius:0 0 8px 8px;">
+<p style="font-size:18px;font-weight:bold;margin:4px 0;">{{ workflow_name }}</p>
+<table style="border-collapse:collapse;width:100%;margin:12px 0;">
+<tr><td style="padding:6px 12px;color:#666;">Status</td><td style="padding:6px 12px;font-weight:bold;">{{ status_label }}</td></tr>
+{% if agent_display %}<tr><td style="padding:6px 12px;color:#666;">Agent</td><td style="padding:6px 12px;">{{ agent_display }}</td></tr>{% endif %}
+{% if thread_id %}<tr><td style="padding:6px 12px;color:#666;">Thread</td><td style="padding:6px 12px;"><code>{{ thread_id }}</code></td></tr>{% endif %}
+</table>
+{% if error_message %}<div style="background:#ffebee;border-left:4px solid #d32f2f;padding:12px;margin:12px 0;border-radius:4px;"><strong>Error:</strong> {{ error_message }}</div>{% endif %}
+{% if agent_ui %}<p>&#128172; <a href="{{ agent_ui }}" style="color:#1976d2;">View conversation thread</a></p>{% endif %}
+</div>
+<hr style="border:none;border-top:1px solid #eee;margin:16px 0;"/>
+<small style="color:#999;">AI Factory - Temporal Workflow Notifications</small>
+</body></html>
