@@ -47,9 +47,61 @@ def test_trace_id_wins_over_request_id():
     assert trace_id_from(_Req(**{"x-trace-id": "tid", "x-request-id": "rid"})) == "tid"
 
 
+@pytest.mark.parametrize("bad", ["   ", "", "x" * 513], ids=["spaces", "empty", "long"])
+def test_an_unusable_trace_id_does_not_swallow_the_request_id(bad):
+    """Each header is judged on its own.
+
+    Chained with `or`, a blank X-Trace-ID counted as present and the
+    perfectly good X-Request-ID behind it was never looked at.
+    """
+    req = _Req(**{"x-trace-id": bad, "x-request-id": "rid-7"})
+    assert trace_id_from(req) == "rid-7"
+
+
 def test_blank_username_does_not_raise():
     _bind_caller(_Req(**{"x-trace-id": "t"}), "   ")
     assert get_audit_context()["user"] is None
+
+
+def test_an_over_long_username_is_truncated_not_raised():
+    """Nothing upstream caps preferred_username.
+
+    Without the bound, bind_audit_context raises and an authenticated
+    request 500s on an audit-only line.
+    """
+    _bind_caller(_Req(**{"x-trace-id": "t"}), "u" * 600)
+    assert get_audit_context()["user"] == "u" * 512
+
+
+@pytest.mark.parametrize(
+    ("candidates", "expected"),
+    [
+        (("alice",), "alice"),
+        (("  alice  ",), "alice"),
+        (("",), None),
+        (("   ",), None),
+        ((None,), None),
+        (("u" * 600,), "u" * 512),
+        # a blank first candidate must not hide a usable second one
+        (("   ", "sub-abc"), "sub-abc"),
+        ((None, "sub-abc"), "sub-abc"),
+        (("", ""), None),
+        (("alice", "sub-abc"), "alice"),
+    ],
+)
+def test_audit_actor_normalises(candidates, expected):
+    """Every trap that shipped as a real bug, in one place."""
+    from deep_agent.src.audit.context import audit_actor
+
+    assert audit_actor(*candidates) == expected
+
+
+def test_audit_actor_output_is_always_bindable():
+    """Whatever it returns must not make bind_audit_context raise."""
+    from deep_agent.src.audit.context import audit_actor, bind_audit_context
+
+    for raw in ["", "   ", None, "u" * 600, "alice", "\t\n"]:
+        bind_audit_context(user=audit_actor(raw))
 
 
 class TestActivityCorrelationOrder:

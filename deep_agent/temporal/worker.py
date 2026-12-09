@@ -202,37 +202,73 @@ def _ended_badly(task: asyncio.Task) -> bool:
     return task.exception() is not None or _worker_gave_up
 
 
+def _record_stop(reason: str, outcome: str) -> None:
+    """Write the worker-stop line and event.
+
+    One place, because stop_worker has three exits -- already stopped,
+    cancelled cleanly, and our own wait timing out -- and the event has to
+    come out of all three.
+    """
+    # Never raise: this runs from a finally during pod teardown, where
+    # stdout may already be closed. An exception here would replace the
+    # CancelledError being propagated, which breaks asyncio's contract and
+    # hides the timeout from the caller's `except TimeoutError`.
+    try:
+        logger.info("temporal_worker_stopped", reason=reason, outcome=outcome)
+        emit_audit_event(_WORKER_STOPPED, reason=reason, outcome=outcome)
+    except Exception:  # noqa: BLE001 - teardown must continue regardless
+        pass
+
+
 async def stop_worker() -> None:
     """Stop the Worker gracefully (for agent shutdown)."""
     global _worker_task
     task = _worker_task
     failure: BaseException | None = None
-    if task is not None:
-        if task.done():
-            # On a real pod shutdown the runtime may cancel the task before
-            # this hook runs. Emitting only when we did the cancelling meant
-            # the stop was never recorded in practice.
-            #
-            # A task that ended on its own has already emitted its own stop
-            # with the real reason (gave_up / connection_lost), so say so
-            # rather than claiming a clean shutdown over the top of it.
-            reason = "already_stopped"
-            outcome = "failure" if _ended_badly(task) else "success"
-        else:
-            task.cancel()
-            # gather rather than a bare await: a non-cancellation failure
-            # must not be swallowed here (#576). It is re-raised below, after
-            # the stop is recorded, because raising first loses the event.
-            await asyncio.gather(task, return_exceptions=True)
-            reason = "shutdown"
-            if task.cancelled():
-                outcome = "success"
-            else:
-                outcome = "failure"
-                failure = task.exception()
-        logger.info("temporal_worker_stopped", reason=reason, outcome=outcome)
-        emit_audit_event(_WORKER_STOPPED, reason=reason, outcome=outcome)
-    if _worker_task is task:
-        _worker_task = None
+    if task is None:
+        return
+    if task.done():
+        # On a real pod shutdown the runtime may cancel the task before
+        # this hook runs. Emitting only when we did the cancelling meant
+        # the stop was never recorded in practice.
+        #
+        # A task that ended on its own has already emitted its own stop
+        # with the real reason (gave_up / connection_lost), so say so
+        # rather than claiming a clean shutdown over the top of it.
+        reason = "already_stopped"
+        outcome = "failure" if _ended_badly(task) else "success"
+        _record_stop(reason, outcome)
+        if _worker_task is task:
+            _worker_task = None
+        return
+
+    task.cancel()
+    reason = "shutdown"
+    outcome = "success"
+    try:
+        # gather rather than a bare await: a non-cancellation failure must
+        # not be swallowed here (#576). It is re-raised below, after the
+        # stop is recorded, because raising first loses the event.
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled():
+            outcome = "failure"
+            failure = task.exception()
+    except asyncio.CancelledError:
+        # The shutdown step caps this wait at SHUTDOWN_WORKER_TIMEOUT_SECONDS
+        # (20s), below the worker's own graceful window (30s), so our wait
+        # gets cancelled whenever an activity is still in flight. Recording
+        # in `finally` rather than after the await: a worker that stopped
+        # taking work and left no trace is the exact thing this event is for.
+        reason = "shutdown_timeout"
+        outcome = "failure"
+        raise
+    finally:
+        _record_stop(reason, outcome)
+        # Only when it really stopped. Cancelling this coroutine normally
+        # cancels the gather and the task with it, so this is usually true
+        # even on the timeout path -- but a task that swallows repeated
+        # cancels would otherwise be orphaned with nothing able to stop it.
+        if task.done() and _worker_task is task:
+            _worker_task = None
     if failure is not None:
         raise failure

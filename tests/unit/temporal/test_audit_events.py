@@ -236,6 +236,27 @@ class TestWorkflowOperationEvents:
         assert emit.call_args.kwargs["affected"] == count
         assert emit.call_args.kwargs["errors"] == 1
 
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [
+            ({"status": "success", "paused": 3, "errors": []}, "success"),
+            ({"status": "success", "paused": 0, "errors": []}, "success"),
+            ({"status": "success", "paused": 0, "errors": ["a: no"]}, "failure"),
+            ({"status": "success", "paused": 2, "errors": ["a: no"]}, "failure"),
+            ({"status": "error", "message": "boom"}, "failure"),
+        ],
+    )
+    def test_bulk_outcome_reads_errors_not_just_status(self, payload, expected):
+        """These tools return status=success with a full errors list.
+
+        Reading status alone recorded a clean sweep for a run where every
+        schedule failed. An empty batch with no errors is still a success.
+        """
+        wr = self._wr()
+        with patch.object(wr, "emit_audit_event") as emit:
+            wr._audit_bulk("pause_all", "paused", payload)
+        assert emit.call_args.kwargs["outcome"] == expected
+
     def test_bulk_affected_is_none_when_the_key_is_wrong(self):
         """Guards the mismatch that made every bulk count null."""
         wr = self._wr()
@@ -570,6 +591,71 @@ class TestHeadlessApprovalDecisions:
 
 
 class TestConsentEvents:
+    # "SENTINEL" is bound first so the blank case means something: a route
+    # that correctly passes None leaves it in place, and one that binds
+    # nothing at all is indistinguishable from one that does. Asserting
+    # None against a freshly cleared context passes either way.
+    _SENTINEL = "SENTINEL"
+
+    @pytest.mark.parametrize(
+        ("user_id", "expected_actor"),
+        [("   ", _SENTINEL), ("x" * 513, "x" * 512), ("alice", "alice")],
+        ids=["blank", "too-long", "normal"],
+    )
+    @pytest.mark.parametrize(
+        "route", ["approve_consent", "revoke_consent", "ensure_consent"]
+    )
+    async def test_an_odd_user_id_still_records_consent(
+        self, route, user_id, expected_actor
+    ):
+        """Auditing must not decide whether the consent write happens.
+
+        bind_audit_context raises on blank and over-long values, so binding
+        the raw id turned a working write into a 500, or a 503 on the invoke
+        route where the bind sits inside the try. All three routes got the
+        same change, so all three are covered. The storage key stays exactly
+        as supplied either way.
+        """
+        from deep_agent.aegra import invoke_routes as ir
+        from deep_agent.aegra import personalization_routes as pr
+        from deep_agent.src.audit.context import (
+            bind_audit_context,
+            clear_audit_context,
+            get_audit_context,
+        )
+
+        clear_audit_context()
+        bind_audit_context(user=self._SENTINEL)
+
+        # Captured inside store_consent, not after the route returns. The
+        # repository emits consent_recorded from in there, so reading the
+        # context afterwards cannot tell a bind-before from a bind-after:
+        # both end with the same value, only one of them is in time.
+        seen = {}
+
+        async def _store(uid, act, **kw):
+            seen["actor"] = get_audit_context()["user"]
+            return MagicMock(action=act)
+
+        repo = MagicMock()
+        repo.store_consent = AsyncMock(side_effect=_store)
+        repo.get_consent_status = AsyncMock(return_value=None)
+        action = "revoked" if route == "revoke_consent" else "approved"
+
+        if route == "ensure_consent":
+            with patch.object(pr, "_get_repo", return_value=repo):
+                await ir._ensure_consent(user_id, True)
+        else:
+            with (
+                patch.object(pr, "memory_user_id", AsyncMock(return_value=user_id)),
+                patch.object(pr, "_get_repo", return_value=repo),
+            ):
+                await getattr(pr, route)(MagicMock())
+
+        repo.store_consent.assert_awaited_once_with(user_id, action)
+        assert seen["actor"] == expected_actor
+        assert get_audit_context()["user"] == expected_actor
+
     async def test_store_consent_emits_after_the_commit(self):
         """Storing the row is not the same as recording the event."""
         from deep_agent.src.personalization.repository import PersonalizationRepository
@@ -873,10 +959,49 @@ class TestOneActorFieldEverywhere:
         from deep_agent.temporal.identity import authorizer as az
 
         src = inspect.getsource(az.CallerResolver.resolve)
-        bind = src.find("_bind_caller(request, owner.ldap_uid")
+        # Matched on the call name only. Keying this on the argument text
+        # meant every edit to that expression broke an ordering test that
+        # has nothing to say about the expression.
+        bind = src.rfind("_bind_caller(")
         check = src.find("_resolve_ldap_role")
         assert bind != -1 and check != -1, src
         assert bind < check, "caller must be bound before the LDAP role check"
+
+    async def test_a_blank_username_falls_back_to_the_sub(self):
+        """The LDAP denial keeps its actor.
+
+        ldap_uid is preferred_username or sub, so a token with a blank
+        preferred_username counts as present and used to leave
+        `ldap_role_denied` with no actor at all.
+
+        Driven through resolve() rather than _bind_caller directly: calling
+        the helper with the expression the call site is supposed to use
+        proves nothing about the call site.
+        """
+        from deep_agent.src.audit.context import (
+            clear_audit_context,
+            get_audit_context,
+        )
+        from deep_agent.temporal.identity.authorizer import AccessDenied, CallerResolver
+        from deep_agent.temporal.identity.constants import ROLE_DENIED
+
+        clear_audit_context()
+        req = MagicMock(headers={"authorization": "Bearer ok"})
+        claims = {"sub": "sub-abc", "preferred_username": "   "}
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch("deep_agent.aegra.auth._decode_token", return_value=claims),
+            patch(
+                "deep_agent.aegra.auth._resolve_ldap_role",
+                AsyncMock(return_value=ROLE_DENIED),
+            ),
+            patch("deep_agent.temporal.identity.authorizer.emit_audit_event") as emit,
+            pytest.raises(AccessDenied),
+        ):
+            await CallerResolver().resolve(req)
+
+        assert emit.call_args.kwargs["reason"] == "ldap_role_denied"
+        assert get_audit_context()["user"] == "sub-abc"
 
     async def test_every_activity_entry_point_binds_an_actor(self):
         """Guards the path the scheduled run actually takes.
@@ -935,6 +1060,120 @@ class TestOneActorFieldEverywhere:
         assert bind != -1, "run_agent_headless does not bind an actor"
         assert tokens != -1, "shape changed; _RunTokens no longer used"
         assert bind < tokens, "actor must be bound before the token is acquired"
+
+    @pytest.mark.parametrize(
+        ("preferred_username", "sub", "expected"),
+        [("alice", "s-1", "alice"), ("   ", "s-1", "s-1"), ("", "", None)],
+        ids=["normal", "blank-username", "legacy-empty"],
+    )
+    async def test_headless_run_binds_the_actor_not_just_the_trace(
+        self, preferred_username, sub, expected
+    ):
+        """The value, not just the presence of a bind call.
+
+        The structural test above only checks that bind_audit_context
+        appears before _RunTokens. Delete `user=` from that call and it
+        still passes, while every token event from a scheduled run goes out
+        with no actor. This drives run_agent_headless to the point the
+        token is acquired and reads what is actually bound.
+        """
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.src.audit.context import clear_audit_context, get_audit_context
+        from deep_agent.temporal import activities
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import AgentCall, RunAuth
+
+        seen: dict[str, object] = {}
+
+        class _Stop(Exception):
+            pass
+
+        def fake_tokens(_auth):
+            seen.update(get_audit_context())
+            raise _Stop()
+
+        call = AgentCall(
+            agent="a",
+            org="",
+            environment="preprod",
+            message="hi",
+            timeout=60,
+            workflow_name="wf",
+            auth=RunAuth(
+                owner=Owner(
+                    sub=sub, email="a@b.c", preferred_username=preferred_username
+                ),
+                service_account="bot",
+                schedule_id="sched-1",
+            ),
+        )
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+
+        clear_audit_context()
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "_RunTokens", fake_tokens),
+            pytest.raises(_Stop),
+        ):
+            await activities.run_agent_headless(call)
+
+        assert seen["user"] == expected
+        assert seen["trace_id"] == "run-1"
+
+    @pytest.mark.parametrize(
+        ("attempt", "want_start"), [(1, True), (2, False), (5, False)]
+    )
+    async def test_the_run_start_is_logged_once_across_retries(
+        self, attempt, want_start
+    ):
+        """One run, one start, however many times Temporal retries.
+
+        The activity retry resumes the same agent run, so logging on every
+        attempt gave a single run several starts against one finish and
+        broke the pairing the finish line relies on.
+        """
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import AgentCall, RunAuth
+
+        class _Stop(Exception):
+            pass
+
+        call = AgentCall(
+            agent="a",
+            org="",
+            environment="preprod",
+            message="hi",
+            timeout=60,
+            workflow_name="wf",
+            auth=RunAuth(
+                owner=Owner(sub="s-1", email="a@b.c", preferred_username="alice"),
+                service_account="bot",
+                schedule_id="sched-1",
+            ),
+        )
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=attempt)
+
+        def fake_tokens(_auth):
+            raise _Stop()
+
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "_RunTokens", fake_tokens),
+            patch.object(activities, "logger") as log,
+            pytest.raises(_Stop),
+        ):
+            await activities.run_agent_headless(call)
+
+        starts = [
+            c
+            for c in log.info.call_args_list
+            if c.args and c.args[0] == "workflow_execution_started"
+        ]
+        assert bool(starts) is want_start, f"attempt={attempt} starts={len(starts)}"
 
     async def test_worker_path_binds_the_owner_not_just_the_trace(self):
         """A scheduled run has no request, so nothing else supplies an actor."""
@@ -1063,6 +1302,54 @@ class TestNotificationEvents:
         # the schedule owner, carried from the workflow -- not recovered by
         # joining to other events, which is not reliable
         assert ctx["user"] == "alice"
+
+    @pytest.mark.parametrize(
+        ("preferred_username", "sub", "expected_actor"),
+        [
+            ("", "", None),
+            ("   ", "s-legacy", "s-legacy"),
+            ("x" * 600, "s-1", "x" * 512),
+        ],
+        ids=["legacy-empty-owner", "blank-username", "over-long-username"],
+    )
+    async def test_an_unusable_owner_does_not_kill_the_activity(
+        self, preferred_username, sub, expected_actor
+    ):
+        """A legacy schedule must still be able to notify.
+
+        `_schedule_owner` documents an empty `sub` as a real legacy state.
+        Binding the raw value made bind_audit_context raise, so the whole
+        activity died on an audit-only line. The notification still has to
+        go out; it just goes out without an actor.
+        """
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.src.audit.context import clear_audit_context, get_audit_context
+        from deep_agent.temporal import activities
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import RunAuth
+
+        clear_audit_context()
+        auth = RunAuth(
+            owner=Owner(sub=sub, email="a@b.c", preferred_username=preferred_username),
+            service_account="bot",
+            schedule_id="sched-1",
+        )
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "emit_audit_event") as emit,
+            patch.dict(activities.os.environ, {"SMTP_HOST": "smtp.example"}),
+            patch(
+                "deep_agent.temporal.notifications.send_workflow_notification",
+                return_value=True,
+            ) as send,
+        ):
+            await activities.send_notification(self._inp(auth=auth))
+
+        send.assert_called_once()
+        assert emit.call_args.args[0] == "temporal_notification_sent"
+        assert get_audit_context()["user"] == expected_actor
 
     async def test_a_failed_send_is_audited_as_failure(self):
         emit = await self._run(sent=False)
@@ -1225,3 +1512,307 @@ class TestNotificationEvents:
         sent = spy.await_args.args[1]
         assert sent.auth is wf._auth, f"owner not carried: auth={sent.auth!r}"
         assert sent.auth.owner.ldap_uid == "owner-uid"
+
+
+class TestExecutionLifecycleEvents:
+    """The run itself, in the audit stream.
+
+    Before this, the trail showed a schedule created, paused and deleted
+    but never showed it running: started/finished/failed were structlog
+    lines only, so a nightly workflow firing for a month left no audit
+    record of a single run.
+    """
+
+    @staticmethod
+    def _call(**kw):
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import AgentCall, RunAuth
+
+        base = dict(
+            agent="a",
+            org="",
+            environment="preprod",
+            message="hello world",
+            timeout=60,
+            workflow_name="wf",
+            auth=RunAuth(
+                owner=Owner(sub="s-1", email="a@b.c", preferred_username="alice"),
+                service_account="bot",
+                schedule_id="sched-1",
+            ),
+        )
+        base.update(kw)
+        return AgentCall(**base)
+
+    async def test_a_started_run_is_audited_with_its_actor(self):
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+
+        class _Stop(Exception):
+            pass
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(
+                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
+            ),
+            patch.object(activities, "emit_audit_event") as emit,
+            pytest.raises(_Stop),
+        ):
+            await activities.run_agent_headless(self._call())
+
+        starts = [
+            c for c in emit.call_args_list if c.args[0].endswith("execution_started")
+        ]
+        assert len(starts) == 1, f"expected one start event, got {len(starts)}"
+        kw = starts[0].kwargs
+        assert kw["workflow_name"] == "wf"
+        assert kw["schedule_id"] == "sched-1"
+        assert kw["prompt_len"] == len("hello world")
+        assert kw["outcome"] == "success"
+        # the actor this test is named for: remove the bind and every event
+        # from a scheduled run ships with user=None
+        from deep_agent.src.audit.context import get_audit_context
+
+        assert get_audit_context()["user"] == "alice"
+
+    @pytest.mark.parametrize(("attempt", "want"), [(1, 1), (2, 0), (5, 0)])
+    async def test_the_start_event_fires_once_across_retries(self, attempt, want):
+        """The existing retry test asserts on the log line only.
+
+        Dedent the emit out of the `if info.attempt <= 1` block and that
+        test stays green while production writes one start per Temporal
+        retry against a single finish.
+        """
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+
+        class _Stop(Exception):
+            pass
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=attempt)
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(
+                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
+            ),
+            patch.object(activities, "emit_audit_event") as emit,
+            pytest.raises(_Stop),
+        ):
+            await activities.run_agent_headless(self._call())
+
+        starts = [
+            c for c in emit.call_args_list if c.args[0].endswith("execution_started")
+        ]
+        assert len(starts) == want, f"attempt={attempt} starts={len(starts)}"
+
+    @pytest.mark.parametrize("attempt", [1, 2, 5])
+    async def test_a_recovered_patch_still_emits_the_finish(self, attempt):
+        """A retry that succeeds must still record the run finishing.
+
+        The emit sits inside the 2xx branch, so attempt 2 only reaches it
+        because the PATCH recovered. Gating it on attempt silenced exactly
+        that case and the run ended with no terminal event.
+        """
+        from contextlib import asynccontextmanager
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import RunAuth, StatusUpdateInput
+
+        upd = StatusUpdateInput(
+            auth=RunAuth(
+                owner=Owner(sub="s-1", email="a@b.c", preferred_username="alice"),
+                service_account="bot",
+                schedule_id="sched-1",
+            ),
+            thread_id="t-9",
+            workflow_status="success",
+        )
+        client = MM()
+        client.patch = AsyncMock(return_value=MM(status_code=200))
+
+        @asynccontextmanager
+        async def fake_agent(_auth):
+            yield client
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=attempt)
+        with (
+            patch.object(activities, "_agent", fake_agent),
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "emit_audit_event") as emit,
+        ):
+            await activities.update_thread_status(upd)
+
+        done = [
+            c for c in emit.call_args_list if c.args[0].endswith("execution_finished")
+        ]
+        assert len(done) == 1, f"attempt={attempt} finishes={len(done)}"
+
+    async def test_the_prompt_body_never_reaches_the_start_event(self):
+        """prompt_len, never the prompt. The message is user free text."""
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+
+        class _Stop(Exception):
+            pass
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        secret = "SECRET-PROMPT-BODY"
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(
+                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
+            ),
+            patch.object(activities, "emit_audit_event") as emit,
+            pytest.raises(_Stop),
+        ):
+            await activities.run_agent_headless(self._call(message=secret))
+
+        assert secret not in str(emit.call_args_list)
+
+    @pytest.mark.parametrize(
+        ("workflow_status", "expected_outcome"),
+        [("success", "success"), ("failed", "failure")],
+    )
+    async def test_a_finished_run_is_audited(self, workflow_status, expected_outcome):
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+        from deep_agent.temporal.identity.entities import Owner
+        from deep_agent.temporal.models import RunAuth, StatusUpdateInput
+
+        upd = StatusUpdateInput(
+            auth=RunAuth(
+                owner=Owner(sub="s-1", email="a@b.c", preferred_username="alice"),
+                service_account="bot",
+                schedule_id="sched-1",
+            ),
+            thread_id="t-9",
+            workflow_status=workflow_status,
+        )
+        resp = MM(status_code=200)
+        client = MM()
+        client.patch = AsyncMock(return_value=resp)
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def fake_agent(_auth):
+            yield client
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        with (
+            patch.object(activities, "_agent", fake_agent),
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "emit_audit_event") as emit,
+        ):
+            await activities.update_thread_status(upd)
+
+        done = [
+            c for c in emit.call_args_list if c.args[0].endswith("execution_finished")
+        ]
+        assert len(done) == 1, f"expected one finish event, got {len(done)}"
+        assert done[0].kwargs["workflow_status"] == workflow_status
+        assert done[0].kwargs["thread_id"] == "t-9"
+        # outcome follows the run. A failed run audited as a success is
+        # worse than no event at all.
+        assert done[0].kwargs["outcome"] == expected_outcome
+
+    async def test_a_failed_run_is_audited_without_the_model_text(self):
+        """status and the enum'd stop reason, never `detail`.
+
+        The structlog line next to it carries `error`, which embeds
+        result.detail: model-generated free text headed for a 90-day
+        partition. The event must not repeat it.
+        """
+        from contextlib import asynccontextmanager
+        from unittest.mock import MagicMock as MM
+
+        from deep_agent.temporal import activities
+
+        stop = MM()
+        stop.value = "disallowed_tool"
+        result = MM(
+            thread_id="t-9",
+            status="stopped",
+            stop_reason=stop,
+            detail="SECRET-DETAIL from the model",
+            output="",
+        )
+        result.as_dict = MM(return_value={})
+
+        runner = MM()
+        runner.run = AsyncMock(return_value=result)
+        runner.thread_id = "t-9"
+
+        @asynccontextmanager
+        async def fake_client(_tokens):
+            yield MM()
+
+        tokens = MM()
+        tokens.aclose = AsyncMock()
+
+        info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        with (
+            patch.object(activities.activity, "info", return_value=info),
+            patch.object(activities, "_RunTokens", lambda _a: tokens),
+            patch("deep_agent.headless.client.LoopbackClient", fake_client),
+            patch("deep_agent.headless.runner.HeadlessRunner", lambda *a, **k: runner),
+            patch.object(activities, "emit_audit_event") as emit,
+        ):
+            resp = await activities.run_agent_headless(self._call())
+
+        assert resp.error, "expected the step to report an error"
+        bad = [c for c in emit.call_args_list if c.args[0].endswith("execution_failed")]
+        assert len(bad) == 1, f"expected one failure event, got {len(bad)}"
+        kw = bad[0].kwargs
+        assert kw["status"] == "stopped"
+        assert kw["stop_reason"] == "disallowed_tool"
+        assert kw["outcome"] == "failure"
+        assert "SECRET-DETAIL" not in str(bad[0])
+
+
+class TestWorkerStopSurvivesTheTimeout:
+    """The stop event has to outlive our own wait being cancelled.
+
+    `_stop_temporal_worker` caps the wait at SHUTDOWN_WORKER_TIMEOUT_SECONDS
+    (20s), which is below the worker's own graceful window
+    `_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30s). Any pod shutdown with an activity
+    still in flight therefore cancels stop_worker mid-await. Recording after
+    that await meant schedules stopped running and nothing said so.
+    """
+
+    async def test_a_cancelled_stop_still_records_the_event(self):
+        import asyncio
+
+        from deep_agent.temporal import worker as w
+
+        async def _never_finishes():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                # The worker ignores the first cancel while it drains, which
+                # is what makes the caller's wait time out.
+                await asyncio.sleep(3600)
+
+        task = asyncio.create_task(_never_finishes())
+        await asyncio.sleep(0)
+
+        with (
+            patch.object(w, "_worker_task", task),
+            patch.object(w, "emit_audit_event") as emit,
+        ):
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(w.stop_worker(), timeout=0.05)
+        stops = [c for c in emit.call_args_list if c.args[0].endswith("worker_stopped")]
+        assert len(stops) == 1, f"expected one stop event, got {len(stops)}"
+        assert stops[0].kwargs["reason"] == "shutdown_timeout"
+        assert stops[0].kwargs["outcome"] == "failure"
+
+        task.cancel()

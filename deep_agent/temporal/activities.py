@@ -26,7 +26,7 @@ import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.src.audit.context import bind_audit_context
+from deep_agent.src.audit.context import audit_actor, bind_audit_context
 from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.constants import (
@@ -59,6 +59,22 @@ logger = structlog.get_logger()
 # Recipient count, never the addresses, and never the message body.
 _NOTIFICATION_SENT = "temporal_notification_sent"
 _NOTIFICATION_FAILED = "temporal_notification_failed"
+
+# The run itself. Without these the trail shows a schedule being created,
+# paused and deleted but never shows it running, so a nightly workflow that
+# fires successfully for a month leaves no audit record at all.
+#
+# Started and finished are a pair per run, joined by workflow_run_id, so
+# duration is the gap between their timestamps and neither carries a count
+# or a stopwatch. A multi-step blueprint emits one pair per step and the
+# finish has no step_id, so per-step pairing needs StatusUpdateInput to
+# carry one -- not done here.
+#
+# Never `detail` or `error`: those embed model-generated free text. The
+# enum'd stop reason says why without quoting anything.
+_EXEC_STARTED = "temporal_workflow_execution_started"
+_EXEC_FINISHED = "temporal_workflow_execution_finished"
+_EXEC_FAILED = "temporal_workflow_execution_failed"
 
 
 def _correlation() -> dict[str, Any]:
@@ -151,7 +167,7 @@ async def _agent(auth: RunAuth) -> AsyncIterator[httpx.AsyncClient]:
         # the broker emits below would have no one attached to it.
         bind_audit_context(
             trace_id=run_id,
-            user=(auth.owner.ldap_uid or auth.owner.sub) or None,
+            user=audit_actor(auth.owner.preferred_username, auth.owner.sub),
         )
     try:
         async with identity.run_identity.headers(
@@ -208,6 +224,24 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
             "workflow_execution_finished",
             thread_id=update.thread_id,
             workflow_status=update.workflow_status,
+            **_correlation(),
+        )
+        # outcome tracks the run, not the PATCH. workflow.py sends
+        # "failed" here on every failure path, so a hardcoded success
+        # recorded a failed run as a successful one.
+        #
+        # Deliberately NOT gated on attempt, unlike the start event. This
+        # emit sits inside the 2xx branch, so the first attempt reaches it
+        # only if the PATCH succeeded; a 503 then a successful retry would
+        # have been silenced by an attempt gate and the run would finish
+        # with no terminal event at all. A duplicate finish carries its own
+        # `attempt` and is easy to collapse; a missing one is the hole this
+        # event exists to close.
+        emit_audit_event(
+            _EXEC_FINISHED,
+            thread_id=update.thread_id,
+            workflow_status=update.workflow_status,
+            outcome="success" if update.workflow_status == "success" else "failure",
             **_correlation(),
         )
         return
@@ -383,7 +417,7 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     # no actor at all.
     bind_audit_context(
         trace_id=info.workflow_run_id or None,
-        user=(call.auth.owner.ldap_uid or call.auth.owner.sub) or None,
+        user=audit_actor(call.auth.owner.preferred_username, call.auth.owner.sub),
     )
     run_ref = RunReference(
         schedule_id=call.auth.schedule_id,
@@ -391,16 +425,31 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         workflow_run_id=info.workflow_run_id,
         step_id=call.step_id,
     )
+    # First attempt only. Temporal retries this activity on a transport
+    # failure and the retry resumes the same agent run, so logging here
+    # unconditionally gave one run several starts against a single finish
+    # and broke the pairing the finish line below relies on.
+    #
     # prompt_len, never the prompt: call.message is user-supplied free text
     # and stdout is collected verbatim into the log index.
-    logger.info(
-        "workflow_execution_started",
-        schedule_id=call.auth.schedule_id,
-        step_id=call.step_id,
-        workflow_name=call.workflow_name,
-        prompt_len=len(call.message),
-        **_correlation(),
-    )
+    if info.attempt <= 1:
+        logger.info(
+            "workflow_execution_started",
+            schedule_id=call.auth.schedule_id,
+            step_id=call.step_id,
+            workflow_name=call.workflow_name,
+            prompt_len=len(call.message),
+            **_correlation(),
+        )
+        emit_audit_event(
+            _EXEC_STARTED,
+            schedule_id=call.auth.schedule_id,
+            step_id=call.step_id,
+            workflow_name=call.workflow_name,
+            prompt_len=len(call.message),
+            outcome="success",
+            **_correlation(),
+        )
     # Same labels as any scheduled run; the thread belongs to the owner (the
     # identity in the delegation ticket), not to the service account.
     metadata = ScheduledRunIdentity.thread_metadata(
@@ -476,6 +525,16 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         error=error,
         **_correlation(),
     )
+    # `error` above embeds result.detail, which is model-generated free
+    # text. The event carries the enum'd stop reason instead.
+    emit_audit_event(
+        _EXEC_FAILED,
+        thread_id=result.thread_id,
+        status=result.status,
+        stop_reason=result.stop_reason.value if result.stop_reason else None,
+        outcome="failure",
+        **_correlation(),
+    )
     return StepResponse(step_id=call.agent, output="", error=error, raw=raw)
 
 
@@ -497,7 +556,7 @@ async def send_notification(inp: NotificationInput) -> None:
     owner = inp.auth.owner if inp.auth else None
     bind_audit_context(
         trace_id=_correlation().get("workflow_run_id") or None,
-        user=(owner.ldap_uid or owner.sub) if owner else None,
+        user=audit_actor(owner.preferred_username, owner.sub) if owner else None,
     )
 
     config = inp.notification_config

@@ -11,7 +11,7 @@ from http import HTTPStatus
 import jwt
 from fastapi import Request
 
-from deep_agent.src.audit.context import bind_audit_context
+from deep_agent.src.audit.context import audit_actor, bind_audit_context
 from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.identity.broker import CredentialBroker
 from deep_agent.temporal.identity.constants import ROLE_DENIED
@@ -58,11 +58,17 @@ def trace_id_from(request: Request) -> str | None:
     straight off a request header, so a client could otherwise take every
     Temporal route down with ``X-Trace-ID: "   "``. Validate, never trust.
     """
-    raw = request.headers.get("x-trace-id") or request.headers.get("x-request-id") or ""
-    candidate = raw.strip()
-    if not candidate or len(candidate) > _MAX_TRACE_ID_LEN:
-        return None
-    return candidate
+    # Each header checked on its own. Chaining them with `or` meant a blank
+    # X-Trace-ID counted as present and swallowed a perfectly good
+    # X-Request-ID, losing the correlation for the whole request.
+    for raw in (
+        request.headers.get("x-trace-id"),
+        request.headers.get("x-request-id"),
+    ):
+        candidate = (raw or "").strip()
+        if candidate and len(candidate) <= _MAX_TRACE_ID_LEN:
+            return candidate
+    return None
 
 
 def _bind_caller(request: Request, username: str | None) -> None:
@@ -78,7 +84,7 @@ def _bind_caller(request: Request, username: str | None) -> None:
     """
     bind_audit_context(
         trace_id=trace_id_from(request),
-        user=(username or "").strip() or None,
+        user=audit_actor(username),
     )
 
 
@@ -123,7 +129,7 @@ class CallerResolver:
         # here is also what lets every event carry the actor in one place
         # instead of each one repeating it in its own details.
         owner = Owner.from_claims(claims)
-        _bind_caller(request, owner.ldap_uid or owner.sub)
+        _bind_caller(request, audit_actor(owner.preferred_username, owner.sub))
 
         role = await auth._resolve_ldap_role(claims)
         if role == ROLE_DENIED:

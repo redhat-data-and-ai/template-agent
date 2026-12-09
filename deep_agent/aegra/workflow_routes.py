@@ -497,12 +497,21 @@ def _audit_bulk(operation: str, count_key: str, result: dict) -> None:
     Each tool reports its own count under its own key -- `paused`, `resumed`,
     `deleted` -- and none of them under a shared one, so the caller names it.
     """
+    # `status` alone is not the outcome: these tools return "success" with a
+    # populated `errors` list even when every schedule failed, so reading it
+    # on its own records a clean sweep for a run that changed nothing. A
+    # batch with nothing to do and no errors is still a success.
+    errors = len(result.get("errors") or [])
     emit_audit_event(
         _WF_BULK,
         operation=operation,
         affected=result.get(count_key),
-        errors=len(result.get("errors") or []),
-        outcome=("success" if result.get("status") == "success" else "failure"),
+        errors=errors,
+        outcome=(
+            "success"
+            if result.get("status") == "success" and errors == 0
+            else "failure"
+        ),
     )
 
 

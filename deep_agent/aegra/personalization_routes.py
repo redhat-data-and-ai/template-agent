@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from deep_agent.aegra.auth_helpers import memory_user_id
-from deep_agent.src.audit.context import bind_audit_context
+from deep_agent.src.audit.context import audit_actor, bind_audit_context
 from deep_agent.src.memory.instructions import memory_file_text
 from deep_agent.src.personalization.repository import PersonalizationRepository
 from deep_agent.src.settings import settings
@@ -661,7 +661,8 @@ async def approve_consent(request: Request) -> dict[str, Any]:
     repo = _get_repo()
     # The consent event carries its actor on the envelope, not in its
     # details, so the route has to bind it.
-    bind_audit_context(user=user_id or None)
+    # Audit envelope only; `user_id` stays the storage key.
+    bind_audit_context(user=audit_actor(user_id))
     record = await repo.store_consent(user_id, "approved")
     logger.info("consent_approved", user_id=user_id[:8])
     return {
@@ -686,7 +687,8 @@ async def revoke_consent(request: Request) -> dict[str, str]:
     """Record a consent revocation event."""
     user_id = await memory_user_id(request)
     repo = _get_repo()
-    bind_audit_context(user=user_id or None)
+    # Audit envelope only; `user_id` stays the storage key.
+    bind_audit_context(user=audit_actor(user_id))
     await repo.store_consent(user_id, "revoked")
     logger.info("consent_revoked", user_id=user_id[:8])
     return {"status": "revoked"}
