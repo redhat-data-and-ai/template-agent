@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import httpx
 import jwt
 
+from deep_agent.headless import refresh_store
 from deep_agent.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
@@ -61,9 +62,10 @@ class CallerToken:
         """Store the caller's tokens and the user they belong to."""
         self._access = access_token
         self._refresh = refresh_token
+        self._original_refresh = refresh_token
         self._subject: str | None = None
         self._expires_at = 0.0
-        self._pending_refresh: tuple[str, str] | None = None
+        self._pending_refresh = False
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -96,22 +98,39 @@ class CallerToken:
                         raise LoopbackError(
                             503, "token signing keys unavailable"
                         ) from None
+            return self._current_headers()
+
+    def _current_headers(self) -> dict[str, str]:
         headers = {"Authorization": f"Bearer {self._access}"}
-        if self._refresh and self._pending_refresh is None:
+        if self._refresh and not self._pending_refresh:
             headers["X-User-Refresh-Token"] = self._refresh
         return headers
 
-    async def _refresh_if_needed(self) -> None:
+    async def recover_pending(self) -> dict[str, str] | None:
+        """Recover an expired request only when its own exchange is on record."""
+        if not self._access or not self._original_refresh:
+            return None
+        async with self._lock:
+            try:
+                await self._read_original_claims()
+                if self._subject and await self._refresh_tokens(recover_only=True):
+                    return self._current_headers()
+            except _KEY_LOOKUP_ERRORS:
+                raise LoopbackError(503, "token signing keys unavailable") from None
+        return None
+
+    async def _read_original_claims(self) -> None:
         if self._subject is None:
-            # A signed original token can expire while the run is starting.
-            # Its subject is only used to match a newly verified token.
             claims = await self._claims(self._access, verify_expiry=False)
             self._subject = str(claims.get("sub") or "")
             self._expires_at = float(claims.get("exp") or 0)
+
+    async def _refresh_if_needed(self) -> None:
+        await self._read_original_claims()
         if self._expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
             await self._refresh_tokens()
 
-    async def _refresh_tokens(self) -> None:
+    async def _refresh_tokens(self, *, recover_only: bool = False) -> bool:
         """Refresh under the same per-user lock and cache as the MCP SSO refresh.
 
         With refresh-token rotation a refresh token works once, so this and
@@ -132,12 +151,19 @@ class CallerToken:
         ) as state:
             if state == "no_redis":
                 async with mcp._sso_refresh_lock:
-                    await self._refresh_locked(subject)
-            elif state == "timeout":
-                if not await self._adopt_cached(subject):
-                    logger.warning("headless_caller_token_refresh_lock_timeout")
-            else:
-                await self._refresh_locked(subject)
+                    return await self._refresh_locked(
+                        subject, recover_only=recover_only, shared=False
+                    )
+            if state == "held":
+                return await self._refresh_locked(
+                    subject, recover_only=recover_only, shared=True
+                )
+            if recover_only:
+                raise LoopbackError(503, "token refresh is still in progress")
+            if await self._adopt_cached(subject):
+                return True
+            logger.warning("headless_caller_token_refresh_lock_timeout")
+            return False
 
     async def _adopt_cached(self, subject: str) -> bool:
         """Use a fresher token pair another refresher already stored."""
@@ -152,54 +178,70 @@ class CallerToken:
             return False
         self._access, self._refresh = cached
         self._expires_at = float(claims["exp"])
-        self._pending_refresh = None
+        self._pending_refresh = False
         logger.info("headless_caller_token_adopted")
         return True
 
-    async def _refresh_locked(self, subject: str) -> None:
+    async def _refresh_locked(
+        self, subject: str, *, recover_only: bool, shared: bool
+    ) -> bool:
         from deep_agent.aegra.mcp import _user_token_cache
 
-        if await self._adopt_cached(subject):
-            return
-        if self._pending_refresh is None:
+        key = refresh_store.session_key(subject, self._original_refresh)
+        pending = await refresh_store.load(key, shared=shared)
+        if pending is None:
+            if recover_only:
+                return False
+            if await self._adopt_cached(subject):
+                return True
             cached = _user_token_cache.get(subject)
             # The cache holds the newest refresh token if MCP rotated it.
             refresh_token = (cached[1] if cached else "") or self._refresh
-            self._pending_refresh = await self._exchange_refresh(refresh_token)
-            if self._pending_refresh is None:
-                return
+            pending = await self._exchange_refresh(refresh_token)
+            if pending is None:
+                return False
+            await refresh_store.save(key, pending, shared=shared)
         # The exchange may already have spent the old refresh token. Keep the
         # response private until verification succeeds or definitively fails.
-        access, refresh = self._pending_refresh
-        expires_at = await self._verified_refresh_expiry(access, subject)
+        self._pending_refresh = True
+        access, refresh = pending
+        expires_at = await self._verified_refresh_expiry(
+            access, subject, key, shared=shared
+        )
         if expires_at <= time.time():
             # Recover with the rotated refresh token if key lookup was down
             # long enough for its access token to expire.
             renewed = await self._exchange_refresh(refresh)
             if renewed is None:
                 raise LoopbackError(503, "could not renew expired access token")
-            self._pending_refresh = renewed
+            await refresh_store.save(key, renewed, shared=shared)
             access, refresh = renewed
-            expires_at = await self._verified_refresh_expiry(access, subject)
+            expires_at = await self._verified_refresh_expiry(
+                access, subject, key, shared=shared
+            )
             if expires_at <= time.time():
                 raise LoopbackError(503, "renewed access token has expired")
 
-        self._pending_refresh = None
+        await refresh_store.discard(key, shared=shared)
+        self._pending_refresh = False
         _user_token_cache[subject] = (access, refresh)
         self._access, self._refresh = access, refresh
         self._expires_at = expires_at
         logger.info("headless_caller_token_refreshed")
+        return True
 
-    async def _verified_refresh_expiry(self, access: str, subject: str) -> int:
+    async def _verified_refresh_expiry(
+        self, access: str, subject: str, key: str, *, shared: bool
+    ) -> int:
         claims = await self._claims(access, verify_expiry=False)
         if claims.get("sub") != subject:
-            self._pending_refresh = None
+            await refresh_store.discard(key, shared=shared)
             logger.warning("headless_caller_token_subject_mismatch")
             raise LoopbackError(401, "refreshed token belongs to a different user")
         try:
             return int(claims["exp"])
         except (KeyError, TypeError, ValueError, OverflowError):
-            self._pending_refresh = None
+            await refresh_store.discard(key, shared=shared)
             raise LoopbackError(401, "refreshed token has an invalid expiry") from None
 
     @staticmethod

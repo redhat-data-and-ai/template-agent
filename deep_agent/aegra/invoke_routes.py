@@ -29,6 +29,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import MutableHeaders
 
 from deep_agent.aegra.auth_helpers import authenticated_user_id, check_ldap_role
 from deep_agent.headless.client import (
@@ -93,6 +94,31 @@ def _token_source(request: Request) -> TokenSource:
     authorization = request.headers.get("authorization", "")
     refresh = request.headers.get("x-user-refresh-token", "")
     return CallerToken(authorization[7:], refresh)
+
+
+async def _invoke_identity(request: Request, tokens: TokenSource) -> tuple[str, str]:
+    try:
+        username = await check_ldap_role(request)
+    except HTTPException as exc:
+        if (
+            exc.status_code != 401
+            or exc.detail != "Token expired"
+            or not isinstance(tokens, CallerToken)
+        ):
+            raise
+        try:
+            recovered = await tokens.recover_pending()
+        except LoopbackError as refresh_error:
+            raise _http_error(refresh_error) from refresh_error
+        if recovered is None:
+            raise
+        headers = MutableHeaders(raw=list(request.headers.raw))
+        headers.update(recovered)
+        request = Request(
+            {**request.scope, "headers": headers.raw}, receive=request.receive
+        )
+        username = await check_ldap_role(request)
+    return username, await authenticated_user_id(request, reject_anonymous=True)
 
 
 async def _ensure_consent(user_id: str, consent_accepted: bool) -> None:
@@ -217,10 +243,8 @@ async def invoke(
     if not body.message and not body.input:
         raise HTTPException(400, "message or input is required")
 
-    # check_ldap_role validates the token first (401 on expired/invalid),
-    # so authenticated_user_id only ever sees a valid token.
-    username = await check_ldap_role(request)
-    owner = await authenticated_user_id(request, reject_anonymous=True)
+    tokens = _token_source(request)
+    username, owner = await _invoke_identity(request, tokens)
     await _ensure_consent(username, body.consent_accepted)
 
     req = HeadlessRequest(
@@ -243,7 +267,7 @@ async def invoke(
         thread_id=body.thread_id,
     )
     _validate_run_body(req.run_body)
-    client = LoopbackClient(_token_source(request))
+    client = LoopbackClient(tokens)
     runner = HeadlessRunner(
         client, poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS
     )

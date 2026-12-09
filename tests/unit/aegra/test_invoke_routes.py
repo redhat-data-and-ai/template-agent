@@ -192,6 +192,43 @@ class TestGuards:
         assert r.status_code == 401
         env.repo.get_consent_status.assert_not_called()
 
+    def test_expired_request_rechecks_ldap_after_pending_recovery(self, env):
+        from deep_agent.aegra import auth_helpers
+
+        def decode(access):
+            if access == "expired":
+                raise jwt.ExpiredSignatureError("expired")
+            assert access == "renewed"
+            return {"sub": "alice-sub", "preferred_username": "alice"}
+
+        with (
+            patch(f"{M}.check_ldap_role", new=auth_helpers.check_ldap_role),
+            patch(f"{M}.authenticated_user_id", new=auth_helpers.authenticated_user_id),
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch("deep_agent.aegra.auth._decode_token", side_effect=decode),
+            patch.object(
+                invoke_routes.CallerToken,
+                "recover_pending",
+                new=AsyncMock(return_value={"Authorization": "Bearer renewed"}),
+            ),
+            patch(
+                "deep_agent.src.ldap.resolve_user_role",
+                new=AsyncMock(return_value="denied"),
+            ) as ldap,
+        ):
+            response = env.client.post(
+                "/invoke",
+                json={"message": "hi"},
+                headers={
+                    "Authorization": "Bearer expired",
+                    "X-User-Refresh-Token": "rt1",
+                },
+            )
+
+        assert response.status_code == 403
+        ldap.assert_awaited_once_with("alice")
+        env.repo.get_consent_status.assert_not_called()
+
 
 class TestConsent:
     def test_missing_consent_403(self, env):

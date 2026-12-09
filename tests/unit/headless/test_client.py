@@ -2,13 +2,16 @@
 
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import jwt
 import pytest
+from cryptography.fernet import Fernet
 
+from deep_agent.headless import refresh_store
 from deep_agent.headless.client import (
     CallableToken,
     CallerToken,
@@ -25,12 +28,33 @@ def _token(exp_in: float, sub: str = "u") -> str:
 
 
 @pytest.fixture(autouse=True)
-def sso_lock():
+def sso_lock(monkeypatch):
     """Shared SSO refresh lock + token cache, with a settable lock state."""
     from deep_agent.aegra import mcp
 
     calls: list[str] = []
     state = {"value": "no_redis"}
+    redis: dict[str, str] = {}
+    cipher = Fernet(Fernet.generate_key())
+
+    def cache_write(key, value, _ttl):
+        redis[key] = value
+        return True
+
+    monkeypatch.setattr(refresh_store, "cache_get", redis.get)
+    monkeypatch.setattr(refresh_store, "cache_set", cache_write)
+    monkeypatch.setattr(refresh_store, "cache_delete", lambda key: redis.pop(key, None))
+    monkeypatch.setattr(
+        refresh_store,
+        "encrypt_secret",
+        lambda raw: cipher.encrypt(raw.encode()).decode(),
+    )
+    monkeypatch.setattr(
+        refresh_store,
+        "decrypt_secret",
+        lambda encrypted: cipher.decrypt(encrypted.encode()).decode(),
+    )
+    refresh_store._local.clear()
 
     @asynccontextmanager
     async def fake_lock(name, ttl_seconds, wait_seconds):
@@ -39,8 +63,9 @@ def sso_lock():
 
     mcp._user_token_cache.clear()
     with patch("deep_agent.aegra.redis.distributed_lock", fake_lock):
-        yield type("SsoLock", (), {"calls": calls, "state": state})
+        yield SimpleNamespace(calls=calls, state=state, redis=redis)
     mcp._user_token_cache.clear()
+    refresh_store._local.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -148,17 +173,20 @@ class TestTokens:
         assert _user_token_cache["alice"] == (new, "rt2")
 
     @pytest.mark.parametrize("pending_subject", ["alice", "bob"])
+    @pytest.mark.parametrize("lock_state", ["no_redis", "held"])
     async def test_pending_access_token_expires_during_jwks_outage(
-        self, pending_subject
+        self, pending_subject, lock_state, sso_lock
     ):
         from deep_agent.aegra.auth import _decode_token
         from deep_agent.aegra.mcp import _user_token_cache
 
         now = time.time()
-        source = CallerToken(_token(-10, sub="alice"), "rt1")
+        original = _token(-10, sub="alice")
+        source = CallerToken(original, "rt1")
         pending = _token(30, sub=pending_subject)
         fresh = _token(3600, sub="alice")
         refresh = AsyncMock(side_effect=[(pending, "rt2"), (fresh, "rt3")])
+        sso_lock.state["value"] = lock_state
 
         def unavailable(token, *, verify_expiry=True):
             if token == pending:
@@ -167,6 +195,10 @@ class TestTokens:
 
         with (
             patch("deep_agent.headless.client.time", SimpleNamespace(time=lambda: now)),
+            patch(
+                "jwt.api_jwt.datetime",
+                SimpleNamespace(now=lambda tz: datetime.fromtimestamp(now, tz)),
+            ),
             patch("deep_agent.aegra.auth._oidc_refresh", refresh),
         ):
             with patch("deep_agent.aegra.auth._decode_token", side_effect=unavailable):
@@ -176,16 +208,24 @@ class TestTokens:
             assert "alice" not in _user_token_cache
 
             now += 60
+            if lock_state == "held":
+                assert sso_lock.redis
+                assert all(pending not in value for value in sso_lock.redis.values())
+                refresh_store._local.clear()
+            unrelated = CallerToken(original, "different-refresh-token")
+            assert await unrelated.recover_pending() is None
+            retry = CallerToken(original, "rt1")
             if pending_subject == "alice":
-                assert await source.headers() == {
+                assert await retry.recover_pending() == {
                     "Authorization": f"Bearer {fresh}",
                     "X-User-Refresh-Token": "rt3",
                 }
                 assert refresh.await_args_list == [call("rt1"), call("rt2")]
                 assert _user_token_cache["alice"] == (fresh, "rt3")
+                assert await CallerToken(original, "rt1").recover_pending() is None
             else:
                 with pytest.raises(LoopbackError) as exc:
-                    await source.headers()
+                    await retry.recover_pending()
                 assert exc.value.status_code == 401
                 refresh.assert_awaited_once_with("rt1")
                 assert "alice" not in _user_token_cache
