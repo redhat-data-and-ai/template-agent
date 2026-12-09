@@ -480,11 +480,6 @@ async def update_workflow(
                 action.task_queue = agent_task_queue()
 
             if cron is not None:
-                existing_tz = (
-                    schedule.spec.cron_expressions[0].split("#")[0].strip()
-                    if schedule.spec and schedule.spec.cron_expressions
-                    else None
-                )
                 tz_name = None
                 if schedule.spec and hasattr(schedule.spec, "time_zone_name"):
                     tz_name = schedule.spec.time_zone_name
