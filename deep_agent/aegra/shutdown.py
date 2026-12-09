@@ -52,14 +52,23 @@ SHUTDOWN_GRACE_PERIOD_SECONDS = int(
     os.environ.get("SHUTDOWN_GRACE_PERIOD_SECONDS", "60")
 )
 
-_TOTAL_BUDGET = SHUTDOWN_DRAIN_SECONDS + SHUTDOWN_LANGFUSE_TIMEOUT_SECONDS
+SHUTDOWN_WORKER_TIMEOUT_SECONDS = int(
+    os.environ.get("SHUTDOWN_WORKER_TIMEOUT_SECONDS", "20")
+)
+
+_TOTAL_BUDGET = (
+    SHUTDOWN_DRAIN_SECONDS
+    + SHUTDOWN_LANGFUSE_TIMEOUT_SECONDS
+    + SHUTDOWN_WORKER_TIMEOUT_SECONDS
+)
 _HEADROOM = SHUTDOWN_GRACE_PERIOD_SECONDS - _TOTAL_BUDGET
 if _HEADROOM < 5:
     logger.warning(
-        "Shutdown budget (%ds drain + %ds langfuse = %ds) "
+        "Shutdown budget (%ds drain + %ds langfuse + %ds worker = %ds) "
         "leaves only %ds before SIGKILL at %ds. Risk of incomplete cleanup.",
         SHUTDOWN_DRAIN_SECONDS,
         SHUTDOWN_LANGFUSE_TIMEOUT_SECONDS,
+        SHUTDOWN_WORKER_TIMEOUT_SECONDS,
         _TOTAL_BUDGET,
         _HEADROOM,
         SHUTDOWN_GRACE_PERIOD_SECONDS,
@@ -202,6 +211,10 @@ async def run_shutdown() -> dict[str, str]:
     logger.info("Async shutdown initiated")
 
     for key, step in [
+        # First: stop polling before anything else. Draining first left the
+        # worker accepting new activities for 15s into a terminating pod.
+        # Still ahead of redis/postgres, which a running activity uses.
+        ("temporal_worker", _stop_temporal_worker),
         ("drain", _drain),
         ("inflight", _persist_inflight_runs),
         ("otel", _shutdown_otel),
@@ -228,6 +241,38 @@ async def run_shutdown() -> dict[str, str]:
 
 
 # -- Individual shutdown steps -----------------------------------------------
+
+
+async def _stop_temporal_worker() -> str:
+    """Stop the Temporal worker and record that schedules stopped running.
+
+    This signal handler calls sys.exit() once the steps above are done, so
+    FastAPI's lifespan shutdown -- where stop_worker() is also wired -- never
+    runs in a pod. Without this step the worker is killed with the process
+    and nothing records that this agent stopped serving its schedules.
+
+    Imported lazily: the temporal package pulls in the identity stack, and
+    this module is imported during app construction.
+    """
+    from deep_agent.temporal.config import temporal_config
+
+    if not temporal_config.enabled:
+        return "skipped (temporal disabled)"
+    from deep_agent.temporal.worker import stop_worker
+
+    # Bounded: the worker's own graceful shutdown can take 30s, and if the
+    # worker task re-enters its retry loop instead of exiting, awaiting it
+    # never returns. Either would eat the drain and the datastore closes
+    # and get the pod SIGKILLed with cleanup half done.
+    try:
+        await asyncio.wait_for(stop_worker(), timeout=SHUTDOWN_WORKER_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "temporal worker did not stop within %ss; continuing shutdown",
+            SHUTDOWN_WORKER_TIMEOUT_SECONDS,
+        )
+        return f"timeout after {SHUTDOWN_WORKER_TIMEOUT_SECONDS}s"
+    return "stopped"
 
 
 def _persist_inflight_runs() -> str:

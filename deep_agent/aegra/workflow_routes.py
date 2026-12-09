@@ -23,11 +23,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from deep_agent.src.audit.context import bind_audit_context
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.src.personalization.repository import PersonalizationRepository
 from deep_agent.src.settings import settings
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.authorizer import trace_id_from
 from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.tools.workflow_tools import ScheduleConfig as ScheduleConfig
 from deep_agent.temporal.tools.workflow_tools import (
@@ -76,6 +79,57 @@ _WORKFLOW_NOT_FOUND = "Workflow not found"
 _TEMPORAL_UNAVAILABLE = "Temporal unavailable"
 _INVALID_WORKFLOW_REQUEST = "Invalid workflow request"
 
+# Audit event types for workflow CRUD (RHITAIF-2076). The caller, org and
+# trace id are filled in by the emitter from the context the Temporal
+# authorizer binds; only the operation's own fields are passed here.
+#
+# Never pass `prompt`, `description` or `metadata`: they are user-supplied
+# free text, the emitter redacts by key NAME only, and stdout is collected
+# verbatim into a 90-day Sumo partition. Length, not body.
+_WF_CREATED = "temporal_workflow_created"
+_WF_UPDATED = "temporal_workflow_updated"
+_WF_DELETED = "temporal_workflow_deleted"
+_WF_TRIGGERED = "temporal_workflow_triggered"
+_WF_PAUSED = "temporal_workflow_paused"
+_WF_RESUMED = "temporal_workflow_resumed"
+_WF_BULK = "temporal_workflow_bulk_operation"
+_WF_REJECTED = "temporal_workflow_rejected"
+
+# Both rejections below run before authentication, so the name is an
+# unauthenticated caller's string headed for a 90-day partition. The regex
+# restricts the characters but not the length.
+_MAX_NAME_LEN = 120
+
+
+def _bind_trace(request: Request) -> None:
+    """Put the caller's trace id on events raised before authentication.
+
+    The authorizer binds it too, but only once the caller is identified.
+    Name validation runs before that, so without this the emitter falls
+    through to the OTel span id and one request produces two different
+    trace ids -- the rejection event then cannot be joined to the rest of
+    that request in Sumo.
+    """
+    bind_audit_context(trace_id=trace_id_from(request))
+
+
+def _audit_rejected(reason: str, name: str) -> None:
+    """Record an operation refused before it reached the schedule.
+
+    Without this, a rejected create or a trigger against a workflow that
+    does not exist left no trace at all, while every accepted operation --
+    and every other kind of failure -- did.
+    """
+    emit_audit_event(
+        _WF_REJECTED,
+        workflow_name=(name[:_MAX_NAME_LEN] + "...truncated")
+        if len(name) > _MAX_NAME_LEN
+        else name,
+        reason=reason,
+        outcome="failure",
+    )
+
+
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
@@ -106,9 +160,13 @@ async def _schedule_owner(schedule_id: str) -> Owner:
         desc = await client.get_schedule_handle(schedule_id).describe()
     except Exception as exc:
         if "not found" in str(exc).lower():
+            _audit_rejected("not_found", schedule_id)
             raise HTTPException(status_code=404, detail=_WORKFLOW_NOT_FOUND) from None
+        # A 503 is Temporal being down, not an action by the caller: the
+        # structlog line covers it, and it is not an audit record.
         raise HTTPException(status_code=503, detail=_TEMPORAL_UNAVAILABLE) from None
     if not belongs_to_agent(await desc.memo()):
+        _audit_rejected("wrong_agent", schedule_id)
         raise HTTPException(status_code=404, detail=_WORKFLOW_NOT_FOUND)
     owner = _decode_blueprint(desc.schedule.action).get("owner") or {}
     return Owner(**owner) if owner.get("sub") else Owner(sub="")
@@ -121,6 +179,7 @@ async def _require_manager(request: Request, workflow_id: str) -> tuple[Owner, s
     is never even looked up: it is simply not found (404).
     """
     _check_temporal()
+    _bind_trace(request)
     _validate_name(workflow_id)
     caller = await identity.authorizer.developer(request)
     schedule_id = _schedule_id(caller.owner.ldap_uid, workflow_id)
@@ -132,6 +191,7 @@ async def _require_manager(request: Request, workflow_id: str) -> tuple[Owner, s
 def _validate_name(name: str) -> None:
     """Reject workflow names that are not safe identifiers."""
     if not _SAFE_NAME_RE.fullmatch(name):
+        _audit_rejected("invalid_name", name)
         raise HTTPException(
             status_code=400,
             detail="Workflow name must contain only alphanumeric characters, hyphens, and underscores.",
@@ -270,6 +330,7 @@ async def create_workflow(
 ) -> dict[str, Any]:
     """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
+    _bind_trace(request)
     _validate_name(req.name)
     owner = await identity.authorizer.authorize_schedule(request, req.service_account)
     if not req.consent_accepted:
@@ -289,6 +350,17 @@ async def create_workflow(
     if limit > 0:
         used = await count_user_workflows(owner)
         if used >= limit:
+            # A quota refusal is a policy decision taken against a named
+            # user, which is exactly what the audit trail is for.
+            emit_audit_event(
+                _WF_CREATED,
+                workflow_name=req.name,
+                status_code=429,
+                reason="quota_exceeded",
+                used=used,
+                limit=limit,
+                outcome="failure",
+            )
             raise HTTPException(
                 status_code=429,
                 detail=f"Workflow limit reached ({used}/{limit}). Delete an existing workflow to create a new one.",
@@ -315,9 +387,30 @@ async def create_workflow(
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
+        emit_audit_event(
+            _WF_CREATED,
+            workflow_name=req.name,
+            status_code=status_code,
+            outcome="failure",
+        )
         raise HTTPException(status_code=status_code, detail=result["message"])
 
+    # After the quota check, not before: a creation refused for breaching the
+    # limit is audited by the failure event inside that call, not as a
+    # success here.
     await _enforce_created_workflow_quota(owner, req.name, limit)
+    emit_audit_event(
+        _WF_CREATED,
+        workflow_name=req.name,
+        schedule_id=result.get("id"),
+        cron=schedule.cron,
+        timezone=schedule.timezone,
+        overlap_policy=schedule.overlap_policy,
+        paused=schedule.paused,
+        service_account=req.service_account,
+        prompt_len=len(req.prompt),
+        outcome="success",
+    )
     return result
 
 
@@ -326,19 +419,38 @@ async def _enforce_created_workflow_quota(owner: Owner, name: str, limit: int) -
         try:
             actual = await count_user_workflows(owner)
         except Exception:
+            # Recount unavailable: keep the schedule rather than roll back a
+            # creation that succeeded. None rather than a number, so nothing
+            # below can read this as a real count.
             logger.warning("workflow_quota_recount_failed", workflow_name=name)
-            return
-        if actual > limit:
+            actual = None
+        if actual is not None and actual > limit:
             sid = _schedule_id(owner.ldap_uid, name)
             rollback = await _delete_wf(sid)
-            if rollback.get("status") == "error":
-                logger.error("workflow_quota_rollback_failed")
+            withdrawn = rollback.get("status") != "error"
+            if not withdrawn:
+                logger.error("workflow_quota_rollback_failed", schedule_id=sid)
                 pause_result = await _pause_wf(sid)
                 if pause_result.get("status") == "error":
                     logger.error("workflow_quota_pause_fallback_failed")
+            # This request did create a schedule on the cluster before being
+            # refused, so silence here would hide it entirely. `withdrawn`
+            # separates the rolled-back case from the one where the delete
+            # failed and the schedule is still there.
+            emit_audit_event(
+                _WF_CREATED,
+                workflow_name=name,
+                schedule_id=sid,
+                status_code=429,
+                reason="quota_exceeded_after_create",
+                used=actual,
+                limit=limit,
+                withdrawn=withdrawn,
+                outcome="failure",
+            )
             raise HTTPException(
                 status_code=429,
-                detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
+                detail=f"Workflow limit reached ({actual}/{limit}). Delete an existing workflow to create a new one.",
             )
 
 
@@ -373,12 +485,35 @@ async def list_workflows_route(
     ]
 
 
+def _audit_bulk(operation: str, count_key: str, result: dict) -> None:
+    """Audit a bulk schedule operation.
+
+    These three are also the agent teardown path: agent-engine calls
+    delete-all on agent delete and pause-all on undeploy. The person in the
+    audit record is whoever's token was forwarded, which on those paths is
+    not necessarily the person who owns the schedules -- so the operation and
+    the counts matter as much as the caller.
+
+    Each tool reports its own count under its own key -- `paused`, `resumed`,
+    `deleted` -- and none of them under a shared one, so the caller names it.
+    """
+    emit_audit_event(
+        _WF_BULK,
+        operation=operation,
+        affected=result.get(count_key),
+        errors=len(result.get("errors") or []),
+        outcome=("success" if result.get("status") == "success" else "failure"),
+    )
+
+
 @router.post("/pause-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
 async def pause_all(request: Request) -> dict[str, Any]:
     """Pause all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _pause_all_wf(caller.owner)
+    result = await _pause_all_wf(caller.owner)
+    _audit_bulk("pause_all", "paused", result)
+    return result
 
 
 @router.post("/resume-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
@@ -386,7 +521,9 @@ async def resume_all(request: Request) -> dict[str, Any]:
     """Resume all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _resume_all_wf(caller.owner)
+    result = await _resume_all_wf(caller.owner)
+    _audit_bulk("resume_all", "resumed", result)
+    return result
 
 
 @router.post("/delete-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
@@ -394,7 +531,9 @@ async def delete_all(request: Request) -> dict[str, Any]:
     """Delete all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
     caller = await identity.authorizer.developer(request)
-    return await _delete_all_wf(caller.owner)
+    result = await _delete_all_wf(caller.owner)
+    _audit_bulk("delete_all", "deleted", result)
+    return result
 
 
 @router.get(
@@ -486,8 +625,43 @@ async def update_workflow(
         notification=req.notification.model_dump() if req.notification else None,
     )
     if result.get("status") == "error":
+        emit_audit_event(
+            _WF_UPDATED,
+            workflow_name=workflow_id,
+            schedule_id=sid,
+            status_code=400,
+            outcome="failure",
+        )
         raise HTTPException(status_code=400, detail=result["message"])
+    emit_audit_event(
+        _WF_UPDATED,
+        workflow_name=workflow_id,
+        schedule_id=sid,
+        cron=cron,
+        service_account=req.service_account,
+        # Which fields were supplied, never their values -- `prompt` and
+        # `description` are user free text.
+        fields_changed=sorted(req.model_dump(exclude_none=True).keys()),
+        prompt_len=len(req.prompt) if req.prompt is not None else None,
+        outcome="success",
+    )
     return result
+
+
+def _audit_schedule_op(event: str, workflow_id: str, sid: str, result: dict) -> None:
+    """Audit a single-schedule operation using the tool's own reported status.
+
+    The outcome comes from the payload rather than from whether the handler
+    returned, because the tools report failure in the dict. Callers invoke
+    this before raising on that failure, so the attempt is recorded either
+    way.
+    """
+    emit_audit_event(
+        event,
+        workflow_name=workflow_id,
+        schedule_id=sid,
+        outcome=("success" if result.get("status") == "success" else "failure"),
+    )
 
 
 @router.delete(
@@ -502,6 +676,7 @@ async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Delete a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
     result = await _delete_wf(sid)
+    _audit_schedule_op(_WF_DELETED, workflow_id, sid, result)
     if result.get("status") == "error":
         logger.warning("workflow_delete_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to delete workflow")
@@ -520,6 +695,7 @@ async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]
     """Trigger an immediate workflow run."""
     _, sid = await _require_manager(request, workflow_id)
     result = await _trigger_wf(sid)
+    _audit_schedule_op(_WF_TRIGGERED, workflow_id, sid, result)
     if result.get("status") == "error":
         logger.warning("workflow_trigger_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to trigger workflow")
@@ -538,6 +714,7 @@ async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Pause a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
     result = await _pause_wf(sid)
+    _audit_schedule_op(_WF_PAUSED, workflow_id, sid, result)
     if result.get("status") == "error":
         logger.warning("workflow_pause_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to pause workflow")
@@ -556,6 +733,7 @@ async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Resume a paused workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
     result = await _resume_wf(sid)
+    _audit_schedule_op(_WF_RESUMED, workflow_id, sid, result)
     if result.get("status") == "error":
         logger.warning("workflow_resume_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to resume workflow")

@@ -13,6 +13,7 @@ from datetime import timedelta
 import structlog
 from temporalio.worker import Worker
 
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.activities import (
     run_agent_headless,
     send_notification,
@@ -28,7 +29,13 @@ from deep_agent.temporal.workflow import BlueprintWorkflow
 
 logger = structlog.get_logger()
 
+# A worker going up or down changes whether this agent's schedules run at
+# all, so it belongs in the trail next to the operations it carries out.
+_WORKER_STARTED = "temporal_worker_started"
+_WORKER_STOPPED = "temporal_worker_stopped"
+
 _worker_task: asyncio.Task | None = None
+_worker_gave_up = False
 
 _MAX_RETRIES = 10
 _INITIAL_BACKOFF_S = 5
@@ -51,6 +58,7 @@ async def _run_worker() -> None:
     _warn_if_local_vault()
     backoff = _INITIAL_BACKOFF_S
     attempt = 0
+    _started_reported = False
     while True:
         attempt += 1
         try:
@@ -68,13 +76,26 @@ async def _run_worker() -> None:
                     seconds=_GRACEFUL_SHUTDOWN_TIMEOUT_S
                 ),
             )
-            logger.info(
-                "temporal_worker_started",
-                task_queue=task_queue,
-                namespace=temporal_config.namespace,
-                host=temporal_config.host,
-            )
             async with worker:
+                # Inside the context, not before it: Worker.__aenter__ is
+                # what actually starts polling, so emitting above would
+                # record a successful start for a worker that then failed
+                # to connect. Before `attempt` is reset, so the event says
+                # which try succeeded.
+                logger.info(
+                    "temporal_worker_started",
+                    task_queue=task_queue,
+                    namespace=temporal_config.namespace,
+                    host=temporal_config.host,
+                )
+                emit_audit_event(
+                    _WORKER_STARTED,
+                    task_queue=task_queue,
+                    namespace=temporal_config.namespace,
+                    attempt=attempt,
+                    outcome="success",
+                )
+                _started_reported = True
                 attempt = 0
                 backoff = _INITIAL_BACKOFF_S
                 delay = _TOKEN_REFRESH_INTERVAL_S
@@ -93,6 +114,18 @@ async def _run_worker() -> None:
             logger.info("temporal_worker_shutting_down")
             raise
         except Exception:
+            # Only if a start was reported. A cold start against an
+            # unreachable Temporal never gets past get_temporal_client(),
+            # and reporting a stop for a worker that never ran would put
+            # N stops and zero starts in the trail.
+            if _started_reported:
+                emit_audit_event(
+                    _WORKER_STOPPED,
+                    reason="connection_lost",
+                    attempts=attempt,
+                    outcome="failure",
+                )
+                _started_reported = False
             logger.exception(
                 "temporal_worker_connect_failed",
                 attempt=attempt,
@@ -101,6 +134,14 @@ async def _run_worker() -> None:
             )
             if attempt >= _MAX_RETRIES:
                 logger.error("temporal_worker_gave_up")
+                # Schedules stop running from here with nothing else saying so.
+                emit_audit_event(
+                    _WORKER_STOPPED,
+                    reason="gave_up",
+                    attempts=attempt,
+                    outcome="failure",
+                )
+                globals()["_worker_gave_up"] = True
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
@@ -148,15 +189,50 @@ def start_worker() -> None:
     logger.info("temporal_worker_task_created")
 
 
+def _ended_badly(task: asyncio.Task) -> bool:
+    """True when the task stopped by itself rather than being cancelled.
+
+    `_run_worker` returns normally after `gave_up`, and raises nothing, so
+    a clean `result()` is not evidence of a clean stop -- but an exception
+    or a non-cancellation exit means the worker died on its own and has
+    already recorded why.
+    """
+    if task.cancelled():
+        return False
+    return task.exception() is not None or _worker_gave_up
+
+
 async def stop_worker() -> None:
     """Stop the Worker gracefully (for agent shutdown)."""
     global _worker_task
     task = _worker_task
-    if task is not None and not task.done():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        if not task.cancelled():
-            task.result()
-        logger.info("temporal_worker_stopped")
+    failure: BaseException | None = None
+    if task is not None:
+        if task.done():
+            # On a real pod shutdown the runtime may cancel the task before
+            # this hook runs. Emitting only when we did the cancelling meant
+            # the stop was never recorded in practice.
+            #
+            # A task that ended on its own has already emitted its own stop
+            # with the real reason (gave_up / connection_lost), so say so
+            # rather than claiming a clean shutdown over the top of it.
+            reason = "already_stopped"
+            outcome = "failure" if _ended_badly(task) else "success"
+        else:
+            task.cancel()
+            # gather rather than a bare await: a non-cancellation failure
+            # must not be swallowed here (#576). It is re-raised below, after
+            # the stop is recorded, because raising first loses the event.
+            await asyncio.gather(task, return_exceptions=True)
+            reason = "shutdown"
+            if task.cancelled():
+                outcome = "success"
+            else:
+                outcome = "failure"
+                failure = task.exception()
+        logger.info("temporal_worker_stopped", reason=reason, outcome=outcome)
+        emit_audit_event(_WORKER_STOPPED, reason=reason, outcome=outcome)
     if _worker_task is task:
         _worker_task = None
+    if failure is not None:
+        raise failure

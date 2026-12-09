@@ -133,6 +133,9 @@ async def _ensure_consent(user_id: str, consent_accepted: bool) -> None:
         if record and record.action == "approved":
             return
         if consent_accepted:
+            from deep_agent.src.audit.context import bind_audit_context
+
+            bind_audit_context(user=user_id or None)
             await repo.store_consent(user_id, "approved")
             logger.info("headless_consent_recorded")
             return
