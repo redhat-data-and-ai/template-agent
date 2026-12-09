@@ -158,3 +158,40 @@ class TestStatusGate:
         ) as mock_send:
             await send_notification(inp)
             mock_send.assert_not_called()
+
+
+class TestNotificationSendResult:
+    @pytest.mark.asyncio
+    async def test_raises_on_send_failure(self):
+        inp = _inp(
+            status="failed",
+            notification_config={
+                "channels": ["email"],
+                "on_failure": True,
+                "email_recipients": "u@t.com",
+            },
+        )
+        with patch(
+            "deep_agent.temporal.notifications.send_workflow_notification",
+            return_value=False,
+        ):
+            from temporalio.exceptions import ApplicationError
+
+            with pytest.raises(ApplicationError, match="Email notification failed"):
+                await send_notification(inp)
+
+    @pytest.mark.asyncio
+    async def test_succeeds_on_send_success(self):
+        inp = _inp(
+            status="failed",
+            notification_config={
+                "channels": ["email"],
+                "on_failure": True,
+                "email_recipients": "u@t.com",
+            },
+        )
+        with patch(
+            "deep_agent.temporal.notifications.send_workflow_notification",
+            return_value=True,
+        ):
+            await send_notification(inp)

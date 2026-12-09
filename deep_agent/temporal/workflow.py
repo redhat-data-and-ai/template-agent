@@ -290,8 +290,14 @@ class BlueprintWorkflow:
                 start_to_close_timeout=timedelta(seconds=60),
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
+        except asyncio.TimeoutError:
+            workflow.logger.warning("notification_activity_timed_out")
+            self._state.notification_error = (
+                "Email notification delivery unknown (timed out)"
+            )
         except Exception:
-            pass
+            workflow.logger.warning("notification_activity_failed")
+            self._state.notification_error = "Email notification failed"
 
     async def _update_status(self, thread_id: str, status: str) -> None:
         """Update thread metadata with workflow_status."""

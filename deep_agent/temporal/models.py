@@ -83,3 +83,4 @@ class WorkflowState(BaseModel):
     waiting_for_approval: bool = False
     approval: dict | None = None
     error: str | None = None
+    notification_error: str | None = None

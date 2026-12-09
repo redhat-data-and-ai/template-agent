@@ -434,7 +434,7 @@ async def send_notification(inp: NotificationInput) -> None:
         },
     )
 
-    await asyncio.to_thread(
+    sent = await asyncio.to_thread(
         send_workflow_notification,
         workflow_name=inp.workflow_name,
         status=inp.status,
@@ -444,3 +444,5 @@ async def send_notification(inp: NotificationInput) -> None:
         agent_org=inp.agent_org,
         agent_name=inp.agent_name,
     )
+    if not sent:
+        raise ApplicationError("Email notification failed", non_retryable=True)
