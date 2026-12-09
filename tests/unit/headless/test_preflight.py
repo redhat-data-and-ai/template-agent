@@ -59,11 +59,11 @@ class TestEnforcement:
             patch("deep_agent.aegra.workflow_routes.temporal_config") as cfg,
             patch("deep_agent.aegra.workflow_routes.identity") as identity,
             patch(_SERVERS, return_value=[("jira", {})]),
-            pytest.raises(HTTPException) as exc,
         ):
             cfg.enabled = True
             identity.authorizer.authorize_schedule = AsyncMock(return_value=ALICE)
-            await create_workflow(request, req)
+            with pytest.raises(HTTPException) as exc:
+                await create_workflow(request, req)
         assert exc.value.status_code == 422
         assert "jira" in exc.value.detail
         assert "browser login" in exc.value.detail

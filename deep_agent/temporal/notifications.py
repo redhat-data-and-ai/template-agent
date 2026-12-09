@@ -56,46 +56,10 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
 
 
-def send_workflow_notification(
-    workflow_name: str,
-    status: str,
-    thread_id: str = "",
-    error_message: str = "",
-    smtp_to: str = "",
-    agent_org: str = "",
-    agent_name: str = "",
-) -> bool:
-    """Send email notification for workflow status change.
-
-    SMTP config comes from env vars only (security: blueprint cannot
-    control outbound host/port). Recipients can be overridden per-workflow.
-    Returns True if sent, False if skipped or failed.
-    """
-    try:
-        host = _env("SMTP_HOST")
-        port = int(_env("SMTP_PORT", "25"))
-        sender = _env("SMTP_FROM")
-        recipients = smtp_to or _env("SMTP_TO")
-        user = _env("SMTP_USER")
-        password = _env("SMTP_PASSWORD")
-        use_tls = _env("SMTP_USE_TLS").lower() in ("true", "1")
-    except (ValueError, TypeError) as exc:
-        logger.warning("notification_config_error", error=str(exc))
-        return False
-
-    if not host or not sender or not recipients:
-        logger.info(
-            "notification_skipped",
-            reason="SMTP not configured",
-            workflow_name=workflow_name,
-        )
-        return False
-
+def _notification_recipients(recipients: str, workflow_name: str) -> list[str]:
     recipient_list = [
         r.strip() for r in recipients.split(",") if r.strip() and "@" in r.strip()
     ]
-    if not recipient_list:
-        return False
 
     allowed_domains = _env("SMTP_ALLOWED_DOMAINS", "").strip()
     if allowed_domains:
@@ -111,9 +75,17 @@ def send_workflow_notification(
                 workflow_name=workflow_name,
             )
             recipient_list = [r for r in recipient_list if r not in blocked]
-            if not recipient_list:
-                return False
+    return recipient_list
 
+
+def _notification_message(
+    workflow_name: str,
+    status: str,
+    thread_id: str,
+    error_message: str,
+    agent_org: str,
+    agent_name: str,
+) -> MIMEMultipart:
     status_label = _STATUS_LABELS.get(status, status.title())
     status_emoji = _STATUS_EMOJIS.get(status, "ℹ️")
     status_color = _STATUS_COLORS.get(status, "#2e7d32")
@@ -151,27 +123,84 @@ def send_workflow_notification(
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = sender
-    msg["To"] = ", ".join(recipient_list)
     msg.attach(MIMEText(text_body, "plain"))
     msg.attach(MIMEText(html_body, "html"))
+    return msg
+
+
+def _send_smtp(
+    host: str,
+    port: int,
+    use_tls: bool,
+    user: str,
+    password: str,
+    recipient_list: list[str],
+    msg: MIMEMultipart,
+) -> dict[str, tuple[int, bytes]]:
+    tls_ctx = ssl.create_default_context() if use_tls else None
+    with (
+        smtplib.SMTP_SSL(host, port, timeout=15, context=tls_ctx)
+        if use_tls and port == 465
+        else smtplib.SMTP(host, port, timeout=15)
+    ) as smtp:
+        if use_tls and port != 465:
+            smtp.starttls(context=tls_ctx)
+        if user and password:
+            smtp.login(user, password)
+        return smtp.sendmail(msg["From"], recipient_list, msg.as_string())
+
+
+def send_workflow_notification(
+    workflow_name: str,
+    status: str,
+    thread_id: str = "",
+    error_message: str = "",
+    smtp_to: str = "",
+    agent_org: str = "",
+    agent_name: str = "",
+) -> bool:
+    """Send email notification for workflow status change.
+
+    SMTP config comes from env vars only (security: blueprint cannot
+    control outbound host/port). Recipients can be overridden per-workflow.
+    Returns True if sent, False if skipped or failed.
+    """
+    try:
+        host = _env("SMTP_HOST")
+        port = int(_env("SMTP_PORT", "25"))
+        sender = _env("SMTP_FROM")
+        recipients = smtp_to or _env("SMTP_TO")
+        user = _env("SMTP_USER")
+        password = _env("SMTP_PASSWORD")
+        use_tls = _env("SMTP_USE_TLS").lower() in ("true", "1")
+    except (ValueError, TypeError) as exc:
+        logger.warning("notification_config_error", error=str(exc))
+        return False
+
+    if not host or not sender or not recipients:
+        logger.info(
+            "notification_skipped",
+            reason="SMTP not configured",
+            workflow_name=workflow_name,
+        )
+        return False
+
+    recipient_list = _notification_recipients(recipients, workflow_name)
+    if not recipient_list:
+        return False
+
+    if user and password and not use_tls:
+        logger.warning("notification_login_without_tls")
+        return False
+
+    msg = _notification_message(
+        workflow_name, status, thread_id, error_message, agent_org, agent_name
+    )
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipient_list)
 
     try:
-        tls_ctx = ssl.create_default_context() if use_tls else None
-        with (
-            smtplib.SMTP_SSL(host, port, timeout=15, context=tls_ctx)
-            if use_tls and port == 465
-            else smtplib.SMTP(host, port, timeout=15)
-        ) as smtp:
-            if use_tls and port != 465:
-                smtp.starttls(context=tls_ctx)
-            if user and password:
-                if not use_tls:
-                    logger.warning("notification_login_without_tls")
-                    return False
-                smtp.login(user, password)
-            refused = smtp.sendmail(sender, recipient_list, msg.as_string())
-
+        refused = _send_smtp(host, port, use_tls, user, password, recipient_list, msg)
         if refused:
             logger.warning(
                 "notification_partially_refused",

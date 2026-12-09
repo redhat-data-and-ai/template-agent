@@ -422,6 +422,55 @@ class ServiceAccountCheck(str, Enum):
     NOT_CONFIGURED = "not_configured"  # no ldaps URL, search base or markers
 
 
+def _discard_failed_connection(conn: Any) -> None:
+    global _ldap_conn, _bind_failed
+
+    try:
+        conn.unbind()
+    except Exception:
+        pass
+    _ldap_conn = None
+    _bind_failed = True
+
+
+def _search_service_account(
+    conn: Any,
+    uid: str,
+    search_base: str,
+    object_class: str,
+    attribute: str,
+    attribute_value: str,
+) -> ServiceAccountCheck:
+    use_attribute = bool(attribute and attribute_value)
+    attributes = ["objectClass"] + ([attribute] if use_attribute else [])
+    from ldap3 import SUBTREE
+
+    found = conn.search(
+        search_base,
+        f"(uid={_escape_ldap_filter(uid)})",
+        search_scope=SUBTREE,
+        attributes=attributes,
+    )
+    if not found or not conn.entries:
+        code = conn.result.get("result", -1) if conn.result else -1
+        if code == _LDAP_SUCCESS:
+            return ServiceAccountCheck.NO  # LDAP answered: no such entry
+        if code in _LDAP_BAD_SEARCH_BASE:
+            logger.error(
+                "ldap_sa_lookup_bad_search_base: result=%d base=%s",
+                code,
+                search_base,
+            )
+            return ServiceAccountCheck.NOT_CONFIGURED
+        raise _TransientSearchError(f"LDAP result {code}")
+    entry = conn.entries[0]
+    if object_class and object_class in _attr_values(entry, "objectClass"):
+        return ServiceAccountCheck.YES
+    if use_attribute and attribute_value in _attr_values(entry, attribute):
+        return ServiceAccountCheck.YES
+    return ServiceAccountCheck.NO
+
+
 def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
     """Look up ``uid`` and report whether LDAP marks it as a service account.
 
@@ -429,8 +478,6 @@ def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
     to ``LDAP_SA_ATTRIBUTE_VALUE``. Only a bind or search failure is
     ``UNAVAILABLE``; a missing entry is ``NO``.
     """
-    global _ldap_conn, _bind_failed
-
     object_class, attribute, attribute_value = _sa_markers()
     use_attribute = bool(attribute and attribute_value)
     search_base = ldap_settings.get_user_search_base()
@@ -442,7 +489,6 @@ def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
         return ServiceAccountCheck.NOT_CONFIGURED
     if not uid:
         return ServiceAccountCheck.NO
-    attributes = ["objectClass"] + ([attribute] if use_attribute else [])
 
     with _ldap_lock:
         for attempt in range(2):
@@ -450,39 +496,11 @@ def _is_service_account_sync(uid: str) -> ServiceAccountCheck:
             if conn is None:
                 return ServiceAccountCheck.UNAVAILABLE  # bind failed
             try:
-                from ldap3 import SUBTREE
-
-                found = conn.search(
-                    search_base,
-                    f"(uid={_escape_ldap_filter(uid)})",
-                    search_scope=SUBTREE,
-                    attributes=attributes,
+                return _search_service_account(
+                    conn, uid, search_base, object_class, attribute, attribute_value
                 )
-                if not found or not conn.entries:
-                    code = conn.result.get("result", -1) if conn.result else -1
-                    if code == _LDAP_SUCCESS:
-                        return ServiceAccountCheck.NO  # LDAP answered: no such entry
-                    if code in _LDAP_BAD_SEARCH_BASE:
-                        logger.error(
-                            "ldap_sa_lookup_bad_search_base: result=%d base=%s",
-                            code,
-                            search_base,
-                        )
-                        return ServiceAccountCheck.NOT_CONFIGURED
-                    raise _TransientSearchError(f"LDAP result {code}")
-                entry = conn.entries[0]
-                if object_class and object_class in _attr_values(entry, "objectClass"):
-                    return ServiceAccountCheck.YES
-                if use_attribute and attribute_value in _attr_values(entry, attribute):
-                    return ServiceAccountCheck.YES
-                return ServiceAccountCheck.NO
             except Exception as exc:
-                try:
-                    conn.unbind()
-                except Exception:
-                    pass
-                _ldap_conn = None
-                _bind_failed = True
+                _discard_failed_connection(conn)
                 if attempt == 0:
                     logger.warning(
                         "ldap_sa_lookup_retry: error=%s — retrying with a fresh bind",

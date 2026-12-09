@@ -22,7 +22,7 @@ M = "deep_agent.aegra.invoke_routes"
 class _NoResume:
     """No resume was in flight when the stream was abandoned."""
 
-    async def in_flight_resume(self, timeout):
+    async def in_flight_resume(self):
         return ""
 
 
@@ -153,13 +153,13 @@ class TestGuards:
             clients.append(FakeClient())
             return clients[-1]
 
+        body = invoke_routes.InvokeBody(message="hi")
+        request = MagicMock()
         with (
             patch(f"{M}.LoopbackClient", side_effect=make_client),
             pytest.raises(asyncio.CancelledError),
         ):
-            await invoke_routes.invoke(
-                invoke_routes.InvokeBody(message="hi"), MagicMock()
-            )
+            await invoke_routes.invoke(body, request)
         assert clients[0].closed
 
     def test_flat_metadata_is_passed_to_run(self, env):
@@ -190,6 +190,74 @@ class TestGuards:
                 headers={"Authorization": "Bearer x.y.z"},
             )
         assert r.status_code == 401
+        env.repo.get_consent_status.assert_not_called()
+
+    def test_expired_request_rechecks_ldap_after_pending_recovery(self, env):
+        from deep_agent.aegra import auth_helpers
+
+        def decode(access):
+            if access == "expired":
+                raise jwt.ExpiredSignatureError("expired")
+            assert access == "renewed"
+            return {"sub": "alice-sub", "preferred_username": "alice"}
+
+        with (
+            patch(f"{M}.check_ldap_role", new=auth_helpers.check_ldap_role),
+            patch(f"{M}.authenticated_user_id", new=auth_helpers.authenticated_user_id),
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch("deep_agent.aegra.auth._decode_token", side_effect=decode),
+            patch.object(
+                invoke_routes.CallerToken,
+                "recover_pending",
+                new=AsyncMock(return_value={"Authorization": "Bearer renewed"}),
+            ),
+            patch(
+                "deep_agent.src.ldap.resolve_user_role",
+                new=AsyncMock(return_value="denied"),
+            ) as ldap,
+        ):
+            response = env.client.post(
+                "/invoke",
+                json={"message": "hi"},
+                headers={
+                    "Authorization": "Bearer expired",
+                    "X-User-Refresh-Token": "rt1",
+                },
+            )
+
+        assert response.status_code == 403
+        ldap.assert_awaited_once_with("alice")
+        env.repo.get_consent_status.assert_not_called()
+
+    @pytest.mark.parametrize("status_code", [401, 503])
+    def test_pending_recovery_error_retains_http_status(self, env, status_code):
+        from deep_agent.aegra import auth_helpers
+
+        with (
+            patch(f"{M}.check_ldap_role", new=auth_helpers.check_ldap_role),
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch(
+                "deep_agent.aegra.auth._decode_token",
+                side_effect=jwt.ExpiredSignatureError,
+            ),
+            patch.object(
+                invoke_routes.CallerToken,
+                "recover_pending",
+                new=AsyncMock(
+                    side_effect=LoopbackError(status_code, "cannot recover token")
+                ),
+            ),
+        ):
+            response = env.client.post(
+                "/invoke",
+                json={"message": "hi"},
+                headers={
+                    "Authorization": "Bearer expired",
+                    "X-User-Refresh-Token": "rt1",
+                },
+            )
+
+        assert response.status_code == status_code
         env.repo.get_consent_status.assert_not_called()
 
 
@@ -898,7 +966,7 @@ class TestSyncAbandon:
         from deep_agent.aegra.invoke_routes import _abandon
 
         class Resuming:
-            async def in_flight_resume(self, timeout):
+            async def in_flight_resume(self):
                 client.latest = {"run_id": "r2"}  # created server-side late
                 return "r2"
 
@@ -912,6 +980,19 @@ class TestSyncAbandon:
                 "headless_run_id": "r2",
             }
         ]
+
+    async def test_abandon_looks_up_resumed_run_after_timeout(self, monkeypatch):
+        monkeypatch.setattr(invoke_routes, "_RESUME_SETTLE_TIMEOUT_S", 0)
+        resume_pending = asyncio.Event()
+        runner = MagicMock(in_flight_resume=AsyncMock(side_effect=resume_pending.wait))
+        client = FakeClient()
+        client.latest = {"run_id": "r2", "config": {"tags": ["headless_resume_of:r1"]}}
+        driver, _, _, thread_id, state, reason = _abandon_args(client, "r1")
+        await invoke_routes._abandon(driver, runner, client, thread_id, state, reason)
+
+        runner.in_flight_resume.assert_awaited_once()
+        assert client.cancelled == ["r2"]
+        assert client.closed
 
     async def test_disconnect_mid_resume_cancels_run_created_later(self):
         """Real runner: the caller leaves while the approval's resume POST is

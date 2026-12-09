@@ -91,7 +91,7 @@ async def _run_worker() -> None:
                         delay = _TOKEN_REFRESH_RETRY_S
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
-            return
+            raise
         except Exception:
             logger.exception(
                 "temporal_worker_connect_failed",
@@ -151,11 +151,12 @@ def start_worker() -> None:
 async def stop_worker() -> None:
     """Stop the Worker gracefully (for agent shutdown)."""
     global _worker_task
-    if _worker_task is not None and not _worker_task.done():
-        _worker_task.cancel()
-        try:
-            await _worker_task
-        except asyncio.CancelledError:
-            pass
+    task = _worker_task
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled():
+            task.result()
         logger.info("temporal_worker_stopped")
-    _worker_task = None
+    if _worker_task is task:
+        _worker_task = None

@@ -107,18 +107,20 @@ class TestRunAgentHeadless:
 
     async def test_ticket_revoked_when_run_fails(self):
         self.runner.run.side_effect = LoopbackError(503, "down")
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError):
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         self.tokens_cls.return_value.aclose.assert_awaited_once()
 
     async def test_permanent_identity_error_pauses_schedule(self):
         self.runner.run.side_effect = errors.AccessDenied("owner lost access")
         self.runner.thread_id = "t-new"
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with (
             patch("deep_agent.temporal.activities._pause_schedule") as pause,
             pytest.raises(ApplicationError) as exc,
         ):
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.non_retryable
         assert exc.value.type == "AccessDenied"
         assert exc.value.details == ({"thread_id": "t-new"},)
@@ -127,11 +129,12 @@ class TestRunAgentHeadless:
 
     async def test_temporary_identity_error_retries_without_pausing(self):
         self.runner.run.side_effect = errors.DelegationUnavailable()
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with (
             patch("deep_agent.temporal.activities._pause_schedule") as pause,
             pytest.raises(ApplicationError) as exc,
         ):
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert not exc.value.non_retryable
         pause.assert_not_awaited()
 
@@ -253,8 +256,9 @@ class TestRunAgentHeadless:
     @pytest.mark.parametrize(("status", "retryable"), [(401, False), (503, True)])
     async def test_loopback_error(self, status, retryable):
         self.runner.run.side_effect = LoopbackError(status, "x")
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.non_retryable is (not retryable)
 
 
@@ -292,16 +296,18 @@ class TestFailureCarriesThreadId:
         self._runner_failing_after_heartbeat(
             "t-live", httpx.ReadError("connection reset")
         )
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert not exc.value.non_retryable
         assert "ReadError" in str(exc.value)
 
     async def test_error_details_include_thread_seen_in_heartbeat(self):
         self._runner_failing_after_heartbeat("t-live")
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert exc.value.non_retryable
 
@@ -312,8 +318,9 @@ class TestFailureCarriesThreadId:
             raise LoopbackError(400, "bad run body")
 
         self.runner_cls.return_value.run = run
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.details == ({"thread_id": "t-new"},)
         assert exc.value.non_retryable
 
@@ -322,14 +329,16 @@ class TestFailureCarriesThreadId:
     )
     async def test_malformed_response_carries_thread_and_is_retryable(self, error):
         self._runner_failing_after_heartbeat("t-live", error)
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.details == ({"thread_id": "t-live"},)
         assert not exc.value.non_retryable
 
     async def test_error_details_fall_back_to_resume_point(self):
         self.info.heartbeat_details = ["t-prev", "r0"]
         self._runner_failing_after_heartbeat(None)
+        call = AgentCall(auth=AUTH, agent="a", message="hi")
         with pytest.raises(ApplicationError) as exc:
-            await run_agent_headless(AgentCall(auth=AUTH, agent="a", message="hi"))
+            await run_agent_headless(call)
         assert exc.value.details == ({"thread_id": "t-prev"},)

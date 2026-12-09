@@ -146,76 +146,86 @@ class BlueprintWorkflow:
             step_id = step.get("id") or f"{step_type}-{index}"
 
             if step_type == "agent":
-                self._state.current_step = step_id
-                message = self._resolve(
-                    step.get("message_template", step.get("prompt", ""))
+                assert self._auth is not None
+                completed = await self._run_agent_step(
+                    step_id, step, blueprint, timeout_s, retry, self._auth
                 )
-                step_timeout = step.get("timeout", timeout_s)
-                call = AgentCall(
-                    agent=step.get("agent", blueprint.get("agent", "local-agent")),
-                    org=step.get("org", blueprint.get("org", "")),
-                    environment=step.get(
-                        "environment",
-                        blueprint.get("environment", "preprod"),
-                    ),
-                    message=message,
-                    timeout=step_timeout,
-                    step_id=step_id,
-                    workflow_name=self._state.workflow_name,
-                    auth=self._auth,
-                    approve_policy=step.get(
-                        "approve_policy", blueprint.get("approve_policy")
-                    ),
-                    max_approvals=step.get(
-                        "max_approvals", blueprint.get("max_approvals")
-                    ),
-                    auto_approve=step.get(
-                        "auto_approve", blueprint.get("auto_approve", True)
-                    ),
-                )
-                resp = await self._invoke_agent(call, retry)
-                if resp.error:
-                    self._state.step_outputs[step_id] = resp.output
-                    self._state.error = resp.error
-                    self._state.current_step = "failed"
-                    await self._notify()
-                    return self._state
-                self._state.step_outputs[step_id] = resp.output
-                self._state.steps_completed.append(step_id)
-
             elif step_type == "approval":
-                self._state.current_step = step_id
-                self._state.waiting_for_approval = True
-                self._approval = None
-                try:
-                    timeout_hours = step.get("timeout_hours", 24)
-                    await workflow.wait_condition(
-                        lambda: self._approval is not None,
-                        timeout=timedelta(hours=timeout_hours),
-                    )
-                except asyncio.TimeoutError:
-                    self._state.waiting_for_approval = False
-                    self._state.current_step = "timed_out"
-                    self._state.error = "Approval timed out"
-                    await self._notify()
-                    return self._state
-
-                self._state.waiting_for_approval = False
-                decision: ApprovalDecision | None = self._approval  # noqa: E501
-                self._approval = None
-                self._state.approval = decision.model_dump() if decision else None
-                self._state.steps_completed.append(step_id)
-
-                if decision is not None:
-                    if not decision.approved:
-                        self._state.current_step = "rejected"
-                        self._state.error = f"Rejected by {decision.reviewer}"
-                        await self._notify()
-                        return self._state
+                completed = await self._run_approval_step(step_id, step)
+            else:
+                continue
+            if not completed:
+                await self._notify()
+                return self._state
 
         self._state.current_step = "completed"
         await self._notify()
         return self._state
+
+    async def _run_agent_step(
+        self,
+        step_id: str,
+        step: dict,
+        blueprint: dict,
+        timeout_s: int,
+        retry: RetryPolicy,
+        auth: RunAuth,
+    ) -> bool:
+        self._state.current_step = step_id
+        message = self._resolve(step.get("message_template", step.get("prompt", "")))
+        step_timeout = step.get("timeout", timeout_s)
+        call = AgentCall(
+            agent=step.get("agent", blueprint.get("agent", "local-agent")),
+            org=step.get("org", blueprint.get("org", "")),
+            environment=step.get(
+                "environment",
+                blueprint.get("environment", "preprod"),
+            ),
+            message=message,
+            timeout=step_timeout,
+            step_id=step_id,
+            workflow_name=self._state.workflow_name,
+            auth=auth,
+            approve_policy=step.get("approve_policy", blueprint.get("approve_policy")),
+            max_approvals=step.get("max_approvals", blueprint.get("max_approvals")),
+            auto_approve=step.get("auto_approve", blueprint.get("auto_approve", True)),
+        )
+        resp = await self._invoke_agent(call, retry)
+        self._state.step_outputs[step_id] = resp.output
+        if resp.error:
+            self._state.error = resp.error
+            self._state.current_step = "failed"
+            return False
+        self._state.steps_completed.append(step_id)
+        return True
+
+    async def _run_approval_step(self, step_id: str, step: dict) -> bool:
+        self._state.current_step = step_id
+        self._state.waiting_for_approval = True
+        self._approval = None
+        try:
+            timeout_hours = step.get("timeout_hours", 24)
+            await workflow.wait_condition(
+                lambda: self._approval is not None,
+                timeout=timedelta(hours=timeout_hours),
+            )
+        except asyncio.TimeoutError:
+            self._state.waiting_for_approval = False
+            self._state.current_step = "timed_out"
+            self._state.error = "Approval timed out"
+            return False
+
+        self._state.waiting_for_approval = False
+        decision: ApprovalDecision | None = self._approval  # noqa: E501
+        self._approval = None
+        self._state.approval = decision.model_dump() if decision else None
+        self._state.steps_completed.append(step_id)
+
+        if decision is not None and not decision.approved:
+            self._state.current_step = "rejected"
+            self._state.error = f"Rejected by {decision.reviewer}"
+            return False
+        return True
 
     async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
         """Run one agent step and record its status on the thread.

@@ -331,7 +331,7 @@ class TestPauseWorkflow:
         mock_input = MagicMock()
         mock_input.description.schedule.state.paused = False
         mock_input.description.schedule.state.note = "test | * * * * *"
-        result = await updater(mock_input)
+        result = updater(mock_input)
         assert result.schedule.state.paused is True
         assert result.schedule.state.note == "test | * * * * *"
 
@@ -360,7 +360,7 @@ class TestResumeWorkflow:
         mock_input = MagicMock()
         mock_input.description.schedule.state.paused = True
         mock_input.description.schedule.state.note = "test | * * * * *"
-        result = await updater(mock_input)
+        result = updater(mock_input)
         assert result.schedule.state.paused is False
         assert result.schedule.state.note == "test | * * * * *"
 
@@ -393,7 +393,7 @@ class TestUpdateWorkflow:
             desc_input.description.schedule.spec = MagicMock()
             desc_input.description.schedule.state = MagicMock()
             desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
-            return await updater(desc_input)
+            return updater(desc_input)
 
         handle.update = _capture_update
         mock_client.get_schedule_handle.return_value = handle
@@ -411,7 +411,7 @@ class TestUpdateWorkflow:
             desc_input.description.schedule.spec = MagicMock()
             desc_input.description.schedule.state = MagicMock()
             desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
-            result = await updater(desc_input)
+            result = updater(desc_input)
             assert result.schedule.state.note == "weekly | 0 10 * * MON"
             return result
 

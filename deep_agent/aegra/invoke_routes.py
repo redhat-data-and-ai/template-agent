@@ -29,6 +29,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import MutableHeaders
 
 from deep_agent.aegra.auth_helpers import authenticated_user_id, check_ldap_role
 from deep_agent.headless.client import (
@@ -93,6 +94,33 @@ def _token_source(request: Request) -> TokenSource:
     authorization = request.headers.get("authorization", "")
     refresh = request.headers.get("x-user-refresh-token", "")
     return CallerToken(authorization[7:], refresh)
+
+
+async def _invoke_identity(request: Request, tokens: TokenSource) -> tuple[str, str]:
+    try:
+        username = await check_ldap_role(request)
+    except HTTPException as exc:
+        if (
+            exc.status_code != 401
+            or exc.detail != "Token expired"
+            or not isinstance(tokens, CallerToken)
+        ):
+            raise
+        try:
+            recovered = await tokens.recover_pending()
+        except LoopbackError as refresh_error:
+            raise HTTPException(
+                refresh_error.status_code, refresh_error.detail
+            ) from refresh_error
+        if recovered is None:
+            raise
+        headers = MutableHeaders(raw=list(request.headers.raw))
+        headers.update(recovered)
+        request = Request(
+            {**request.scope, "headers": headers.raw}, receive=request.receive
+        )
+        username = await check_ldap_role(request)
+    return username, await authenticated_user_id(request, reject_anonymous=True)
 
 
 async def _ensure_consent(user_id: str, consent_accepted: bool) -> None:
@@ -198,7 +226,16 @@ async def _until_deadline(
             await aclose()
 
 
-@router.post("/invoke", response_model=None)
+@router.post(
+    "/invoke",
+    response_model=None,
+    responses={
+        400: {"description": "Missing message or input"},
+        404: {"description": "Headless invocation is disabled"},
+        422: {"description": "Invalid run input"},
+        503: {"description": "Unable to store consent"},
+    },
+)
 async def invoke(
     body: InvokeBody, request: Request
 ) -> JSONResponse | StreamingResponse:
@@ -208,10 +245,8 @@ async def invoke(
     if not body.message and not body.input:
         raise HTTPException(400, "message or input is required")
 
-    # check_ldap_role validates the token first (401 on expired/invalid),
-    # so authenticated_user_id only ever sees a valid token.
-    username = await check_ldap_role(request)
-    owner = await authenticated_user_id(request, reject_anonymous=True)
+    tokens = _token_source(request)
+    username, owner = await _invoke_identity(request, tokens)
     await _ensure_consent(username, body.consent_accepted)
 
     req = HeadlessRequest(
@@ -234,7 +269,7 @@ async def invoke(
         thread_id=body.thread_id,
     )
     _validate_run_body(req.run_body)
-    client = LoopbackClient(_token_source(request))
+    client = LoopbackClient(tokens)
     runner = HeadlessRunner(
         client, poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS
     )
@@ -523,9 +558,14 @@ async def _abandon(
         # A resume the driver was sending when cancelled may still create a
         # run; wait for it so that run is the one cancelled. Otherwise look
         # it up by resume tag (e.g. the resume got a 409).
-        run_id = await runner.in_flight_resume(
-            _RESUME_SETTLE_TIMEOUT_S
-        ) or await _active_run(client, thread_id, state.current)
+        try:
+            async with asyncio.timeout(_RESUME_SETTLE_TIMEOUT_S):
+                run_id = await runner.in_flight_resume()
+        except TimeoutError:
+            logger.warning("headless_in_flight_resume_timed_out", thread_id=thread_id)
+            run_id = ""
+        if not run_id:
+            run_id = await _active_run(client, thread_id, state.current)
         # Only say "cancelled" if the agent accepted the cancel; otherwise
         # the run may still be going, so say the cancel failed.
         cancelled = await client.cancel_run(thread_id, run_id)

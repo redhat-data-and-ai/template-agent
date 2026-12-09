@@ -147,6 +147,19 @@ def build_run_body(
     return body
 
 
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = (
+            str(block.get("text", "")).strip()
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
 def extract_output(state: dict[str, Any]) -> str:
     """Return the text of the last AI message in a thread state."""
     messages = (state.get("values") or {}).get("messages") or []
@@ -157,19 +170,8 @@ def extract_output(state: dict[str, Any]) -> str:
         ):
             continue
         content = message.get("content", "")
-        if isinstance(content, str):
-            if content.strip():
-                return content.strip()
-            continue
-        if isinstance(content, list):
-            parts = [
-                str(block.get("text", "")).strip()
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-            ]
-            text = "\n".join(part for part in parts if part)
-            if text:
-                return text
+        if text := _message_text(content):
+            return text
     return ""
 
 
@@ -488,20 +490,19 @@ class HeadlessRunner:
             raise LoopbackError(502, "agent returned no run_id for resume")
         return run_id
 
-    async def in_flight_resume(self, timeout: float) -> str:
+    async def in_flight_resume(self) -> str:
         """Return the run a resume interrupted by cancellation created, or ``""``.
 
         Cancelling ``drive()`` doesn't stop the agent from handling a resume
-        it already received. Waits up to ``timeout`` for that request so the
-        caller can cancel the resumed run instead of missing it. ``""`` when
+        it already received. Waits for the response so the caller can cancel
+        the resumed run instead of missing it. ``""`` when
         no resume was in flight or it failed.
         """
         task, self._resume_task = self._resume_task, None
         if task is None:
             return ""
         try:
-            async with asyncio.timeout(timeout):
-                run = await task
+            run = await task
         except (LoopbackError, httpx.HTTPError, TimeoutError):
             logger.warning("headless_in_flight_resume_failed", exc_info=True)
             return ""
