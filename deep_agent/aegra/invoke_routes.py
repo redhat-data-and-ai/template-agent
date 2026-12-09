@@ -109,7 +109,9 @@ async def _invoke_identity(request: Request, tokens: TokenSource) -> tuple[str, 
         try:
             recovered = await tokens.recover_pending()
         except LoopbackError as refresh_error:
-            raise _http_error(refresh_error) from refresh_error
+            raise HTTPException(
+                refresh_error.status_code, refresh_error.detail
+            ) from refresh_error
         if recovered is None:
             raise
         headers = MutableHeaders(raw=list(request.headers.raw))

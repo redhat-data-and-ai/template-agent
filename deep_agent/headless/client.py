@@ -187,13 +187,15 @@ class CallerToken:
     ) -> bool:
         from deep_agent.aegra.mcp import _user_token_cache
 
+        # An authenticated caller can reuse a fresher verified token from MCP.
+        # An expired caller must prove it has a matching session entry first.
+        if not recover_only and await self._adopt_cached(subject):
+            return True
         key = refresh_store.session_key(subject, self._original_refresh)
         pending = await refresh_store.load(key, shared=shared)
         if pending is None:
             if recover_only:
                 return False
-            if await self._adopt_cached(subject):
-                return True
             cached = _user_token_cache.get(subject)
             # The cache holds the newest refresh token if MCP rotated it.
             refresh_token = (cached[1] if cached else "") or self._refresh

@@ -229,6 +229,37 @@ class TestGuards:
         ldap.assert_awaited_once_with("alice")
         env.repo.get_consent_status.assert_not_called()
 
+    @pytest.mark.parametrize("status_code", [401, 503])
+    def test_pending_recovery_error_retains_http_status(self, env, status_code):
+        from deep_agent.aegra import auth_helpers
+
+        with (
+            patch(f"{M}.check_ldap_role", new=auth_helpers.check_ldap_role),
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
+            patch(
+                "deep_agent.aegra.auth._decode_token",
+                side_effect=jwt.ExpiredSignatureError,
+            ),
+            patch.object(
+                invoke_routes.CallerToken,
+                "recover_pending",
+                new=AsyncMock(
+                    side_effect=LoopbackError(status_code, "cannot recover token")
+                ),
+            ),
+        ):
+            response = env.client.post(
+                "/invoke",
+                json={"message": "hi"},
+                headers={
+                    "Authorization": "Bearer expired",
+                    "X-User-Refresh-Token": "rt1",
+                },
+            )
+
+        assert response.status_code == status_code
+        env.repo.get_consent_status.assert_not_called()
+
 
 class TestConsent:
     def test_missing_consent_403(self, env):

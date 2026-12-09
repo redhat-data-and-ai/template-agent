@@ -43,7 +43,6 @@ def sso_lock(monkeypatch):
 
     monkeypatch.setattr(refresh_store, "cache_get", redis.get)
     monkeypatch.setattr(refresh_store, "cache_set", cache_write)
-    monkeypatch.setattr(refresh_store, "cache_delete", lambda key: redis.pop(key, None))
     monkeypatch.setattr(
         refresh_store,
         "encrypt_secret",
@@ -173,9 +172,9 @@ class TestTokens:
         assert _user_token_cache["alice"] == (new, "rt2")
 
     @pytest.mark.parametrize("pending_subject", ["alice", "bob"])
-    @pytest.mark.parametrize("lock_state", ["no_redis", "held"])
+    @pytest.mark.parametrize("store_mode", ["no_redis", "redis", "redis_read_failure"])
     async def test_pending_access_token_expires_during_jwks_outage(
-        self, pending_subject, lock_state, sso_lock
+        self, pending_subject, store_mode, sso_lock, monkeypatch
     ):
         from deep_agent.aegra.auth import _decode_token
         from deep_agent.aegra.mcp import _user_token_cache
@@ -186,7 +185,7 @@ class TestTokens:
         pending = _token(30, sub=pending_subject)
         fresh = _token(3600, sub="alice")
         refresh = AsyncMock(side_effect=[(pending, "rt2"), (fresh, "rt3")])
-        sso_lock.state["value"] = lock_state
+        sso_lock.state["value"] = "no_redis" if store_mode == "no_redis" else "held"
 
         def unavailable(token, *, verify_expiry=True):
             if token == pending:
@@ -208,9 +207,12 @@ class TestTokens:
             assert "alice" not in _user_token_cache
 
             now += 60
-            if lock_state == "held":
+            if store_mode != "no_redis":
                 assert sso_lock.redis
                 assert all(pending not in value for value in sso_lock.redis.values())
+            if store_mode == "redis_read_failure":
+                monkeypatch.setattr(refresh_store, "cache_get", lambda _key: None)
+            elif store_mode == "redis":
                 refresh_store._local.clear()
             unrelated = CallerToken(original, "different-refresh-token")
             assert await unrelated.recover_pending() is None
@@ -229,6 +231,43 @@ class TestTokens:
                 assert exc.value.status_code == 401
                 refresh.assert_awaited_once_with("rt1")
                 assert "alice" not in _user_token_cache
+
+    async def test_fresh_peer_token_takes_priority_over_stale_pending_pair(
+        self, sso_lock
+    ):
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        sso_lock.state["value"] = "held"
+        original = _token(10, sub="alice")
+        pending = _token(-10, sub="alice")
+        fresh = _token(3600, sub="alice")
+        key = refresh_store.session_key("alice", "rt1")
+        await refresh_store.save(key, (pending, "rt2"), shared=True)
+        with patch.object(refresh_store, "cache_set", return_value=False):
+            await refresh_store.discard(key, shared=True)
+        refresh_store._local.clear()
+        _user_token_cache["alice"] = (fresh, "rt3")
+
+        with patch("deep_agent.aegra.auth._oidc_refresh", new=AsyncMock()) as refresh:
+            assert await CallerToken(original, "rt1").headers() == {
+                "Authorization": f"Bearer {fresh}",
+                "X-User-Refresh-Token": "rt3",
+            }
+            unrelated = CallerToken(_token(-10, sub="alice"), "unrelated-refresh")
+            assert await unrelated.recover_pending() is None
+        refresh.assert_not_awaited()
+
+    async def test_pending_pair_loaded_from_redis_survives_redis_read_failure(self):
+        key = refresh_store.session_key("alice", "rt1")
+        pair = (_token(30, sub="alice"), "rt2")
+        await refresh_store.save(key, pair, shared=True)
+        refresh_store._local.clear()
+        assert await refresh_store.load(key, shared=True) == pair
+
+        with patch.object(refresh_store, "cache_get", return_value=None):
+            assert await refresh_store.load(key, shared=True) == pair
+            await refresh_store.discard(key, shared=True)
+            assert await refresh_store.load(key, shared=True) is None
 
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)
