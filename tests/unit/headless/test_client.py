@@ -283,6 +283,21 @@ class TestTokens:
         sso_lock.redis[key] = refresh_store.encrypt_secret(json.dumps(new))
         assert await refresh_store.load(key, shared=True) == new
 
+    async def test_failed_shared_writes_never_revive_a_superseded_pair(self, sso_lock):
+        key = refresh_store.session_key("alice", "rt1")
+        old = (_token(-10, sub="alice"), "rt2")
+        replacement = (_token(30, sub="alice"), "rt3")
+        newer = (_token(3600, sub="alice"), "rt4")
+        await refresh_store.save(key, old, shared=True)
+        with patch.object(refresh_store, "cache_set", return_value=False):
+            await refresh_store.save(key, replacement, shared=True)
+            assert await refresh_store.load(key, shared=True) == replacement
+            await refresh_store.discard(key, replacement, shared=True)
+
+        assert await refresh_store.load(key, shared=True) is None
+        sso_lock.redis[key] = refresh_store.encrypt_secret(json.dumps(newer))
+        assert await refresh_store.load(key, shared=True) == newer
+
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)
         with patch(

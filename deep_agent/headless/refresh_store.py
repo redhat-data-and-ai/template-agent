@@ -22,7 +22,7 @@ logger = get_python_logger()
 class _LocalResponse:
     pair: tuple[str, str] | None
     mirrored: bool = False
-    retired_fingerprint: str | None = None
+    superseded: frozenset[str] = frozenset()
 
 
 _local: TTLCache[str, _LocalResponse] = TTLCache(maxsize=1024, ttl=_TTL_SECONDS)
@@ -52,14 +52,28 @@ def _read_mirror(
     key: str, encrypted: str, local: _LocalResponse | None
 ) -> tuple[str, str] | None:
     if encrypted.startswith(_RETIRED_PREFIX):
-        fingerprint = encrypted.removeprefix(_RETIRED_PREFIX)
-        _local[key] = _LocalResponse(None, retired_fingerprint=fingerprint)
+        retired = encrypted.removeprefix(_RETIRED_PREFIX).split(",")
+        _local[key] = _LocalResponse(
+            None, superseded=_superseded(local, None).union(retired)
+        )
         return None
     pair = _decrypt_pair(encrypted)
-    if pair is None or (local and local.retired_fingerprint == _fingerprint(pair)):
+    if pair is None or (local and _fingerprint(pair) in local.superseded):
         return None
-    _local[key] = _LocalResponse(pair, mirrored=True)
+    _local[key] = _LocalResponse(
+        pair, mirrored=True, superseded=_superseded(local, pair)
+    )
     return pair
+
+
+def _superseded(
+    local: _LocalResponse | None, replacement: tuple[str, str] | None
+) -> frozenset[str]:
+    if local is None:
+        return frozenset()
+    if local.pair is not None and local.pair != replacement:
+        return local.superseded.union((_fingerprint(local.pair),))
+    return local.superseded
 
 
 def _fingerprint(pair: tuple[str, str]) -> str:
@@ -78,7 +92,8 @@ def _decrypt_pair(encrypted: str) -> tuple[str, str] | None:
 
 async def save(key: str, pair: tuple[str, str], *, shared: bool) -> None:
     """Retain an exchange result, encrypting it before any Redis write."""
-    _local[key] = _LocalResponse(pair)
+    superseded = _superseded(_local.get(key), pair)
+    _local[key] = _LocalResponse(pair, superseded=superseded)
     if shared:
         try:
             encrypted = encrypt_secret(json.dumps(pair))
@@ -90,15 +105,14 @@ async def save(key: str, pair: tuple[str, str], *, shared: bool) -> None:
                 cache_set, key, encrypted, _TTL_SECONDS
             )
             if written:
-                _local[key] = _LocalResponse(pair, mirrored=True)
+                _local[key] = _LocalResponse(pair, mirrored=True, superseded=superseded)
 
 
 async def discard(key: str, pair: tuple[str, str], *, shared: bool) -> None:
     """Remove a response after it is adopted or definitively rejected."""
-    fingerprint = _fingerprint(pair)
-    _local[key] = _LocalResponse(None, retired_fingerprint=fingerprint)
+    superseded = _superseded(_local.get(key), None).union((_fingerprint(pair),))
+    _local[key] = _LocalResponse(None, superseded=superseded)
     if shared:
-        # A marker tells other workers to drop this pair's fallback copies.
-        await asyncio.to_thread(
-            cache_set, key, f"{_RETIRED_PREFIX}{fingerprint}", _TTL_SECONDS
-        )
+        # A marker tells other workers to drop these pairs' fallback copies.
+        retirement = _RETIRED_PREFIX + ",".join(sorted(superseded))
+        await asyncio.to_thread(cache_set, key, retirement, _TTL_SECONDS)
