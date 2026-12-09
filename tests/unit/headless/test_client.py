@@ -2,7 +2,8 @@
 
 import time
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import jwt
@@ -145,6 +146,49 @@ class TestTokens:
 
         refresh.assert_awaited_once_with("rt1")
         assert _user_token_cache["alice"] == (new, "rt2")
+
+    @pytest.mark.parametrize("pending_subject", ["alice", "bob"])
+    async def test_pending_access_token_expires_during_jwks_outage(
+        self, pending_subject
+    ):
+        from deep_agent.aegra.auth import _decode_token
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        now = time.time()
+        source = CallerToken(_token(-10, sub="alice"), "rt1")
+        pending = _token(30, sub=pending_subject)
+        fresh = _token(3600, sub="alice")
+        refresh = AsyncMock(side_effect=[(pending, "rt2"), (fresh, "rt3")])
+
+        def unavailable(token, *, verify_expiry=True):
+            if token == pending:
+                raise jwt.PyJWKClientConnectionError("JWKS unavailable")
+            return _decode_token(token, verify_expiry=verify_expiry)
+
+        with (
+            patch("deep_agent.headless.client.time", SimpleNamespace(time=lambda: now)),
+            patch("deep_agent.aegra.auth._oidc_refresh", refresh),
+        ):
+            with patch("deep_agent.aegra.auth._decode_token", side_effect=unavailable):
+                with pytest.raises(LoopbackError) as exc:
+                    await source.headers()
+                assert exc.value.status_code == 503
+            assert "alice" not in _user_token_cache
+
+            now += 60
+            if pending_subject == "alice":
+                assert await source.headers() == {
+                    "Authorization": f"Bearer {fresh}",
+                    "X-User-Refresh-Token": "rt3",
+                }
+                assert refresh.await_args_list == [call("rt1"), call("rt2")]
+                assert _user_token_cache["alice"] == (fresh, "rt3")
+            else:
+                with pytest.raises(LoopbackError) as exc:
+                    await source.headers()
+                assert exc.value.status_code == 401
+                refresh.assert_awaited_once_with("rt1")
+                assert "alice" not in _user_token_cache
 
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)

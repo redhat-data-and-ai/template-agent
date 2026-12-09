@@ -157,7 +157,6 @@ class CallerToken:
         return True
 
     async def _refresh_locked(self, subject: str) -> None:
-        from deep_agent.aegra.auth import _oidc_refresh
         from deep_agent.aegra.mcp import _user_token_cache
 
         if await self._adopt_cached(subject):
@@ -166,23 +165,52 @@ class CallerToken:
             cached = _user_token_cache.get(subject)
             # The cache holds the newest refresh token if MCP rotated it.
             refresh_token = (cached[1] if cached else "") or self._refresh
-            try:
-                self._pending_refresh = await _oidc_refresh(refresh_token)
-            except (httpx.HTTPError, ValueError, KeyError):
-                logger.warning("headless_caller_token_refresh_failed")
+            self._pending_refresh = await self._exchange_refresh(refresh_token)
+            if self._pending_refresh is None:
                 return
         # The exchange may already have spent the old refresh token. Keep the
         # response private until verification succeeds or definitively fails.
         access, refresh = self._pending_refresh
-        claims = await self._claims(access)
+        expires_at = await self._verified_refresh_expiry(access, subject)
+        if expires_at <= time.time():
+            # Recover with the rotated refresh token if key lookup was down
+            # long enough for its access token to expire.
+            renewed = await self._exchange_refresh(refresh)
+            if renewed is None:
+                raise LoopbackError(503, "could not renew expired access token")
+            self._pending_refresh = renewed
+            access, refresh = renewed
+            expires_at = await self._verified_refresh_expiry(access, subject)
+            if expires_at <= time.time():
+                raise LoopbackError(503, "renewed access token has expired")
+
         self._pending_refresh = None
-        if claims.get("sub") != subject:
-            logger.warning("headless_caller_token_subject_mismatch")
-            raise LoopbackError(401, "refreshed token belongs to a different user")
         _user_token_cache[subject] = (access, refresh)
         self._access, self._refresh = access, refresh
-        self._expires_at = float(claims["exp"])
+        self._expires_at = expires_at
         logger.info("headless_caller_token_refreshed")
+
+    async def _verified_refresh_expiry(self, access: str, subject: str) -> int:
+        claims = await self._claims(access, verify_expiry=False)
+        if claims.get("sub") != subject:
+            self._pending_refresh = None
+            logger.warning("headless_caller_token_subject_mismatch")
+            raise LoopbackError(401, "refreshed token belongs to a different user")
+        try:
+            return int(claims["exp"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._pending_refresh = None
+            raise LoopbackError(401, "refreshed token has an invalid expiry") from None
+
+    @staticmethod
+    async def _exchange_refresh(refresh: str) -> tuple[str, str] | None:
+        from deep_agent.aegra.auth import _oidc_refresh
+
+        try:
+            return await _oidc_refresh(refresh)
+        except (httpx.HTTPError, ValueError, KeyError):
+            logger.warning("headless_caller_token_refresh_failed")
+            return None
 
 
 class CallableToken:
