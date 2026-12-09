@@ -198,7 +198,16 @@ async def _until_deadline(
             await aclose()
 
 
-@router.post("/invoke", response_model=None)
+@router.post(
+    "/invoke",
+    response_model=None,
+    responses={
+        400: {"description": "Missing message or input"},
+        404: {"description": "Headless invocation is disabled"},
+        422: {"description": "Invalid run input"},
+        503: {"description": "Unable to store consent"},
+    },
+)
 async def invoke(
     body: InvokeBody, request: Request
 ) -> JSONResponse | StreamingResponse:
@@ -523,9 +532,14 @@ async def _abandon(
         # A resume the driver was sending when cancelled may still create a
         # run; wait for it so that run is the one cancelled. Otherwise look
         # it up by resume tag (e.g. the resume got a 409).
-        run_id = await runner.in_flight_resume(
-            _RESUME_SETTLE_TIMEOUT_S
-        ) or await _active_run(client, thread_id, state.current)
+        try:
+            async with asyncio.timeout(_RESUME_SETTLE_TIMEOUT_S):
+                run_id = await runner.in_flight_resume()
+        except TimeoutError:
+            logger.warning("headless_in_flight_resume_timed_out", thread_id=thread_id)
+            run_id = ""
+        if not run_id:
+            run_id = await _active_run(client, thread_id, state.current)
         # Only say "cancelled" if the agent accepted the cancel; otherwise
         # the run may still be going, so say the cancel failed.
         cancelled = await client.cancel_run(thread_id, run_id)

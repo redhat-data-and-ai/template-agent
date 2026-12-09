@@ -42,15 +42,26 @@ class ScheduledRunIdentity:
         self, owner: Owner, sa_name: str
     ) -> AsyncIterator[dict[str, str]]:
         """Headers for calls to this pod's Aegra. The ticket is revoked on exit."""
+        async with self.headers_with_expiry(owner, sa_name) as (headers, _):
+            yield headers
+
+    @asynccontextmanager
+    async def headers_with_expiry(
+        self, owner: Owner, sa_name: str
+    ) -> AsyncIterator[tuple[dict[str, str], float]]:
+        """Issue a delegation ticket and return the broker's token expiry."""
         token = await self._broker.get_token(owner, sa_name)
         user = await self.build_user(owner, sa_name, token)
         ticket = await self._store.issue(user)
         try:
-            yield {
-                DELEGATION_HEADER: ticket,
-                "Authorization": f"Bearer {token.access_token}",
-                "Content-Type": "application/json",
-            }
+            yield (
+                {
+                    DELEGATION_HEADER: ticket,
+                    "Authorization": f"Bearer {token.access_token}",
+                    "Content-Type": "application/json",
+                },
+                token.expires_at,
+            )
         finally:
             await self._store.revoke(ticket)
 

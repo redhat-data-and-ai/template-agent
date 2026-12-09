@@ -165,12 +165,15 @@ def _get_jwks_client() -> jwt.PyJWKClient:
     return _jwks_client
 
 
-def _decode_token(token: str) -> dict[str, Any]:
+def _decode_token(token: str, *, verify_expiry: bool = True) -> dict[str, Any]:
     """Decode and validate a JWT against the SSO provider's JWKS."""
     client = _get_jwks_client()
     signing_key = client.get_signing_key_from_jwt(token)
 
-    decode_options: dict[str, Any] = {"require": ["exp", "iss", "sub"]}
+    decode_options: dict[str, Any] = {
+        "require": ["exp", "iss", "sub"],
+        "verify_exp": verify_expiry,
+    }
     kwargs: dict[str, Any] = {
         "algorithms": [a.strip() for a in SSO_JWT_ALGORITHMS],
         "options": decode_options,

@@ -22,7 +22,7 @@ M = "deep_agent.aegra.invoke_routes"
 class _NoResume:
     """No resume was in flight when the stream was abandoned."""
 
-    async def in_flight_resume(self, timeout):
+    async def in_flight_resume(self):
         return ""
 
 
@@ -153,13 +153,13 @@ class TestGuards:
             clients.append(FakeClient())
             return clients[-1]
 
+        body = invoke_routes.InvokeBody(message="hi")
+        request = MagicMock()
         with (
             patch(f"{M}.LoopbackClient", side_effect=make_client),
             pytest.raises(asyncio.CancelledError),
         ):
-            await invoke_routes.invoke(
-                invoke_routes.InvokeBody(message="hi"), MagicMock()
-            )
+            await invoke_routes.invoke(body, request)
         assert clients[0].closed
 
     def test_flat_metadata_is_passed_to_run(self, env):
@@ -898,7 +898,7 @@ class TestSyncAbandon:
         from deep_agent.aegra.invoke_routes import _abandon
 
         class Resuming:
-            async def in_flight_resume(self, timeout):
+            async def in_flight_resume(self):
                 client.latest = {"run_id": "r2"}  # created server-side late
                 return "r2"
 

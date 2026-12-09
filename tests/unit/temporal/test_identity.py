@@ -153,12 +153,14 @@ class TestLocalVault:
         assert (tmp_path / "_" / "agent" / "alice" / "team-bot.json").exists()
 
     def test_wrong_token_denied(self, tmp_path, vault):
+        vault = LocalVault(tmp_path, "wrong", NAMESPACE)
         with pytest.raises(VaultAccessDenied):
-            LocalVault(tmp_path, "wrong", NAMESPACE).read("alice", "team-bot")
+            vault.read("alice", "team-bot")
 
     def test_uninitialised_vault_denied(self, tmp_path):
+        vault = LocalVault(tmp_path / "nope", VAULT_TOKEN, NAMESPACE)
         with pytest.raises(VaultAccessDenied):
-            LocalVault(tmp_path / "nope", VAULT_TOKEN, NAMESPACE).records("alice")
+            vault.records("alice")
 
     @pytest.mark.parametrize("bad", ["../escape", "a/b", "", "UPPER", "team-bot\n"])
     def test_rejects_unsafe_sa_names(self, vault, bad):
@@ -186,8 +188,9 @@ class TestCredentialCipher:
 
     def test_unknown_key_fails(self, cipher):
         other = CredentialCipher(Fernet.generate_key().decode())
+        encrypted = other.encrypt(CREDS)
         with pytest.raises(CredentialDecryptionFailed):
-            cipher.decrypt(other.encrypt(CREDS))
+            cipher.decrypt(encrypted)
 
     def test_password_not_in_repr(self):
         assert "s3cret" not in repr(CREDS)
@@ -203,8 +206,9 @@ class TestServiceAccountVerifier:
         lookup.assert_awaited_once_with("alice")
 
     async def test_ldap_no_is_final(self):
+        verifier = _verifier(ServiceAccountCheck.NO)
         with pytest.raises(PersonalAccountRejected):
-            await _verifier(ServiceAccountCheck.NO).verify(self.SA_TOKEN)
+            await verifier.verify(self.SA_TOKEN)
 
     @pytest.mark.parametrize(
         "claims",
@@ -226,12 +230,14 @@ class TestServiceAccountVerifier:
         ],
     )
     async def test_ldap_down_and_token_not_sa_rejected(self, claims):
+        verifier = _verifier(ServiceAccountCheck.UNAVAILABLE)
         with pytest.raises(PersonalAccountRejected):
-            await _verifier(ServiceAccountCheck.UNAVAILABLE).verify(claims)
+            await verifier.verify(claims)
 
     async def test_not_configured_refuses_even_with_sa_token(self):
+        verifier = _verifier(ServiceAccountCheck.NOT_CONFIGURED)
         with pytest.raises(SchedulingDisabled, match="not configured") as exc:
-            await _verifier(ServiceAccountCheck.NOT_CONFIGURED).verify(self.SA_TOKEN)
+            await verifier.verify(self.SA_TOKEN)
         assert exc.value.status_code == 503
 
 
@@ -251,8 +257,9 @@ class TestRegistration:
 
     async def test_failed_login_stores_nothing(self, broker, vault, cipher, sso):
         sso.login.side_effect = SALoginFailed()
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(TestConnectionFailed):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
         assert vault.read("alice", "team-bot") is None
 
     async def test_sso_down_is_503_not_bad_credentials(
@@ -261,15 +268,17 @@ class TestRegistration:
         from deep_agent.temporal.identity.errors import SSOUnavailable
 
         sso.login.side_effect = SSOUnavailable("SSO grant failed: ConnectTimeout")
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(SSOUnavailable) as exc:
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
         assert exc.value.status_code == 503
         assert vault.read("alice-sub", "team-bot") is None
 
     async def test_personal_account_stores_nothing(self, broker, vault, cipher):
         broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@example.com"}
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(PersonalAccountRejected):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
         assert vault.read("alice", "team-bot") is None
 
     async def test_wrong_realm_token_is_test_connection_failure(self, broker, cipher):
@@ -277,13 +286,15 @@ class TestRegistration:
             raise ValueError("bad issuer")
 
         broker._decode_claims = bad_decoder
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(TestConnectionFailed):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
 
     async def test_same_name_twice_for_same_user_conflicts(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(ServiceAccountExists):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
 
     async def test_two_users_can_register_the_same_sa(self, broker, vault, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
@@ -292,18 +303,20 @@ class TestRegistration:
         assert vault.read("bob-sub", "team-bot") is not None
 
     async def test_missing_sub_rejected(self, broker, cipher):
+        encrypted = cipher.encrypt(CREDS)
+        owner = Owner(sub="", preferred_username="x")
         with pytest.raises(InvalidVaultUser):
-            await broker.register(
-                "team-bot", cipher.encrypt(CREDS), Owner(sub="", preferred_username="x")
-            )
+            await broker.register("team-bot", encrypted, owner)
 
     async def test_rate_limited_per_caller(self, broker, cipher, sso):
         sso.login.side_effect = SALoginFailed()
         for _ in range(3):
+            encrypted_credentials = cipher.encrypt(CREDS)
             with pytest.raises(TestConnectionFailed):
-                await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+                await broker.register("team-bot", encrypted_credentials, ALICE)
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(RateLimited):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
 
 
 class TestManagement:
@@ -319,8 +332,9 @@ class TestManagement:
 
     async def test_others_cannot_rotate_or_remove(self, broker, cipher):
         await self._registered(broker, cipher)
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(ServiceAccountForbidden):
-            await broker.update("team-bot", cipher.encrypt(CREDS), BOB)
+            await broker.update("team-bot", encrypted, BOB)
         with pytest.raises(ServiceAccountForbidden):
             await broker.remove("team-bot", BOB)
 
@@ -501,10 +515,11 @@ class TestScheduleAuthorizer:
     async def test_sa_required(self, broker):
         from deep_agent.temporal.identity.errors import ServiceAccountRequired
 
+        caller = Caller(ALICE, None)
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(ServiceAccountRequired):
-            await self._authorizer(broker, Caller(ALICE, None)).authorize_schedule(
-                MagicMock(), ""
-            )
+            await authorizer.authorize_schedule(request, "")
 
     async def test_owner_comes_from_caller(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
@@ -522,10 +537,11 @@ class TestScheduleAuthorizer:
 
     async def test_cannot_use_someone_elses_sa(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        caller = Caller(BOB, None)
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(ServiceAccountForbidden):
-            await self._authorizer(broker, Caller(BOB, None)).authorize_schedule(
-                MagicMock(), "team-bot"
-            )
+            await authorizer.authorize_schedule(request, "team-bot")
 
     async def test_owner_manages_own_schedule(self, broker):
         await self._authorizer(broker, Caller(ALICE, "builders")).authorize_manage(
@@ -534,16 +550,18 @@ class TestScheduleAuthorizer:
 
     @pytest.mark.parametrize("role", ["owners", "admins", "builders"])
     async def test_nobody_manages_someone_elses_schedule(self, broker, role):
+        caller = Caller(BOB, role)
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(ServiceAccountForbidden):
-            await self._authorizer(broker, Caller(BOB, role)).authorize_manage(
-                MagicMock(), "alice-sub"
-            )
+            await authorizer.authorize_manage(request, "alice-sub")
 
     async def test_schedule_without_owner_cannot_be_managed(self, broker):
+        caller = Caller(ALICE, "owners")
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(ServiceAccountForbidden):
-            await self._authorizer(broker, Caller(ALICE, "owners")).authorize_manage(
-                MagicMock(), ""
-            )
+            await authorizer.authorize_manage(request, "")
 
     @pytest.mark.parametrize("role", ["owners", "admins", "builders", None])
     async def test_developers_may_schedule(self, broker, cipher, role):
@@ -556,24 +574,27 @@ class TestScheduleAuthorizer:
         from deep_agent.temporal.identity.errors import DeveloperAccessRequired
 
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        caller = Caller(ALICE, "users")
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(DeveloperAccessRequired):
-            await self._authorizer(broker, Caller(ALICE, "users")).authorize_schedule(
-                MagicMock(), "team-bot"
-            )
+            await authorizer.authorize_schedule(request, "team-bot")
 
     async def test_plain_users_cannot_manage_even_own_schedule(self, broker):
         from deep_agent.temporal.identity.errors import DeveloperAccessRequired
 
+        caller = Caller(ALICE, "users")
+        authorizer = self._authorizer(broker, caller)
+        request = MagicMock()
         with pytest.raises(DeveloperAccessRequired):
-            await self._authorizer(broker, Caller(ALICE, "users")).authorize_manage(
-                MagicMock(), "alice-sub"
-            )
+            await authorizer.authorize_manage(request, "alice-sub")
 
     async def test_resolver_rejects_ldap_denied(self):
         from deep_agent.temporal.identity.authorizer import CallerResolver
 
         request = MagicMock()
         request.headers = {"authorization": "Bearer tok"}
+        resolver = CallerResolver()
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
             patch(
@@ -585,7 +606,7 @@ class TestScheduleAuthorizer:
             ),
             pytest.raises(AccessDenied),
         ):
-            await CallerResolver().resolve(request)
+            await resolver.resolve(request)
 
 
 # ── Delegation ───────────────────────────────────────────────────────────────
@@ -671,8 +692,9 @@ class TestDelegationStore:
 
         redis = FakeRedis()
         redis.down = True
+        store = _store(redis)
         with pytest.raises(DelegationUnavailable) as exc:
-            await _store(redis).issue({"identity": "alice-sub"})
+            await store.issue({"identity": "alice-sub"})
         assert exc.value.status_code == 503
 
     async def test_missing_encryption_key_is_temporary(self):
@@ -681,8 +703,10 @@ class TestDelegationStore:
         def no_key(_: str) -> str:
             raise ValueError("MCP_TOKEN_ENCRYPTION_KEY not set")
 
+        redis = FakeRedis()
+        store = _store(redis, encrypt=no_key)
         with pytest.raises(DelegationUnavailable, match="MCP_TOKEN_ENCRYPTION_KEY"):
-            await _store(FakeRedis(), encrypt=no_key).issue({"identity": "a"})
+            await store.issue({"identity": "a"})
 
     async def test_redis_down_on_resolve_fails_closed(self):
         redis = FakeRedis()
@@ -716,6 +740,7 @@ class TestScheduledRunIdentity:
     async def test_owner_no_longer_developer_fails(self):
         from deep_agent.temporal.identity.errors import DeveloperAccessRequired
 
+        bundle = _bundle()
         with (
             patch(
                 "deep_agent.aegra.auth._resolve_ldap_role",
@@ -723,9 +748,10 @@ class TestScheduledRunIdentity:
             ),
             pytest.raises(DeveloperAccessRequired),
         ):
-            await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
+            await ScheduledRunIdentity.build_user(ALICE, "team-bot", bundle)
 
     async def test_owner_lost_access_fails(self):
+        bundle = _bundle()
         with (
             patch(
                 "deep_agent.aegra.auth._resolve_ldap_role",
@@ -733,7 +759,7 @@ class TestScheduledRunIdentity:
             ),
             pytest.raises(AccessDenied),
         ):
-            await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
+            await ScheduledRunIdentity.build_user(ALICE, "team-bot", bundle)
 
     async def test_headers_ticket_revoked_after_block(self):
         store = _store(FakeRedis())
@@ -1036,8 +1062,10 @@ class TestRolePolicy:
         strict = RolePolicy(developer_roles=frozenset({"owners"}))
         resolver = MagicMock()
         resolver.resolve = AsyncMock(return_value=Caller(ALICE, "builders", strict))
+        authorizer = ScheduleAuthorizer(broker, resolver)
+        request = MagicMock()
         with pytest.raises(DeveloperAccessRequired):
-            await ScheduleAuthorizer(broker, resolver).developer(MagicMock())
+            await authorizer.developer(request)
 
     def test_bad_config_disables_scheduling_with_503(self):
         from deep_agent.temporal.identity.errors import SchedulingDisabled
@@ -1177,8 +1205,9 @@ class TestSSOClient:
     async def test_not_configured(self, issuer, client_id):
         from deep_agent.temporal.identity.sso import SSOClient
 
+        client = SSOClient(issuer, client_id)
         with pytest.raises(SALoginFailed, match="not configured"):
-            await SSOClient(issuer, client_id).login(CREDS)
+            await client.login(CREDS)
 
     async def test_discovery_finds_token_endpoint_once(self):
         import httpx
@@ -1379,8 +1408,10 @@ class TestCoverageEdges:
     def test_cipher_rejects_malformed_payload(self):
         key = Fernet.generate_key()
         ciphertext = Fernet(key).encrypt(b"not json").decode()
+        key_text = key.decode()
+        cipher = CredentialCipher(key_text)
         with pytest.raises(CredentialDecryptionFailed):
-            CredentialCipher(key.decode()).decrypt(ciphertext)
+            cipher.decrypt(ciphertext)
 
     def test_vault_initialize_requires_token(self, tmp_path):
         with pytest.raises(ValueError):
@@ -1459,11 +1490,13 @@ class TestCallerResolver:
             InvalidCredentials,
         )
 
+        resolver = CallerResolver()
+        request = self._request()
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
             pytest.raises(InvalidCredentials),
         ):
-            await CallerResolver().resolve(self._request())
+            await resolver.resolve(request)
 
     async def test_invalid_token_is_401(self):
         import jwt
@@ -1473,6 +1506,8 @@ class TestCallerResolver:
             InvalidCredentials,
         )
 
+        resolver = CallerResolver()
+        request = self._request("Bearer bad")
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
             patch(
@@ -1481,7 +1516,7 @@ class TestCallerResolver:
             ),
             pytest.raises(InvalidCredentials),
         ):
-            await CallerResolver().resolve(self._request("Bearer bad"))
+            await resolver.resolve(request)
 
     async def test_valid_token_builds_owner_from_claims(self):
         from deep_agent.temporal.identity.authorizer import CallerResolver
@@ -1672,11 +1707,12 @@ class TestAtomicCreate:
         assert leftovers == []
 
     async def test_concurrent_registration_is_409(self, broker, cipher):
+        encrypted = cipher.encrypt(CREDS)
         with (
             patch.object(broker._store, "create", return_value=False),
             pytest.raises(ServiceAccountExists),
         ):
-            await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.register("team-bot", encrypted, ALICE)
 
 
 class TestCorruptedRecords:
@@ -1864,8 +1900,9 @@ class TestConcurrentChanges:
             return _bundle()
 
         sso.login.side_effect = login_then_removed
+        encrypted = cipher.encrypt(CREDS)
         with pytest.raises(ServiceAccountForbidden):
-            await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+            await broker.update("team-bot", encrypted, ALICE)
         assert vault.read("alice-sub", "team-bot") is None  # not recreated
 
     async def test_removed_token_is_not_cached(self, broker, cipher, sso):

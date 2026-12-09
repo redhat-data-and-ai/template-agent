@@ -223,14 +223,8 @@ class TestUpdateThreadStatus:
         log.warning.assert_called_once()
 
 
-def _jwt(exp: float) -> str:
-    import jwt
-
-    return jwt.encode({"exp": exp}, "k" * 32, algorithm="HS256")
-
-
 class _Sessions:
-    """Fake ``run_identity.headers``: numbered tickets, records revokes."""
+    """Fake delegation sessions: numbered tickets, records revokes."""
 
     def __init__(self, token_exp: float | None = None, error=None):
         self.issued = 0
@@ -239,14 +233,16 @@ class _Sessions:
         self.error = error
 
     @asynccontextmanager
-    async def headers(self, _owner, _sa):
+    async def headers_with_expiry(self, _owner, _sa):
         if self.error:
             raise self.error
         self.issued += 1
         ticket = f"ticket-{self.issued}"
-        bearer = _jwt(self.token_exp) if self.token_exp else "opaque"
         try:
-            yield {"x-delegation-ticket": ticket, "Authorization": f"Bearer {bearer}"}
+            yield (
+                {"x-delegation-ticket": ticket, "Authorization": "Bearer opaque"},
+                (self.token_exp if self.token_exp is not None else float("inf")),
+            )
         finally:
             self.revoked.append(ticket)
 
@@ -329,7 +325,3 @@ class TestRunTokens:
                 await tokens.headers()
         finally:
             patcher.stop()
-
-    def test_bearer_expiry_of_non_jwt_is_zero(self):
-        assert activities._bearer_expiry("Bearer opaque") == 0.0
-        assert activities._bearer_expiry("Bearer " + _jwt(123)) == 123.0

@@ -161,8 +161,8 @@ class TestCreateWorkflowValidation:
             await create_workflow(request, req)
 
         assert captured_kwargs["description"] == "A test workflow"
-        assert captured_kwargs["timezone"] == "America/New_York"
-        assert captured_kwargs["overlap_policy"] == "cancel"
+        assert captured_kwargs["schedule"].timezone == "America/New_York"
+        assert captured_kwargs["schedule"].overlap_policy == "cancel"
         assert captured_kwargs["notification"]["on_failure"] is True
         assert captured_kwargs["notification"]["channels"] == ["email"]
 

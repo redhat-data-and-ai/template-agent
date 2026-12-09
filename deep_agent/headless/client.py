@@ -36,7 +36,7 @@ class TokenSource(Protocol):
         ...
 
 
-class NoAuthToken:
+class NoAuthToken(TokenSource):
     """Token source for local development (``ENABLE_AUTH=false``)."""
 
     async def headers(self) -> dict[str, str]:
@@ -60,17 +60,19 @@ class CallerToken:
         """Store the caller's tokens and the user they belong to."""
         self._access = access_token
         self._refresh = refresh_token
-        self._subject = str(self._claims(access_token).get("sub") or "")
+        self._subject: str | None = None
+        self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
     @staticmethod
-    def _claims(token: str) -> dict[str, Any]:
+    async def _claims(token: str, *, verify_expiry: bool = True) -> dict[str, Any]:
+        from deep_agent.aegra.auth import _decode_token
+
         try:
-            claims: dict[str, Any] = jwt.decode(
-                token, options={"verify_signature": False}
+            return await asyncio.to_thread(
+                _decode_token, token, verify_expiry=verify_expiry
             )
-            return claims
-        except jwt.PyJWTError:
+        except (jwt.PyJWTError, RuntimeError):
             return {}
 
     async def headers(self) -> dict[str, str]:
@@ -80,9 +82,15 @@ class CallerToken:
             LoopbackError: 401 when the refreshed token is for another user.
         """
         async with self._lock:
-            expires_at = float(self._claims(self._access).get("exp") or 0)
-            if self._refresh and expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
-                await self._refresh_tokens()
+            if self._refresh:
+                if self._subject is None:
+                    # A signed original token can expire while the run is starting.
+                    # Its subject is only used to match a newly verified token.
+                    claims = await self._claims(self._access, verify_expiry=False)
+                    self._subject = str(claims.get("sub") or "")
+                    self._expires_at = float(claims.get("exp") or 0)
+                if self._expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
+                    await self._refresh_tokens()
         headers = {"Authorization": f"Bearer {self._access}"}
         if self._refresh:
             headers["X-User-Refresh-Token"] = self._refresh
@@ -100,43 +108,45 @@ class CallerToken:
         from deep_agent.aegra import mcp
         from deep_agent.aegra.redis import distributed_lock
 
-        if not self._subject:
+        subject = self._subject
+        if not subject:
             logger.warning("headless_caller_token_no_subject")
             raise LoopbackError(401, "cannot refresh a token with no subject")
         async with distributed_lock(
-            f"sso:refresh:{self._subject}", ttl_seconds=15, wait_seconds=10
+            f"sso:refresh:{subject}", ttl_seconds=15, wait_seconds=10
         ) as state:
             if state == "no_redis":
                 async with mcp._sso_refresh_lock:
-                    await self._refresh_locked()
+                    await self._refresh_locked(subject)
             elif state == "timeout":
-                if not self._adopt_cached():
+                if not await self._adopt_cached(subject):
                     logger.warning("headless_caller_token_refresh_lock_timeout")
             else:
-                await self._refresh_locked()
+                await self._refresh_locked(subject)
 
-    def _adopt_cached(self) -> bool:
+    async def _adopt_cached(self, subject: str) -> bool:
         """Use a fresher token pair another refresher already stored."""
         from deep_agent.aegra.mcp import _user_token_cache
 
-        cached = _user_token_cache.get(self._subject)
+        cached = _user_token_cache.get(subject)
         if not cached or cached[0] == self._access:
             return False
-        claims = self._claims(cached[0])
+        claims = await self._claims(cached[0])
         fresh = float(claims.get("exp") or 0) - time.time() > _REFRESH_BEFORE_EXPIRY_S
-        if not fresh or claims.get("sub") != self._subject:
+        if not fresh or claims.get("sub") != subject:
             return False
         self._access, self._refresh = cached
+        self._expires_at = float(claims["exp"])
         logger.info("headless_caller_token_adopted")
         return True
 
-    async def _refresh_locked(self) -> None:
+    async def _refresh_locked(self, subject: str) -> None:
         from deep_agent.aegra.auth import _oidc_refresh
         from deep_agent.aegra.mcp import _user_token_cache
 
-        if self._adopt_cached():
+        if await self._adopt_cached(subject):
             return
-        cached = _user_token_cache.get(self._subject)
+        cached = _user_token_cache.get(subject)
         # The cache holds the newest refresh token if MCP rotated it.
         refresh_token = (cached[1] if cached else "") or self._refresh
         try:
@@ -146,11 +156,13 @@ class CallerToken:
             # access_token. Keep the current token; a 401 surfaces later.
             logger.warning("headless_caller_token_refresh_failed")
             return
-        if str(self._claims(access).get("sub") or "") != self._subject:
+        claims = await self._claims(access)
+        if claims.get("sub") != subject:
             logger.warning("headless_caller_token_subject_mismatch")
             raise LoopbackError(401, "refreshed token belongs to a different user")
-        _user_token_cache[self._subject] = (access, refresh)
+        _user_token_cache[subject] = (access, refresh)
         self._access, self._refresh = access, refresh
+        self._expires_at = float(claims["exp"])
         logger.info("headless_caller_token_refreshed")
 
 

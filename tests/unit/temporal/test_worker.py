@@ -110,7 +110,8 @@ class TestRunWorker:
             new_callable=AsyncMock,
             side_effect=asyncio.CancelledError,
         ):
-            await worker_mod._run_worker()
+            with pytest.raises(asyncio.CancelledError):
+                await worker_mod._run_worker()
 
     async def test_token_refresh_failure_keeps_worker_running(self, monkeypatch):
         monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
@@ -137,7 +138,8 @@ class TestRunWorker:
             patch.object(worker_mod, "Worker", worker_cls),
             patch("deep_agent.temporal.worker.asyncio.sleep", sleep),
         ):
-            await worker_mod._run_worker()
+            with pytest.raises(asyncio.CancelledError):
+                await worker_mod._run_worker()
         # One Worker for the whole time: the failed refresh did not restart it.
         assert worker_cls.call_count == 1
         assert client.await_count == 3
@@ -154,7 +156,8 @@ class TestRunWorker:
             patch.object(worker_mod, "get_temporal_client", AsyncMock()),
             patch.object(worker_mod, "Worker", worker_cls),
         ):
-            await worker_mod._run_worker()
+            with pytest.raises(asyncio.CancelledError):
+                await worker_mod._run_worker()
         assert worker_cls.call_args.kwargs["task_queue"] == "q:acme:sales"
 
     async def test_does_not_start_when_scheduling_disabled(self, monkeypatch):
