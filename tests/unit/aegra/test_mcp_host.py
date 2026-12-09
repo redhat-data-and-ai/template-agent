@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from mcp import types
@@ -1078,8 +1079,9 @@ class TestRouteWiring:
 
     @pytest.mark.asyncio
     async def test_mcp_oauth_callback_route(self):
-        from deep_agent.aegra import mcp_routes
         from fastapi.responses import HTMLResponse
+
+        from deep_agent.aegra import mcp_routes
 
         request = MagicMock()
         html = HTMLResponse("<html>ok</html>")
@@ -1326,10 +1328,7 @@ class TestResolveBearer:
 
 class TestMcpSession:
     @pytest.mark.asyncio
-    async def test_session_timeout_raises_and_logs(self, caplog):
-        """mcp_session logs an error on TimeoutError."""
-        import logging
-
+    async def test_session_timeout_returns_503(self):
         from deep_agent.aegra.mcp_host import mcp_session
 
         with (
@@ -1345,7 +1344,6 @@ class TestMcpSession:
             patch(
                 "deep_agent.aegra.mcp_host.MultiServerMCPClient",
             ) as mock_client_cls,
-            caplog.at_level(logging.ERROR),
         ):
 
             @asynccontextmanager
@@ -1359,16 +1357,51 @@ class TestMcpSession:
             client.session = _hanging_session
             mock_client_cls.return_value = client
 
-            with pytest.raises(TimeoutError):
+            with pytest.raises(HTTPException) as exc:
                 async with mcp_session("slow-mcp", user_id="u1", sso_token=None):
                     pass  # pragma: no cover
 
-        error_records = [
-            r
-            for r in caplog.records
-            if r.levelno == logging.ERROR and "timed out" in r.message
-        ]
-        assert len(error_records) == 1
+        assert exc.value.status_code == 503
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "expected"), [(429, 429), (502, 503)])
+    async def test_nested_upstream_error_preserves_retry_after(self, status, expected):
+        from deep_agent.aegra.mcp_host import mcp_session
+        from deep_agent.aegra.mcp_routes import _http_exception_response
+
+        request = httpx.Request("POST", "https://example.test/mcp")
+        response = httpx.Response(
+            status, request=request, headers={"Retry-After": "30"}
+        )
+
+        @asynccontextmanager
+        async def failing_session(_name):
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ExceptionGroup(
+                    "outer", [ExceptionGroup("inner", [exc])]
+                ) from None
+            yield  # pragma: no cover
+
+        with (
+            patch(
+                "deep_agent.aegra.mcp_host._get_server_configs",
+                return_value={"rate-limited": _server_cfg()},
+            ),
+            patch(
+                "deep_agent.aegra.mcp_host.MultiServerMCPClient",
+                return_value=MagicMock(session=failing_session),
+            ),
+            pytest.raises(HTTPException) as exc,
+        ):
+            async with mcp_session("rate-limited", user_id="u1", sso_token=None):
+                pytest.fail("Upstream initialization should fail")
+
+        reply = _http_exception_response(exc.value)
+        assert reply is not None
+        assert reply.status_code == expected
+        assert reply.headers["Retry-After"] == "30"
 
     @pytest.mark.asyncio
     async def test_session_generic_error_raises_and_logs(self, caplog):
@@ -1416,7 +1449,7 @@ class TestMcpSession:
 
 class TestListToolsAndFindTool:
     @pytest.mark.asyncio
-    async def test_list_tools(self):
+    async def test_list_tools_caches_per_credential_and_cursor(self):
         tool = types.Tool(
             name="show_chart",
             inputSchema={"type": "object"},
@@ -1432,7 +1465,7 @@ class TestListToolsAndFindTool:
             patch(
                 "deep_agent.aegra.mcp_host._resolve_connection_token",
                 new_callable=AsyncMock,
-                return_value=None,
+                side_effect=["token-a", "token-a", "token-a", "token-b"],
             ),
             patch(
                 "deep_agent.aegra.mcp_host.MultiServerMCPClient",
@@ -1448,9 +1481,16 @@ class TestListToolsAndFindTool:
                 user_id="u1",
                 sso_token=None,
             )
+            cached = await list_tools("charts", user_id="u1", sso_token=None)
+            assert cached == result
+            session.list_tools.assert_awaited_once_with(cursor=None)
+            await list_tools("charts", cursor="next", user_id="u1", sso_token=None)
+            await list_tools("charts", user_id="u1", sso_token=None)
 
         assert result["tools"][0]["name"] == "show_chart"
-        session.list_tools.assert_awaited_once_with(cursor=None)
+        assert [
+            call.kwargs["cursor"] for call in session.list_tools.await_args_list
+        ] == [None, "next", None]
 
     @pytest.mark.asyncio
     async def test_find_mcp_tool_paginates(self):

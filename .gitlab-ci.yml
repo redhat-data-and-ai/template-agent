@@ -1,0 +1,67 @@
+include:
+  - project: 'dataverse/ai/aifactory/sre/gitlab-ci-templates'
+    file:
+      - '/templates/variables.yml'
+      - '/templates/sonarqube.yml'
+    ref: $TEMPLATES_REF
+
+variables:
+  FF_USE_FASTZIP: "true"
+  CACHE_COMPRESSION_LEVEL: fastest
+
+default:
+  image: ${DEFAULT_CI_IMAGE}
+  tags:
+    - ${CI_RUNNER_TAGS}
+
+stages:
+  - test
+  - security
+
+test-unit:
+  stage: test
+  interruptible: true
+  variables:
+    GIT_DEPTH: 1
+    PYTEST_XDIST_AUTO_NUM_WORKERS: 4
+  cache:
+    key:
+      files:
+        - pyproject.toml
+      prefix: py
+    fallback_keys:
+      - py-${CI_DEFAULT_BRANCH}
+      - py-default
+    policy: pull-push
+    paths:
+      - .cache/uv/
+      - .cache/pip/
+  script:
+    - make install
+    - make test-cov
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - coverage.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web"'
+
+sonarqube:
+  extends: .sonarqube_analysis
+  interruptible: true
+  variables:
+    SONAR_USER_HOME: ${CI_PROJECT_DIR}/.sonar
+  before_script:
+    - export HOME=${CI_PROJECT_DIR}
+  cache:
+    key: sonar
+    fallback_keys:
+      - sonar-${CI_DEFAULT_BRANCH}
+    paths:
+      - .sonar/cache/
+  needs:
+    - job: test-unit
+      artifacts: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web"'

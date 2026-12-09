@@ -60,7 +60,9 @@ def _http_exception_response(exc: HTTPException) -> JSONResponse | None:
     handler or the client sees 500 instead of 401/403.
     """
     if isinstance(exc.detail, dict):
-        return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code, content=exc.detail, headers=exc.headers
+        )
     return None
 
 

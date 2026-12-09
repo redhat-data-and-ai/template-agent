@@ -91,7 +91,7 @@ test-cov: ## Run unit tests with coverage report
 		exit 1; \
 	fi
 	@echo "Running unit tests with coverage..."
-	.venv/bin/python -m pytest tests/unit --cov=deep_agent --cov-report=xml --cov-report=html --cov-report=term-missing
+	.venv/bin/python -m pytest tests/unit -n auto --cov=deep_agent --cov-report=xml --cov-report=html --cov-report=term-missing
 
 test-all:
 	@if [ ! -d ".venv" ]; then \
