@@ -172,6 +172,7 @@ def send_workflow_notification(
                 "notification_partially_refused",
                 workflow_name=workflow_name,
             )
+            return False
 
         logger.info(
             "notification_sent",
