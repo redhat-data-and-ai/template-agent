@@ -36,6 +36,8 @@ class AgentNamespace:
                 raise ValueError(f"The {label} must not contain '{ID_SEPARATOR}'")
             if "/" in value or "\\" in value:
                 raise ValueError(f"The {label} must not contain path separators")
+            if "#" in value or "?" in value:
+                raise ValueError(f"The {label} must not contain URL delimiters")
             if value in (".", ".."):
                 raise ValueError(f"The {label} must not be '{value}'")
         if org == NO_ORG_DIR:

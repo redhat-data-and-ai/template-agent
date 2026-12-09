@@ -461,9 +461,7 @@ async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _delete_wf(sid)
     if result.get("status") == "error":
-        logger.warning(
-            "workflow_delete_failed", schedule_id=sid, error=result.get("message")
-        )
+        logger.warning("workflow_delete_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to delete workflow")
     return result
 
@@ -474,9 +472,7 @@ async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]
     _, sid = await _require_manager(request, workflow_id)
     result = await _trigger_wf(sid)
     if result.get("status") == "error":
-        logger.warning(
-            "workflow_trigger_failed", schedule_id=sid, error=result.get("message")
-        )
+        logger.warning("workflow_trigger_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to trigger workflow")
     return result
 
@@ -487,9 +483,7 @@ async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _pause_wf(sid)
     if result.get("status") == "error":
-        logger.warning(
-            "workflow_pause_failed", schedule_id=sid, error=result.get("message")
-        )
+        logger.warning("workflow_pause_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to pause workflow")
     return result
 
@@ -500,9 +494,7 @@ async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     _, sid = await _require_manager(request, workflow_id)
     result = await _resume_wf(sid)
     if result.get("status") == "error":
-        logger.warning(
-            "workflow_resume_failed", schedule_id=sid, error=result.get("message")
-        )
+        logger.warning("workflow_resume_failed", error=result.get("message"))
         raise HTTPException(status_code=503, detail="Failed to resume workflow")
     return result
 
