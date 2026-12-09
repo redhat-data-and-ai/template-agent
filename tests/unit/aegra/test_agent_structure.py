@@ -109,6 +109,7 @@ def test_subagent_catalog_returns_names_and_descriptions_only(monkeypatch) -> No
         },
         "notes": {
             "name": "notes",
+            "description": None,
         },
     }
     monkeypatch.setattr(

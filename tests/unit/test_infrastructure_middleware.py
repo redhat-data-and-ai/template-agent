@@ -449,6 +449,14 @@ class TestRequestedSubagentNames:
     def test_rejects_a_missing_name(self):
         assert requested_subagent_names({"configurable": {}}, {"analyst": {}}) == []
 
+    def test_rejects_a_config_that_is_not_a_map(self):
+        assert requested_subagent_names("nope", {"analyst": {}}) == []
+        assert requested_subagent_names({"configurable": "nope"}, {"analyst": {}}) == []
+        assert requested_subagent_names(
+            {"configurable": {"requested_subagents": [1, "!!!", "analyst"]}},
+            {"analyst": {}},
+        ) == ["analyst"]
+
 
 class TestRequestedSubagentMiddleware:
     """The orchestrator prompt for this turn names the subagents to delegate to."""
@@ -505,6 +513,35 @@ class TestRequestedSubagentMiddleware:
         ):
             assert mw._inject_requested_subagent(request) is request
         request.override.assert_not_called()
+
+    def test_leaves_the_prompt_alone_when_the_run_config_cannot_be_read(self):
+        mw = build_requested_subagent_middleware()
+        if mw is None:
+            pytest.skip("AgentMiddleware not available")
+        request = MagicMock()
+        with patch("langgraph.config.get_config", side_effect=RuntimeError("no run")):
+            assert mw._inject_requested_subagent(request) is request
+
+    def test_wrap_model_call_uses_the_injected_request(self):
+        mw = build_requested_subagent_middleware()
+        if mw is None:
+            pytest.skip("AgentMiddleware not available")
+        request = MagicMock()
+        handler = MagicMock(return_value="ok")
+        with patch.object(mw, "_inject_requested_subagent", return_value=request):
+            assert mw.wrap_model_call(request, handler) == "ok"
+        handler.assert_called_once_with(request)
+
+    @pytest.mark.asyncio
+    async def test_awrap_model_call_uses_the_injected_request(self):
+        mw = build_requested_subagent_middleware()
+        if mw is None:
+            pytest.skip("AgentMiddleware not available")
+        request = MagicMock()
+        handler = AsyncMock(return_value="ok")
+        with patch.object(mw, "_inject_requested_subagent", return_value=request):
+            assert await mw.awrap_model_call(request, handler) == "ok"
+        handler.assert_called_once_with(request)
 
 
 class TestUserIdentityMiddleware:
