@@ -1,8 +1,8 @@
 """Tests for HeadlessRunner against a fake loopback client."""
 
+import asyncio
 from typing import Any
 
-import asyncio
 import pytest
 
 from deep_agent.headless.client import LoopbackError

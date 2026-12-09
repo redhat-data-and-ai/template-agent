@@ -318,7 +318,9 @@ async def create_workflow(
                 logger.error("workflow_quota_rollback_failed", schedule_id=sid)
                 pause_result = await _pause_wf(sid)
                 if pause_result.get("status") == "error":
-                    logger.error("workflow_quota_pause_fallback_failed", schedule_id=sid)
+                    logger.error(
+                        "workflow_quota_pause_fallback_failed", schedule_id=sid
+                    )
             raise HTTPException(
                 status_code=429,
                 detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",

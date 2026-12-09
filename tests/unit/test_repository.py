@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from deep_agent.src.personalization.models import ConsentRecord, Rule
 from deep_agent.src.personalization.repository import PersonalizationRepository
 
 

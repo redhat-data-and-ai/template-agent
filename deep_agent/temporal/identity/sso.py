@@ -139,4 +139,6 @@ class SSOClient:
         try:
             return TokenBundle.from_sso_response(data, DEFAULT_TOKEN_TTL_SECONDS)
         except (TypeError, ValueError, KeyError) as exc:
-            raise SSOUnavailable(f"SSO response malformed: {type(exc).__name__}") from None
+            raise SSOUnavailable(
+                f"SSO response malformed: {type(exc).__name__}"
+            ) from None

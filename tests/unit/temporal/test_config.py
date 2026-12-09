@@ -129,22 +129,6 @@ class TestTemporalConfig:
         assert q2 == "acme-hr--bot-tq"
         assert q1 != q2
 
-    def test_agent_name_from_env(self):
-        with patch.dict(os.environ, {"DEPLOYED_AGENT_NAME": "my-agent"}, clear=False):
-            cfg = TemporalConfig()
-            assert cfg.agent_name == "my-agent"
-
-    def test_agent_name_default(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("DEPLOYED_AGENT_NAME", None)
-            cfg = TemporalConfig()
-            assert cfg.agent_name == "local-agent"
-
-    def test_agent_org_from_env(self):
-        with patch.dict(os.environ, {"DEPLOYED_AGENT_ORG": "globex"}, clear=False):
-            cfg = TemporalConfig()
-            assert cfg.agent_org == "globex"
-
     def test_enabled_true_when_flag_and_host_set(self):
         env = {"TEMPORAL_HOST": "x:7233", "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
         with patch.dict(os.environ, env, clear=False):

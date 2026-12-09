@@ -8,9 +8,9 @@ pytest.importorskip("presidio_analyzer")
 
 pytestmark = pytest.mark.slow
 
-from deep_agent.src.pii.config import ActionType, PIIRule
-from deep_agent.src.pii.detector import PIIMatch
-from deep_agent.src.pii.presidio_detector import _RULE_TO_ENTITY, PresidioDetector
+from deep_agent.src.pii.config import ActionType, PIIRule  # noqa: E402
+from deep_agent.src.pii.detector import PIIMatch  # noqa: E402
+from deep_agent.src.pii.presidio_detector import _RULE_TO_ENTITY, PresidioDetector  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
