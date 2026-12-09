@@ -201,6 +201,8 @@ class CredentialBroker:
             return None
         try:
             return await self._sso.refresh(cached.refresh_token)
+        except SSOUnavailable:
+            raise
         except SALoginFailed:
             return None  # refresh token rejected → fall through to a fresh login
 

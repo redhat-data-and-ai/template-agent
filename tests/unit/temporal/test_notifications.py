@@ -202,6 +202,7 @@ class TestSendNotification:
     def test_smtp_auth_when_credentials_set(self, monkeypatch):
         monkeypatch.setenv("SMTP_USER", "smtpuser")
         monkeypatch.setenv("SMTP_PASSWORD", "smtppass")
+        monkeypatch.setenv("SMTP_USE_TLS", "true")
 
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
@@ -216,6 +217,16 @@ class TestSendNotification:
             )
 
         mock_smtp.login.assert_called_once_with("smtpuser", "smtppass")
+
+    def test_smtp_login_refused_without_tls(self, monkeypatch):
+        monkeypatch.setenv("SMTP_USER", "smtpuser")
+        monkeypatch.setenv("SMTP_PASSWORD", "smtppass")
+        monkeypatch.setenv("SMTP_USE_TLS", "false")
+
+        result = send_workflow_notification(
+            workflow_name="test-wf", status="completed", smtp_to="user@test.com"
+        )
+        assert result is False
 
     def test_invalid_port_returns_false(self, monkeypatch):
         monkeypatch.setenv("SMTP_PORT", "not-a-number")

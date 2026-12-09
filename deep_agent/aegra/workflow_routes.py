@@ -126,7 +126,7 @@ async def _require_manager(request: Request, workflow_id: str) -> tuple[Owner, s
 
 def _validate_name(name: str) -> None:
     """Reject workflow names that are not safe identifiers."""
-    if not _SAFE_NAME_RE.match(name):
+    if not _SAFE_NAME_RE.fullmatch(name):
         raise HTTPException(
             status_code=400,
             detail="Workflow name must contain only alphanumeric characters, hyphens, and underscores.",
@@ -316,7 +316,9 @@ async def create_workflow(
             rollback = await _delete_wf(sid)
             if rollback.get("status") == "error":
                 logger.error("workflow_quota_rollback_failed", schedule_id=sid)
-                await _pause_wf(sid)
+                pause_result = await _pause_wf(sid)
+                if pause_result.get("status") == "error":
+                    logger.error("workflow_quota_pause_fallback_failed", schedule_id=sid)
             raise HTTPException(
                 status_code=429,
                 detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
@@ -515,16 +517,19 @@ async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSumma
     except Exception:
         raise HTTPException(status_code=503, detail="Temporal unavailable")
     runs: list[WorkflowRunSummary] = []
-    async for wf in client.list_workflows(
-        query=f'TemporalScheduledById = "{safe_sid}"',
-    ):
-        runs.append(
-            WorkflowRunSummary(
-                run_id=wf.run_id or wf.id,
-                workflow_id=workflow_id,
-                status=str(wf.status),
-                start_time=str(wf.start_time),
-                close_time=(str(wf.close_time) if wf.close_time else None),
+    try:
+        async for wf in client.list_workflows(
+            query=f'TemporalScheduledById = "{safe_sid}"',
+        ):
+            runs.append(
+                WorkflowRunSummary(
+                    run_id=wf.run_id or wf.id,
+                    workflow_id=workflow_id,
+                    status=str(wf.status),
+                    start_time=str(wf.start_time),
+                    close_time=(str(wf.close_time) if wf.close_time else None),
+                )
             )
-        )
+    except Exception:
+        raise HTTPException(status_code=503, detail="Failed to fetch run history")
     return runs

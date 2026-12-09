@@ -52,7 +52,7 @@ class ServiceAccountVerifier:
             raise SchedulingDisabled(_NOT_CONFIGURED_MESSAGE)
         if verdict is ServiceAccountCheck.UNAVAILABLE:
             passed = self._token_says_service_account(sa_claims)
-            logger.warning("sa_check_token_fallback", uid=uid, service_account=passed)
+            logger.warning("sa_check_token_fallback", service_account=passed)
             if passed:
                 return
         raise PersonalAccountRejected()

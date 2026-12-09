@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ApproveMode = Literal["all", "allowlist", "none"]
 
@@ -27,6 +27,12 @@ class ApprovePolicy(BaseModel):
 
     mode: ApproveMode = "all"
     tools: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _tools_require_allowlist(self) -> ApprovePolicy:
+        if self.tools and self.mode != "allowlist":
+            self.mode = "allowlist"
+        return self
 
     def allows(self, tool_name: str) -> bool:
         """Return True when ``tool_name`` may be auto-approved."""

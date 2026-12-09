@@ -46,7 +46,7 @@ class CredentialCipher:
                 continue
             try:
                 plaintext = fernet.decrypt(ciphertext.encode()).decode()
-            except InvalidToken:
+            except (InvalidToken, UnicodeDecodeError):
                 continue
             try:
                 credentials = SACredentials.from_json(plaintext)

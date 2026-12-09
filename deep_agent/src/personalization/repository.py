@@ -84,14 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_user_consents_user_id_created_at
 """
 
 MIGRATE_CONSENT_SCOPE = """
-DO $$ BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'user_consents' AND column_name = 'scope'
-    ) THEN
-        ALTER TABLE user_consents ADD COLUMN scope TEXT NOT NULL DEFAULT 'general';
-    END IF;
-END $$;
+ALTER TABLE user_consents ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'general';
 """
 
 CREATE_CONSENT_SCOPE_IDX = """

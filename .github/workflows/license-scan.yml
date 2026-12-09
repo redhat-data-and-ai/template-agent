@@ -9,7 +9,7 @@ on:
       - 'requirements*.txt'
       - 'Containerfile'
   pull_request:
-    branches: [main, deep-agent, temporal-dev]
+    branches: [main, deep-agent]
     paths:
       - 'pyproject.toml'
       - 'uv.lock'

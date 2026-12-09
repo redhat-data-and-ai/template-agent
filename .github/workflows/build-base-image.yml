@@ -8,7 +8,7 @@ on:
       - main
       - deep-agent
   pull_request:
-    branches: [ main, deep-agent, temporal-dev ]
+    branches: [ main, deep-agent ]
     paths-ignore:
       - '**.md'
       - 'docs/**'

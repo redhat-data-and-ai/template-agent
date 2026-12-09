@@ -1232,6 +1232,8 @@ class TestSSOClient:
     async def test_discovery_retried_after_failure(self):
         import httpx
 
+        from deep_agent.temporal.identity.errors import SSOUnavailable
+
         state = {"discovery_up": False, "posted": []}
 
         def handler(request):
@@ -1248,12 +1250,12 @@ class TestSSOClient:
             handler, issuer="https://idp.example.com", token_url=""
         )
         with patcher:
-            await sso.login(CREDS)  # discovery down → fallback, not cached
+            with pytest.raises(SSOUnavailable):
+                await sso.login(CREDS)  # discovery down → SSOUnavailable
             state["discovery_up"] = True
             await sso.login(CREDS)
             await sso.login(CREDS)
         assert state["posted"] == [
-            "https://idp.example.com/protocol/openid-connect/token",
             "https://idp.example.com/token",
             "https://idp.example.com/token",
         ]

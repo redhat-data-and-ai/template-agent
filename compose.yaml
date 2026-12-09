@@ -196,7 +196,7 @@ services:
       # the container IP itself, so it is not set here.
       - BIND_ON_IP=0.0.0.0
     ports:
-      - "7233:7233"     # gRPC frontend
+      - "127.0.0.1:7233:7233"     # gRPC frontend
     depends_on:
       pgvector:
         condition: service_healthy
@@ -220,7 +220,7 @@ services:
       - TEMPORAL_ADDRESS=temporal:7233
       - TEMPORAL_CORS_ORIGINS=http://localhost:8233
     ports:
-      - "8233:8080"     # Web UI
+      - "127.0.0.1:8233:8080"     # Web UI
     depends_on:
       temporal:
         condition: service_healthy

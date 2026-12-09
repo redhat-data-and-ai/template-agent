@@ -106,7 +106,7 @@ async def _ensure_consent(user_id: str, consent_accepted: bool) -> None:
             return
         if consent_accepted:
             await repo.store_consent(user_id, "approved")
-            logger.info("headless_consent_recorded", user_id=user_id[:8])
+            logger.info("headless_consent_recorded")
             return
     except Exception as exc:
         logger.error("headless_consent_check_failed", exc_info=True)

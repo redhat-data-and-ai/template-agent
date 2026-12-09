@@ -97,6 +97,12 @@ class SSOClient:
                 resp = await client.get(f"{self._issuer}{SSO_DISCOVERY_PATH}")
                 resp.raise_for_status()
                 endpoint = str(resp.json().get("token_endpoint", ""))
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if code >= 500:
+                raise SSOUnavailable(f"SSO discovery failed: HTTP {code}") from None
+            logger.warning("sso_discovery_failed", reason=f"HTTP {code}")
+            return ""
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             logger.warning("sso_discovery_failed", reason=type(exc).__name__)
             return ""
@@ -130,4 +136,7 @@ class SSOClient:
             raise SSOUnavailable(f"SSO grant failed: {type(exc).__name__}") from None
         if "access_token" not in data:
             raise SALoginFailed("SSO response missing access_token")
-        return TokenBundle.from_sso_response(data, DEFAULT_TOKEN_TTL_SECONDS)
+        try:
+            return TokenBundle.from_sso_response(data, DEFAULT_TOKEN_TTL_SECONDS)
+        except (TypeError, ValueError, KeyError) as exc:
+            raise SSOUnavailable(f"SSO response malformed: {type(exc).__name__}") from None

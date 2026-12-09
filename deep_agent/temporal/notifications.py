@@ -91,7 +91,9 @@ def send_workflow_notification(
         )
         return False
 
-    recipient_list = [r.strip() for r in recipients.split(",") if r.strip()]
+    recipient_list = [
+        r.strip() for r in recipients.split(",") if r.strip() and "@" in r.strip()
+    ]
     if not recipient_list:
         return False
 
@@ -164,6 +166,9 @@ def send_workflow_notification(
             if use_tls and port != 465:
                 smtp.starttls(context=tls_ctx)
             if user and password:
+                if not use_tls:
+                    logger.warning("notification_login_without_tls")
+                    return False
                 smtp.login(user, password)
             refused = smtp.sendmail(sender, recipient_list, msg.as_string())
 

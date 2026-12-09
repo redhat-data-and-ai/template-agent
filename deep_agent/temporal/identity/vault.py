@@ -234,8 +234,12 @@ class LocalVault(SecretStore):
         path.parent.mkdir(mode=VAULT_DIR_MODE, parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, VAULT_FILE_MODE)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(record.to_dict(), fh)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(record.to_dict(), fh)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         return tmp
 
     @contextmanager

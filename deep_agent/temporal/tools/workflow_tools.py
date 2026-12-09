@@ -279,7 +279,7 @@ async def create_workflow(
                 ),
             ),
         )
-        logger.info("workflow_created", name=name, cron=cron, created_by=created_by)
+        logger.info("workflow_created", name=name, cron=cron)
         return {
             "status": "success",
             "id": schedule_id,
@@ -480,7 +480,18 @@ async def update_workflow(
                 action.task_queue = agent_task_queue()
 
             if cron is not None:
-                schedule.spec = ScheduleSpec(cron_expressions=[cron])
+                existing_tz = (
+                    schedule.spec.cron_expressions[0].split("#")[0].strip()
+                    if schedule.spec and schedule.spec.cron_expressions
+                    else None
+                )
+                tz_name = None
+                if schedule.spec and hasattr(schedule.spec, "time_zone_name"):
+                    tz_name = schedule.spec.time_zone_name
+                schedule.spec = ScheduleSpec(
+                    cron_expressions=[cron],
+                    time_zone_name=tz_name,
+                )
                 if schedule.state:
                     existing = _parse_note(schedule.state.note or "")
                     owner = existing.get("created_by", "")

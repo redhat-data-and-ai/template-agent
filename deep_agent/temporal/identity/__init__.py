@@ -57,7 +57,7 @@ class IdentityContainer:
         """
         try:
             return IdentitySettings.load()
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             raise SchedulingDisabled(f"Scheduled runs are disabled: {exc}") from None
 
     @cached_property

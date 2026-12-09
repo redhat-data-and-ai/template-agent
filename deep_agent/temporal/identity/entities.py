@@ -34,6 +34,10 @@ class AgentNamespace:
         for label, value in (("agent name", agent), ("org", org)):
             if ID_SEPARATOR in value:
                 raise ValueError(f"The {label} must not contain '{ID_SEPARATOR}'")
+            if "/" in value or "\\" in value:
+                raise ValueError(f"The {label} must not contain path separators")
+        if org == NO_ORG_DIR:
+            raise ValueError(f"The org must not be the reserved value '{NO_ORG_DIR}'")
         object.__setattr__(self, "agent", agent)
         object.__setattr__(self, "org", org)
 
@@ -148,7 +152,10 @@ class ServiceAccountRecord:
     @classmethod
     def from_dict(cls, sa_name: str, data: dict[str, Any]) -> ServiceAccountRecord:
         """Deserialize from storage."""
-        return cls(sa_name=sa_name, ciphertext=data["ciphertext"])
+        ct = data["ciphertext"]
+        if not isinstance(ct, str):
+            raise ValueError("ciphertext must be a string")
+        return cls(sa_name=sa_name, ciphertext=ct)
 
 
 @dataclass(frozen=True)
