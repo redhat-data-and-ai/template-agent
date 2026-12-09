@@ -14,7 +14,7 @@ from deep_agent.aegra.redis import cache_get, cache_set
 from deep_agent.utils.pylogger import get_python_logger
 
 _TTL_SECONDS = 600
-_RETIRED = "retired"
+_RETIRED_PREFIX = "retired:"
 logger = get_python_logger()
 
 
@@ -22,6 +22,7 @@ logger = get_python_logger()
 class _LocalResponse:
     pair: tuple[str, str] | None
     mirrored: bool = False
+    retired_fingerprint: str | None = None
 
 
 _local: TTLCache[str, _LocalResponse] = TTLCache(maxsize=1024, ttl=_TTL_SECONDS)
@@ -36,19 +37,33 @@ def session_key(subject: str, original_refresh: str) -> str:
 async def load(key: str, *, shared: bool) -> tuple[str, str] | None:
     """Read a recovery response without treating its access token as verified."""
     local = _local.get(key)
-    if local is not None and (not shared or not local.mirrored):
+    if local is not None and (
+        not shared or (local.pair is not None and not local.mirrored)
+    ):
         return local.pair
     if shared:
         encrypted = await asyncio.to_thread(cache_get, key)
-        if encrypted == _RETIRED:
-            _local[key] = _LocalResponse(None, mirrored=True)
-            return None
         if encrypted:
-            pair = _decrypt_pair(encrypted)
-            if pair is not None:
-                _local[key] = _LocalResponse(pair, mirrored=True)
-            return pair
+            return _read_mirror(key, encrypted, local)
     return local.pair if local is not None else None
+
+
+def _read_mirror(
+    key: str, encrypted: str, local: _LocalResponse | None
+) -> tuple[str, str] | None:
+    if encrypted.startswith(_RETIRED_PREFIX):
+        fingerprint = encrypted.removeprefix(_RETIRED_PREFIX)
+        _local[key] = _LocalResponse(None, retired_fingerprint=fingerprint)
+        return None
+    pair = _decrypt_pair(encrypted)
+    if pair is None or (local and local.retired_fingerprint == _fingerprint(pair)):
+        return None
+    _local[key] = _LocalResponse(pair, mirrored=True)
+    return pair
+
+
+def _fingerprint(pair: tuple[str, str]) -> str:
+    return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
 
 
 def _decrypt_pair(encrypted: str) -> tuple[str, str] | None:
@@ -78,11 +93,12 @@ async def save(key: str, pair: tuple[str, str], *, shared: bool) -> None:
                 _local[key] = _LocalResponse(pair, mirrored=True)
 
 
-async def discard(key: str, *, shared: bool) -> None:
+async def discard(key: str, pair: tuple[str, str], *, shared: bool) -> None:
     """Remove a response after it is adopted or definitively rejected."""
-    _local[key] = _LocalResponse(None)
+    fingerprint = _fingerprint(pair)
+    _local[key] = _LocalResponse(None, retired_fingerprint=fingerprint)
     if shared:
-        # A marker tells other workers to drop their fallback copies too.
-        mirrored: bool = await asyncio.to_thread(cache_set, key, _RETIRED, _TTL_SECONDS)
-        if mirrored:
-            _local[key] = _LocalResponse(None, mirrored=True)
+        # A marker tells other workers to drop this pair's fallback copies.
+        await asyncio.to_thread(
+            cache_set, key, f"{_RETIRED_PREFIX}{fingerprint}", _TTL_SECONDS
+        )

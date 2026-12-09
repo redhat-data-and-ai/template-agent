@@ -1,5 +1,6 @@
 """Tests for loopback token sources and the loopback HTTP client."""
 
+import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -242,9 +243,10 @@ class TestTokens:
         pending = _token(-10, sub="alice")
         fresh = _token(3600, sub="alice")
         key = refresh_store.session_key("alice", "rt1")
-        await refresh_store.save(key, (pending, "rt2"), shared=True)
+        pair = (pending, "rt2")
+        await refresh_store.save(key, pair, shared=True)
         with patch.object(refresh_store, "cache_set", return_value=False):
-            await refresh_store.discard(key, shared=True)
+            await refresh_store.discard(key, pair, shared=True)
         refresh_store._local.clear()
         _user_token_cache["alice"] = (fresh, "rt3")
 
@@ -266,8 +268,20 @@ class TestTokens:
 
         with patch.object(refresh_store, "cache_get", return_value=None):
             assert await refresh_store.load(key, shared=True) == pair
-            await refresh_store.discard(key, shared=True)
+            await refresh_store.discard(key, pair, shared=True)
             assert await refresh_store.load(key, shared=True) is None
+
+    async def test_newer_redis_pair_supersedes_failed_local_retirement(self, sso_lock):
+        key = refresh_store.session_key("alice", "rt1")
+        old = (_token(10, sub="alice"), "rt2")
+        new = (_token(3600, sub="alice"), "rt3")
+        await refresh_store.save(key, old, shared=True)
+        with patch.object(refresh_store, "cache_set", return_value=False):
+            await refresh_store.discard(key, old, shared=True)
+        assert await refresh_store.load(key, shared=True) is None
+
+        sso_lock.redis[key] = refresh_store.encrypt_secret(json.dumps(new))
+        assert await refresh_store.load(key, shared=True) == new
 
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)

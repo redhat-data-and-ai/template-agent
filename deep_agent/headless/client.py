@@ -208,7 +208,7 @@ class CallerToken:
         self._pending_refresh = True
         access, refresh = pending
         expires_at = await self._verified_refresh_expiry(
-            access, subject, key, shared=shared
+            pending, subject, key, shared=shared
         )
         if expires_at <= time.time():
             # Recover with the rotated refresh token if key lookup was down
@@ -219,12 +219,12 @@ class CallerToken:
             await refresh_store.save(key, renewed, shared=shared)
             access, refresh = renewed
             expires_at = await self._verified_refresh_expiry(
-                access, subject, key, shared=shared
+                renewed, subject, key, shared=shared
             )
             if expires_at <= time.time():
                 raise LoopbackError(503, "renewed access token has expired")
 
-        await refresh_store.discard(key, shared=shared)
+        await refresh_store.discard(key, (access, refresh), shared=shared)
         self._pending_refresh = False
         _user_token_cache[subject] = (access, refresh)
         self._access, self._refresh = access, refresh
@@ -233,17 +233,17 @@ class CallerToken:
         return True
 
     async def _verified_refresh_expiry(
-        self, access: str, subject: str, key: str, *, shared: bool
+        self, pair: tuple[str, str], subject: str, key: str, *, shared: bool
     ) -> int:
-        claims = await self._claims(access, verify_expiry=False)
+        claims = await self._claims(pair[0], verify_expiry=False)
         if claims.get("sub") != subject:
-            await refresh_store.discard(key, shared=shared)
+            await refresh_store.discard(key, pair, shared=shared)
             logger.warning("headless_caller_token_subject_mismatch")
             raise LoopbackError(401, "refreshed token belongs to a different user")
         try:
             return int(claims["exp"])
         except (KeyError, TypeError, ValueError, OverflowError):
-            await refresh_store.discard(key, shared=shared)
+            await refresh_store.discard(key, pair, shared=shared)
             raise LoopbackError(401, "refreshed token has an invalid expiry") from None
 
     @staticmethod
