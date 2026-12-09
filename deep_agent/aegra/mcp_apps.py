@@ -253,6 +253,41 @@ def extract_mcp_app_from_message(msg: Any) -> dict[str, Any] | None:
     return None
 
 
+def _captured_result_for_error(exc: Exception) -> dict[str, Any] | None:
+    """Return the captured MCP result, synthesising one for ToolException."""
+    from langchain_core.tools import ToolException
+
+    captured = take_captured_call_tool_result()
+    if captured is None:
+        if not isinstance(exc, ToolException):
+            return None
+        captured = {
+            "content": [{"type": "text", "text": str(exc)}],
+            "isError": True,
+        }
+    return captured
+
+
+def _error_fallback_text(captured: dict[str, Any], exc: Exception) -> str:
+    """Build the model-facing text stub for a failed UI-bound tool call."""
+    from langchain_core.tools import ToolException
+
+    text_parts: list[str] = []
+    for block in captured.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+    if text_parts:
+        return "\n".join(text_parts)
+    if isinstance(exc, ToolException):
+        return str(exc)
+    return (
+        "Tool returned content the model path cannot convert "
+        f"({type(exc).__name__}); see the interactive UI."
+    )
+
+
 def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
     """Wrap a tool coroutine so UI-bound results carry ``artifact.mcp_app``."""
     descriptor = build_mcp_app_descriptor(tool)
@@ -264,8 +299,6 @@ def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
         return tool
 
     async def wrapped_coroutine(**kwargs: Any) -> Any:
-        from langchain_core.tools import ToolException
-
         try:
             result = await coroutine(**kwargs)
         except Exception as exc:
@@ -273,29 +306,10 @@ def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
             # NotImplementedError (etc.): adapters fail converting AudioContent /
             # other blocks to LangChain — interceptor already captured the raw MCP
             # result; keep the App mountable with a text stub for the model.
-            captured = take_captured_call_tool_result()
+            captured = _captured_result_for_error(exc)
             if captured is None:
-                if not isinstance(exc, ToolException):
-                    raise
-                captured = {
-                    "content": [{"type": "text", "text": str(exc)}],
-                    "isError": True,
-                }
-            text_parts: list[str] = []
-            for block in captured.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text")
-                    if isinstance(text, str) and text:
-                        text_parts.append(text)
-            if text_parts:
-                fallback = "\n".join(text_parts)
-            elif isinstance(exc, ToolException):
-                fallback = str(exc)
-            else:
-                fallback = (
-                    "Tool returned content the model path cannot convert "
-                    f"({type(exc).__name__}); see the interactive UI."
-                )
+                raise
+            fallback = _error_fallback_text(captured, exc)
             return attach_mcp_app_to_tool_result(
                 ([{"type": "text", "text": fallback}], None),
                 {**descriptor, "arguments": kwargs},

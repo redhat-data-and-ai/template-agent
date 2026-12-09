@@ -68,6 +68,88 @@ def _build_merged_config(config: Any) -> tuple[dict, dict]:
     return merged, safety_ctx
 
 
+def _apply_tool_block_override(result: Any, safety_ctx: dict) -> Any:
+    """Replace the last AIMessage with the tool refusal if any tool was blocked."""
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    msgs = list(result.get("messages", []) if isinstance(result, dict) else [])
+    tool_blocked = safety_ctx["blocked"] or any(
+        isinstance(m, ToolMessage) and _TOOL_SAFETY_REFUSAL in str(m.content)
+        for m in msgs
+    )
+    if not tool_blocked:
+        return result
+    for i in range(len(msgs) - 1, -1, -1):
+        if isinstance(msgs[i], AIMessage):
+            msgs[i] = AIMessage(content=_TOOL_SAFETY_REFUSAL)
+            break
+    return {
+        **(result if isinstance(result, dict) else {}),
+        "messages": msgs,
+    }
+
+
+class _EventStreamState:
+    """Mutable bookkeeping for one ``astream_events`` pass."""
+
+    def __init__(self) -> None:
+        """Start with no buffered chunks, no block, no in-flight tools."""
+        # Buffer AI output chunks so we can replace them with the refusal if blocked.
+        # Non-AI events (tool calls, tool results, metadata) stream through immediately.
+        self.ai_chunks: list[Any] = []
+        self.tool_blocked_via_sentinel = False
+        self.active_tool_calls = 0  # tracks in-flight tools at this graph level
+
+
+_EVENT_YIELD = "yield"
+_EVENT_BUFFER = "buffer"
+_EVENT_YIELD_THEN_STOP = "yield_then_stop"
+
+
+def _route_stream_event(state: _EventStreamState, event: Any, outermost: bool) -> str:
+    """Update *state* for *event* and say whether to yield, buffer, or stop."""
+    event_type = event.get("event", "")
+    if not outermost:
+        return _EVENT_YIELD
+
+    if event_type == "on_tool_start":
+        state.active_tool_calls += 1
+
+    if event_type == "on_tool_end":
+        state.active_tool_calls = max(0, state.active_tool_calls - 1)
+        output = event.get("data", {}).get("output", "")
+        if _TOOL_SAFETY_REFUSAL in str(output):
+            state.tool_blocked_via_sentinel = True
+        # Break only when every tool in this batch has finished AND one was
+        # blocked. Other parallel tools run to completion first; the break
+        # fires between the last on_tool_end and the orchestrator's next LLM
+        # call, so no retry is ever dispatched.
+        if state.tool_blocked_via_sentinel and state.active_tool_calls == 0:
+            return _EVENT_YIELD_THEN_STOP
+        return _EVENT_YIELD
+
+    if event_type == "on_chat_model_stream":
+        return _EVENT_BUFFER
+    return _EVENT_YIELD
+
+
+def _final_stream_events(
+    state: _EventStreamState, safety_ctx: dict, outermost: bool
+) -> Any:
+    """Yield either the consistent refusal or the buffered LLM chunks."""
+    if outermost and (safety_ctx["blocked"] or state.tool_blocked_via_sentinel):
+        from langchain_core.messages import AIMessage
+
+        yield {
+            "event": "on_chat_model_stream",
+            "name": "guardian_refusal",
+            "data": {"chunk": AIMessage(content=_TOOL_SAFETY_REFUSAL)},
+        }
+    else:
+        # Pass buffered AI chunks through unchanged.
+        yield from state.ai_chunks
+
+
 class SafetyAwareRunnable:
     """Proxy over any async runnable that converts ContentSafetyError to a refusal message.
 
@@ -123,23 +205,7 @@ class SafetyAwareRunnable:
             # (e.g. analyst subagent, outermost=False) also override their final AIMessage.
             # This puts _TOOL_SAFETY_REFUSAL into the task tool's return value, which the
             # orchestrator's on_tool_end sentinel check can then detect.
-            from langchain_core.messages import AIMessage, ToolMessage
-
-            msgs = list(result.get("messages", []) if isinstance(result, dict) else [])
-            tool_blocked = safety_ctx["blocked"] or any(
-                isinstance(m, ToolMessage) and _TOOL_SAFETY_REFUSAL in str(m.content)
-                for m in msgs
-            )
-            if tool_blocked:
-                for i in range(len(msgs) - 1, -1, -1):
-                    if isinstance(msgs[i], AIMessage):
-                        msgs[i] = AIMessage(content=_TOOL_SAFETY_REFUSAL)
-                        break
-                result = {
-                    **(result if isinstance(result, dict) else {}),
-                    "messages": msgs,
-                }
-            return result
+            return _apply_tool_block_override(result, safety_ctx)
         except Exception as exc:
             if not self._outermost:
                 raise
@@ -174,51 +240,21 @@ class SafetyAwareRunnable:
         )
         try:
             merged_config, safety_ctx = _build_merged_config(config)
-            # Buffer AI output chunks so we can replace them with the refusal if blocked.
-            # Non-AI events (tool calls, tool results, metadata) stream through immediately.
-            ai_chunks: list[Any] = []
-            tool_blocked_via_sentinel = False
-            active_tool_calls = 0  # tracks in-flight tools at this graph level
+            state = _EventStreamState()
             async for event in self._runnable.astream_events(
                 input, merged_config, **kwargs
             ):
-                event_type = event.get("event", "")
-
-                if self._outermost and event_type == "on_tool_start":
-                    active_tool_calls += 1
-
-                if self._outermost and event_type == "on_tool_end":
-                    active_tool_calls = max(0, active_tool_calls - 1)
-                    output = event.get("data", {}).get("output", "")
-                    if _TOOL_SAFETY_REFUSAL in str(output):
-                        tool_blocked_via_sentinel = True
-                    yield event
-                    # Break only when every tool in this batch has finished AND one was
-                    # blocked. Other parallel tools run to completion first; the break
-                    # fires between the last on_tool_end and the orchestrator's next LLM
-                    # call, so no retry is ever dispatched.
-                    if tool_blocked_via_sentinel and active_tool_calls == 0:
-                        break
+                action = _route_stream_event(state, event, self._outermost)
+                if action == _EVENT_BUFFER:
+                    state.ai_chunks.append(event)
                     continue
-
-                if self._outermost and event_type == "on_chat_model_stream":
-                    ai_chunks.append(event)
-                else:
-                    yield event
+                yield event
+                if action == _EVENT_YIELD_THEN_STOP:
+                    break
 
             # Emit either the consistent refusal or the buffered LLM chunks.
-            if self._outermost and (safety_ctx["blocked"] or tool_blocked_via_sentinel):
-                from langchain_core.messages import AIMessage
-
-                yield {
-                    "event": "on_chat_model_stream",
-                    "name": "guardian_refusal",
-                    "data": {"chunk": AIMessage(content=_TOOL_SAFETY_REFUSAL)},
-                }
-            else:
-                # Pass buffered AI chunks through unchanged.
-                for chunk in ai_chunks:
-                    yield chunk
+            for out in _final_stream_events(state, safety_ctx, self._outermost):
+                yield out
         except Exception as exc:
             if not self._outermost:
                 raise

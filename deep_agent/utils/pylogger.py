@@ -80,15 +80,12 @@ OBSERVABILITY_LOGGERS = {
     "langfuse.callback",
 }
 
-SILENT_LOGGERS: set[str] = set()
-
 THIRD_PARTY_LOGGERS: set[str] = (
     HTTP_CLIENT_LOGGERS
     | AWS_LOGGERS
     | MCP_LOGGERS
     | ML_AI_LOGGERS
     | OBSERVABILITY_LOGGERS
-    | SILENT_LOGGERS
 )
 
 ERROR_ONLY_LOGGERS: set[str] = ML_AI_LOGGERS | OBSERVABILITY_LOGGERS
@@ -97,9 +94,6 @@ _LOGGING_CONFIGURED = False
 
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "template-agent")
 LOG_FORMAT = os.environ.get("LOG_FORMAT", "json").lower()
-
-for _name in SILENT_LOGGERS:
-    logging.getLogger(_name).setLevel(logging.CRITICAL)
 
 # ---------------------------------------------------------------------------
 # Request context (per-request fields via contextvars)
@@ -254,9 +248,7 @@ class RedactUrlQueryFilter(logging.Filter):
 def _setup_logger(logger_name: str, level: str) -> None:
     lgr = logging.getLogger(logger_name)
     _clear_handlers(lgr)
-    if logger_name in SILENT_LOGGERS:
-        lgr.setLevel(logging.CRITICAL)
-    elif logger_name in ERROR_ONLY_LOGGERS:
+    if logger_name in ERROR_ONLY_LOGGERS:
         lgr.setLevel(logging.ERROR)
     else:
         lgr.setLevel(level)
@@ -304,6 +296,11 @@ def force_reconfigure_all_loggers(log_level: str = "INFO") -> None:
     global _LOGGING_CONFIGURED  # noqa: PLW0603
     _LOGGING_CONFIGURED = False
     get_python_logger(log_level)
+
+
+def log_safe(value: object) -> str:
+    """Escape CR/LF in a user-supplied value so it can't forge extra log lines."""
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
 
 
 def get_python_logger(log_level: str = "INFO") -> structlog.BoundLogger:

@@ -8,6 +8,9 @@ from fastapi import HTTPException, Request
 
 from deep_agent.utils.pylogger import get_python_logger
 
+_BEARER_PREFIX = "Bearer "
+_MISSING_AUTH_HEADER = "Missing or invalid Authorization header"
+
 logger = get_python_logger()
 
 
@@ -32,10 +35,8 @@ async def check_ldap_role(request: Request, *, developer_only: bool = False) -> 
         return DEV_USER_ID
 
     auth_header = request.headers.get("authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401, detail="Missing or invalid Authorization header"
-        )
+    if not auth_header.startswith(_BEARER_PREFIX):
+        raise HTTPException(status_code=401, detail=_MISSING_AUTH_HEADER)
 
     import jwt
 
@@ -90,11 +91,9 @@ async def authenticated_user_id(
         return DEV_USER_ID
 
     auth_header = request.headers.get("authorization", "")
-    if not auth_header.startswith("Bearer "):
+    if not auth_header.startswith(_BEARER_PREFIX):
         if reject_anonymous:
-            raise HTTPException(
-                status_code=401, detail="Missing or invalid Authorization header"
-            )
+            raise HTTPException(status_code=401, detail=_MISSING_AUTH_HEADER)
         return "anonymous"
 
     payload = await asyncio.to_thread(_decode_token, auth_header[7:])
@@ -130,10 +129,8 @@ async def memory_user_id(request: Request) -> str:
         return header or DEV_USER_ID
 
     auth_header = request.headers.get("authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401, detail="Missing or invalid Authorization header"
-        )
+    if not auth_header.startswith(_BEARER_PREFIX):
+        raise HTTPException(status_code=401, detail=_MISSING_AUTH_HEADER)
 
     import jwt
 

@@ -9,6 +9,8 @@ from typing import Any
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
 
+_ATTR_AGENT_NAME = "agent.name"
+
 logger = get_python_logger()
 
 _counters_initialized = False
@@ -80,6 +82,32 @@ def _ensure_counters() -> None:
             logger.warning("token_budget_otel_counter_init_failed", exc_info=True)
 
 
+def _add_span_event(name: str, attributes: dict[str, Any]) -> None:
+    """Add a span event to the current recording span when traces are enabled."""
+    if not token_budget_traces_enabled():
+        return
+    try:
+        from opentelemetry import trace as otel_trace
+
+        span = otel_trace.get_current_span()
+        if span is not None and span.is_recording():
+            span.add_event(name, attributes=attributes)
+    except ImportError:
+        pass
+
+
+def _record_token_counts(
+    metric_attrs: dict[str, Any], input_tokens: int, output_tokens: int
+) -> None:
+    """Add positive input/output token counts to the per-call token counter."""
+    if _token_counter is None:
+        return
+    if input_tokens > 0:
+        _token_counter.add(input_tokens, {**metric_attrs, "token.type": "input"})
+    if output_tokens > 0:
+        _token_counter.add(output_tokens, {**metric_attrs, "token.type": "output"})
+
+
 def emit_token_usage(
     *,
     thread_id: str,
@@ -102,7 +130,7 @@ def emit_token_usage(
     agent_name = _agent_name()
     attributes = {
         "thread_id": thread_id,
-        "agent.name": agent_name,
+        _ATTR_AGENT_NAME: agent_name,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": input_tokens + output_tokens,
@@ -118,28 +146,16 @@ def emit_token_usage(
 
     logger.info("token_budget_usage", **attributes)
 
-    if token_budget_traces_enabled():
-        try:
-            from opentelemetry import trace as otel_trace
-
-            span = otel_trace.get_current_span()
-            if span is not None and span.is_recording():
-                span.add_event("token_budget.usage", attributes=attributes)
-        except ImportError:
-            pass
+    _add_span_event("token_budget.usage", attributes)
 
     metric_attrs = {
-        "agent.name": agent_name,
+        _ATTR_AGENT_NAME: agent_name,
         "thread_id": thread_id,
     }
     if user_id:
         metric_attrs["user_id"] = user_id
 
-    if _token_counter is not None:
-        if input_tokens > 0:
-            _token_counter.add(input_tokens, {**metric_attrs, "token.type": "input"})
-        if output_tokens > 0:
-            _token_counter.add(output_tokens, {**metric_attrs, "token.type": "output"})
+    _record_token_counts(metric_attrs, input_tokens, output_tokens)
 
     if _thread_total_counter is not None and cumulative_total > 0:
         _thread_total_counter.add(
@@ -167,26 +183,18 @@ def emit_daily_token_usage(
         "total_tokens": total_tokens,
         "date": date,
         "timestamp": recorded_at,
-        "agent.name": _agent_name(),
+        _ATTR_AGENT_NAME: _agent_name(),
     }
 
     logger.info("token_budget_daily_usage", **attributes)
 
-    if token_budget_traces_enabled():
-        try:
-            from opentelemetry import trace as otel_trace
-
-            span = otel_trace.get_current_span()
-            if span is not None and span.is_recording():
-                span.add_event("token_budget.daily_usage", attributes=attributes)
-        except ImportError:
-            pass
+    _add_span_event("token_budget.daily_usage", attributes)
 
     if _daily_total_counter is not None and total_tokens > 0:
         _daily_total_counter.add(
             total_tokens,
             {
-                "agent.name": _agent_name(),
+                _ATTR_AGENT_NAME: _agent_name(),
                 "user_id": user_id,
                 "date": date,
             },

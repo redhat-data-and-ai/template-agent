@@ -235,7 +235,9 @@ def _validate_thread_id(thread_id: str) -> str:
         ) from None
 
 
-@feedback_router.get("/feedback/{thread_id}")
+@feedback_router.get(
+    "/feedback/{thread_id}", responses={400: {"description": "Bad Request"}}
+)
 async def get_thread_feedback(thread_id: str, request: Request) -> dict[str, Any]:
     """Return all feedback for a thread, scoped to the authenticated user."""
     thread_id = _validate_thread_id(thread_id)
@@ -247,7 +249,14 @@ async def get_thread_feedback(thread_id: str, request: Request) -> dict[str, Any
     return {"feedback": items}
 
 
-@feedback_router.get("/threads/{thread_id}/token-usage")
+@feedback_router.get(
+    "/threads/{thread_id}/token-usage",
+    responses={
+        400: {"description": "Bad Request"},
+        404: {"description": "Not Found"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def get_thread_token_usage_endpoint(
     thread_id: str, request: Request
 ) -> dict[str, Any]:

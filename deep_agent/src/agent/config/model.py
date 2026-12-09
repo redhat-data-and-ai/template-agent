@@ -118,6 +118,30 @@ def infer_provider(model_name: str) -> Provider:
     return Provider.OPENAI_COMPATIBILITY
 
 
+def _parse_provider(provider_raw: Any, name: str) -> Provider:
+    """Return the explicit provider, or infer it from the model name when absent."""
+    if provider_raw is None:
+        return infer_provider(name)
+    try:
+        return Provider(provider_raw)
+    except ValueError as e:
+        raise ValueError(
+            f"invalid provider '{provider_raw}'; "
+            f"must be one of: {supported_provider_values()}"
+        ) from e
+
+
+def _parse_fallback(fallback_raw: Any) -> ModelSpec | None:
+    """Parse an optional single-level fallback model config."""
+    if fallback_raw is None:
+        return None
+    if not isinstance(fallback_raw, dict):
+        raise ValueError("model fallback must be an object")
+    if "fallback" in fallback_raw:
+        raise ValueError("nested fallback chains are not supported")
+    return parse_model_config(fallback_raw)
+
+
 def parse_model_config(raw: str | dict[str, Any]) -> ModelSpec:
     """Parse a frontmatter ``model`` field into a :class:`ModelSpec`.
 
@@ -158,26 +182,8 @@ def parse_model_config(raw: str | dict[str, Any]) -> ModelSpec:
     name = name_raw.strip()
 
     # Provider is optional - infer from name if not provided
-    provider_raw = raw.get("provider")
-    if provider_raw is None:
-        provider = infer_provider(name)
-    else:
-        try:
-            provider = Provider(provider_raw)
-        except ValueError as e:
-            raise ValueError(
-                f"invalid provider '{provider_raw}'; "
-                f"must be one of: {supported_provider_values()}"
-            ) from e
-
-    fallback_raw = raw.get("fallback")
-    fallback: ModelSpec | None = None
-    if fallback_raw is not None:
-        if not isinstance(fallback_raw, dict):
-            raise ValueError("model fallback must be an object")
-        if "fallback" in fallback_raw:
-            raise ValueError("nested fallback chains are not supported")
-        fallback = parse_model_config(fallback_raw)
+    provider = _parse_provider(raw.get("provider"), name)
+    fallback = _parse_fallback(raw.get("fallback"))
 
     return ModelSpec(
         provider=provider,

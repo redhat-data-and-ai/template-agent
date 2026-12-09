@@ -51,6 +51,25 @@ def convert_message_content_to_string(
     return "".join(text)
 
 
+def _format_tool_calls(tool_calls: List[Any]) -> List[ToolCall]:
+    """Convert LangChain tool-call dicts to ToolCall dicts, skipping malformed entries."""
+    formatted_tool_calls: List[ToolCall] = []
+    for tool_call in tool_calls:
+        # Ensure required fields are present and properly typed
+        if not (
+            isinstance(tool_call, dict) and "name" in tool_call and "args" in tool_call
+        ):
+            continue
+        formatted_call: ToolCall = {
+            "name": str(tool_call["name"]),
+            "args": dict(tool_call["args"]),
+            "id": str(tool_call.get("id")) if tool_call.get("id") else None,
+            "type": "tool_call",
+        }
+        formatted_tool_calls.append(formatted_call)
+    return formatted_tool_calls
+
+
 def langchain_to_chat_message(message: BaseMessage) -> ChatMessage:
     """Create a ChatMessage from a LangChain message.
 
@@ -97,21 +116,7 @@ def langchain_to_chat_message(message: BaseMessage) -> ChatMessage:
 
             # Handle tool calls from modern LangChain messages
             if message.tool_calls:
-                formatted_tool_calls = []
-                for tool_call in message.tool_calls:
-                    if isinstance(tool_call, dict):
-                        # Ensure required fields are present and properly typed
-                        if "name" in tool_call and "args" in tool_call:
-                            formatted_call: ToolCall = {
-                                "name": str(tool_call["name"]),
-                                "args": dict(tool_call["args"]),
-                                "id": str(tool_call.get("id"))
-                                if tool_call.get("id")
-                                else None,
-                                "type": "tool_call",
-                            }
-                            formatted_tool_calls.append(formatted_call)
-                ai_message.tool_calls = formatted_tool_calls
+                ai_message.tool_calls = _format_tool_calls(message.tool_calls)
 
             # Copy response metadata
             if message.response_metadata:

@@ -10,6 +10,8 @@ this module without error.
 
 from __future__ import annotations
 
+from typing import Any
+
 from deep_agent.src.pii.config import PIIRule
 from deep_agent.src.pii.detector import PIIMatch
 
@@ -25,6 +27,40 @@ _RULE_TO_ENTITY: dict[str, str] = {
     "iban": "IBAN_CODE",
     "address": "LOCATION",
 }
+
+
+def _builtin_entity_type(rule: PIIRule, supported: set[str]) -> str:
+    """Map a builtin rule to a Presidio entity type, or raise ValueError."""
+    # 1. Explicit mapping table
+    entity_type = _RULE_TO_ENTITY.get(rule.name)
+    # 2. Dynamic fallback: rule.name.upper() (e.g. "us_passport" → "US_PASSPORT")
+    if entity_type is None:
+        candidate = rule.name.upper()
+        if candidate in supported:
+            entity_type = candidate
+    if entity_type is None:
+        raise ValueError(
+            f"Presidio: no entity mapping for '{rule.name}'. "
+            f"Add it to _RULE_TO_ENTITY or use a name that matches a "
+            f"Presidio entity (e.g. 'us_passport' → 'US_PASSPORT'). "
+            f"Supported: {sorted(supported)}"
+        )
+    return entity_type
+
+
+def _register_custom_recognizer(
+    analyzer: Any, rule: PIIRule, pattern_cls: Any, recognizer_cls: Any
+) -> str:
+    """Register a regex recognizer for a custom rule and return its entity type."""
+    if not rule.regex:
+        raise ValueError(f"Custom rule '{rule.name}' must specify a 'regex' field.")
+    entity_type = rule.name.upper()
+    recognizer = recognizer_cls(
+        supported_entity=entity_type,
+        patterns=[pattern_cls(name=rule.name, regex=rule.regex, score=0.9)],
+    )
+    analyzer.registry.add_recognizer(recognizer)
+    return entity_type
 
 
 class PresidioDetector:
@@ -54,31 +90,11 @@ class PresidioDetector:
 
         for rule in rules:
             if rule.pattern_type == "builtin":
-                # 1. Explicit mapping table
-                entity_type = _RULE_TO_ENTITY.get(rule.name)
-                # 2. Dynamic fallback: rule.name.upper() (e.g. "us_passport" → "US_PASSPORT")
-                if entity_type is None:
-                    candidate = rule.name.upper()
-                    if candidate in supported:
-                        entity_type = candidate
-                if entity_type is None:
-                    raise ValueError(
-                        f"Presidio: no entity mapping for '{rule.name}'. "
-                        f"Add it to _RULE_TO_ENTITY or use a name that matches a "
-                        f"Presidio entity (e.g. 'us_passport' → 'US_PASSPORT'). "
-                        f"Supported: {sorted(supported)}"
-                    )
+                entity_type = _builtin_entity_type(rule, supported)
             else:
-                if not rule.regex:
-                    raise ValueError(
-                        f"Custom rule '{rule.name}' must specify a 'regex' field."
-                    )
-                entity_type = rule.name.upper()
-                recognizer = PatternRecognizer(
-                    supported_entity=entity_type,
-                    patterns=[Pattern(name=rule.name, regex=rule.regex, score=0.9)],
+                entity_type = _register_custom_recognizer(
+                    analyzer, rule, Pattern, PatternRecognizer
                 )
-                analyzer.registry.add_recognizer(recognizer)
 
             self._entities.append(entity_type)
             self._entity_to_rule[entity_type] = rule

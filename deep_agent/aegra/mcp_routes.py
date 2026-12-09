@@ -9,10 +9,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from deep_agent.src.agent.config import agent_config
 
+_BODY_NOT_OBJECT = "JSON body must be an object"
+_CURSOR_NOT_STRING = "cursor must be a string"
+
 router = APIRouter(tags=["mcp"])
 
 
-async def _authenticated_user_id(request: Request) -> str:
+def _authenticated_user_id(request: Request) -> str:
     """Return the SSO ``sub`` from the incoming Bearer token."""
     from deep_agent.aegra.auth import (
         DEV_USER_ID,
@@ -66,7 +69,13 @@ def _http_exception_response(exc: HTTPException) -> JSONResponse | None:
     return None
 
 
-@router.post("/mcp/{mcp_name}/connect")
+@router.post(
+    "/mcp/{mcp_name}/connect",
+    responses={
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_connect(mcp_name: str, request: Request) -> JSONResponse:
     """Start OAuth/DCR authorization for an MCP server."""
     from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
@@ -81,7 +90,7 @@ async def mcp_connect(mcp_name: str, request: Request) -> JSONResponse:
             content={"detail": "DCR is disabled"},
         )
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     caller_origin = request.headers.get("origin")
     result = await handle_mcp_connect(user_id, mcp_name, caller_origin=caller_origin)
     return JSONResponse(content=result)
@@ -99,12 +108,18 @@ async def mcp_oauth_callback(
     return await handle_mcp_oauth_callback(code, state, request)
 
 
-@router.get("/mcp/oauth/connections")
+@router.get(
+    "/mcp/oauth/connections",
+    responses={
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_connections(request: Request) -> JSONResponse:
     """Return OAuth/DCR MCP connection status for the current user."""
     from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connections
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     result = await handle_mcp_connections(user_id)
     return JSONResponse(content=result)
 
@@ -136,22 +151,34 @@ async def mcp_reregister(mcp_name: str, request: Request) -> JSONResponse:
     return JSONResponse(content=result)
 
 
-@router.get("/mcp/{mcp_name}/status")
+@router.get(
+    "/mcp/{mcp_name}/status",
+    responses={
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_status(mcp_name: str, request: Request) -> JSONResponse:
     """Return whether the current user has a valid token for the MCP."""
     from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_status
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     result = await handle_mcp_status(user_id, mcp_name)
     return JSONResponse(content=result)
 
 
-@router.delete("/mcp/{mcp_name}/disconnect")
+@router.delete(
+    "/mcp/{mcp_name}/disconnect",
+    responses={
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_disconnect(mcp_name: str, request: Request) -> JSONResponse:
     """Clear stored OAuth tokens for an MCP server for the current user."""
     from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_disconnect
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     result = await handle_mcp_disconnect(user_id, mcp_name)
     return JSONResponse(content=result)
 
@@ -165,23 +192,30 @@ async def get_agent_info() -> dict[str, Any]:
     return {"name": agent_config.get_name(), "oauth_mcps": oauth_mcps}
 
 
-@router.post("/mcp/{mcp_name}/tools/list")
+@router.post(
+    "/mcp/{mcp_name}/tools/list",
+    responses={
+        400: {"description": "Bad Request"},
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_tools_list(mcp_name: str, request: Request) -> JSONResponse:
     """Proxy MCP ``tools/list`` for Apps host metadata (stateless)."""
     from deep_agent.aegra.mcp_host import list_tools
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     cursor: str | None = None
     try:
         body = await request.json()
     except Exception:
         body = {}
     if body is not None and not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raise HTTPException(status_code=400, detail=_BODY_NOT_OBJECT)
     if isinstance(body, dict):
         raw_cursor = body.get("cursor")
         if raw_cursor is not None and not isinstance(raw_cursor, str):
-            raise HTTPException(status_code=400, detail="cursor must be a string")
+            raise HTTPException(status_code=400, detail=_CURSOR_NOT_STRING)
         cursor = raw_cursor
 
     try:
@@ -199,23 +233,30 @@ async def mcp_tools_list(mcp_name: str, request: Request) -> JSONResponse:
     return JSONResponse(content=result)
 
 
-@router.post("/mcp/{mcp_name}/resources/list")
+@router.post(
+    "/mcp/{mcp_name}/resources/list",
+    responses={
+        400: {"description": "Bad Request"},
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_resources_list(mcp_name: str, request: Request) -> JSONResponse:
     """Proxy MCP ``resources/list`` for Apps Views (stateless)."""
     from deep_agent.aegra.mcp_host import list_resources
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     cursor: str | None = None
     try:
         body = await request.json()
     except Exception:
         body = {}
     if body is not None and not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raise HTTPException(status_code=400, detail=_BODY_NOT_OBJECT)
     if isinstance(body, dict):
         raw_cursor = body.get("cursor")
         if raw_cursor is not None and not isinstance(raw_cursor, str):
-            raise HTTPException(status_code=400, detail="cursor must be a string")
+            raise HTTPException(status_code=400, detail=_CURSOR_NOT_STRING)
         cursor = raw_cursor
 
     try:
@@ -233,23 +274,30 @@ async def mcp_resources_list(mcp_name: str, request: Request) -> JSONResponse:
     return JSONResponse(content=result)
 
 
-@router.post("/mcp/{mcp_name}/resources/templates/list")
+@router.post(
+    "/mcp/{mcp_name}/resources/templates/list",
+    responses={
+        400: {"description": "Bad Request"},
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_resource_templates_list(mcp_name: str, request: Request) -> JSONResponse:
     """Proxy MCP ``resources/templates/list`` for Apps Views (stateless)."""
     from deep_agent.aegra.mcp_host import list_resource_templates
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     cursor: str | None = None
     try:
         body = await request.json()
     except Exception:
         body = {}
     if body is not None and not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raise HTTPException(status_code=400, detail=_BODY_NOT_OBJECT)
     if isinstance(body, dict):
         raw_cursor = body.get("cursor")
         if raw_cursor is not None and not isinstance(raw_cursor, str):
-            raise HTTPException(status_code=400, detail="cursor must be a string")
+            raise HTTPException(status_code=400, detail=_CURSOR_NOT_STRING)
         cursor = raw_cursor
 
     try:
@@ -267,19 +315,26 @@ async def mcp_resource_templates_list(mcp_name: str, request: Request) -> JSONRe
     return JSONResponse(content=result)
 
 
-@router.post("/mcp/{mcp_name}/resources/read")
+@router.post(
+    "/mcp/{mcp_name}/resources/read",
+    responses={
+        400: {"description": "Bad Request"},
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_resources_read(mcp_name: str, request: Request) -> JSONResponse:
     """Proxy MCP ``resources/read`` for Apps (any resource URI; stateless)."""
     from deep_agent.aegra.mcp_host import read_resource
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     try:
         body = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
 
     if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raise HTTPException(status_code=400, detail=_BODY_NOT_OBJECT)
 
     uri = body.get("uri")
     try:
@@ -297,7 +352,14 @@ async def mcp_resources_read(mcp_name: str, request: Request) -> JSONResponse:
     return JSONResponse(content=result)
 
 
-@router.post("/mcp/{mcp_name}/tools/call")
+@router.post(
+    "/mcp/{mcp_name}/tools/call",
+    responses={
+        400: {"description": "Bad Request"},
+        401: {"description": "Unauthorized"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def mcp_tools_call(mcp_name: str, request: Request) -> JSONResponse:
     """Proxy MCP ``tools/call`` for app-initiated tools (stateless).
 
@@ -306,14 +368,14 @@ async def mcp_tools_call(mcp_name: str, request: Request) -> JSONResponse:
     """
     from deep_agent.aegra.mcp_host import call_app_tool
 
-    user_id = await _authenticated_user_id(request)
+    user_id = _authenticated_user_id(request)
     try:
         body = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
 
     if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raise HTTPException(status_code=400, detail=_BODY_NOT_OBJECT)
 
     tool_name = body.get("name")
     arguments = body.get("arguments")

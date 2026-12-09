@@ -113,6 +113,195 @@ def setup_pii_middleware() -> None:
         logger.warning("Failed to initialise PII middleware", exc_info=True)
 
 
+def _end_quietly(obs: Any, warning: str) -> None:
+    """Call ``obs.end()``, logging ``warning`` (with traceback) on failure."""
+    try:
+        obs.end()
+    except Exception:
+        logger.warning(warning, exc_info=True)
+
+
+def _store_hitl_root(handler: Any, resume_key: str, root_obs: Any) -> None:
+    """Remember an open root on ``handler``, evicting the oldest if over the cap."""
+    previous = handler._open_hitl_roots.get(resume_key)
+    if previous is not None and previous is not root_obs:
+        _end_quietly(previous, "Failed to end replaced HITL open root")
+    if resume_key in handler._open_hitl_roots:
+        handler._open_hitl_roots.move_to_end(resume_key)
+    handler._open_hitl_roots[resume_key] = root_obs
+    while len(handler._open_hitl_roots) > _MAX_OPEN_HITL_ROOTS:
+        _, evicted = handler._open_hitl_roots.popitem(last=False)
+        _end_quietly(evicted, "Failed to end evicted HITL open root")
+
+
+def _stale_root_resume_key(handler: Any, run_id: Any, parent_run_id: Any) -> str | None:
+    """Return the root run's resume key (captured before upstream clears it)."""
+    if parent_run_id is not None:
+        return None
+    root_state = handler._get_root_run_state(run_id)
+    return root_state.resume_key if root_state is not None else None
+
+
+def _interrupted_root(
+    handler: Any,
+    error: BaseException,
+    run_id: Any,
+    parent_run_id: Any,
+    graph_interrupt: Any,
+) -> tuple[Any, Any, str | None]:
+    """Return ``(root_run_id, root_obs, resume_key)`` for a nested GraphInterrupt."""
+    # Only HITL GraphInterrupt — not ParentCommand / other GraphBubbleUp.
+    if (
+        parent_run_id is None
+        or graph_interrupt is None
+        or not isinstance(error, graph_interrupt)
+    ):
+        return None, None, None
+    state = handler._get_run_state(run_id)
+    if state is None:
+        return None, None, None
+    root_run_id = state.root_run_id
+    root_obs = handler._runs.get(root_run_id)
+    root_state = handler._root_run_states.get(root_run_id)
+    resume_key = root_state.resume_key if root_state is not None else None
+    return root_run_id, root_obs, resume_key
+
+
+def _after_chain_error(
+    handler: Any,
+    root_run_id: Any,
+    root_obs: Any,
+    resume_key: str | None,
+    stale_resume_key: str | None,
+) -> None:
+    """Keep an interrupted root open, or drop a hard-failed root's open entry."""
+    if root_run_id is not None and root_obs is not None and resume_key is not None:
+        handler._store_open_hitl_root(resume_key, root_obs)
+        handler._keep_open_root_run_ids.add(root_run_id)
+    elif stale_resume_key is not None:
+        # Root hard failure: never leave a dead obs for the next resume.
+        handler._open_hitl_roots.pop(stale_resume_key, None)
+
+
+def _end_interrupted_root(
+    handler: Any, outputs: dict[str, Any], run_id: Any, inputs: Any
+) -> None:
+    """Update an interrupted root's output but keep its observation open."""
+    try:
+        span = handler._detach_observation(run_id)
+        if span is not None:
+            span.update(output=outputs, input=inputs)
+            handler._deregister_langfuse_prompt(run_id)
+        handler._clear_root_run_resume_key(run_id)
+        handler._exit_propagation_context(run_id)
+    except Exception:
+        logger.warning("HITL open-root on_chain_end failed", exc_info=True)
+    finally:
+        handler._keep_open_root_run_ids.discard(run_id)
+        try:
+            handler._reset(run_id)
+        except Exception:
+            logger.warning("HITL open-root _reset failed", exc_info=True)
+
+
+def _drop_root_bookkeeping(handler: Any, run_id: Any) -> None:
+    """Forget open-root state for a final (or non-HITL) root end."""
+    root_state = handler._get_root_run_state(run_id)
+    if root_state is not None and root_state.resume_key is not None:
+        handler._open_hitl_roots.pop(root_state.resume_key, None)
+    handler._keep_open_root_run_ids.discard(run_id)
+
+
+def _close_stale_hitl_root(handler: Any, metadata: dict[str, Any] | None) -> None:
+    """Close a still-open HITL root when a new user message arrives."""
+    stale_key = handler._get_langgraph_resume_key(metadata)
+    if stale_key is None:
+        return
+    stale = handler._open_hitl_roots.pop(stale_key, None)
+    if stale is not None:
+        _end_quietly(stale, "Failed to end stale HITL open root")
+
+
+def _rebind_open_root(
+    handler: Any,
+    propagate_attributes: Any,
+    run_id: Any,
+    open_obs: Any,
+    resume_key: str | None,
+    tags: list[str] | None,
+    metadata: dict[str, Any] | None,
+) -> None:
+    """Attach the resumed run to the open orchestrator observation."""
+    parsed = handler._parse_langfuse_trace_attributes(metadata=metadata, tags=tags)
+    propagation_context_manager = propagate_attributes(
+        user_id=parsed.get("user_id", None),
+        session_id=parsed.get("session_id", None),
+        tags=parsed.get("tags", None),
+        metadata=parsed.get("metadata", None),
+        trace_name=parsed.get("trace_name", None),
+    )
+    root_run_state = handler._get_root_run_state(run_id)
+    if root_run_state is not None:
+        root_run_state.propagation_context_manager = propagation_context_manager
+    propagation_context_manager.__enter__()
+    handler._attach_observation(run_id, open_obs)
+    trace_id = getattr(open_obs, "trace_id", None)
+    if isinstance(trace_id, str):
+        handler.last_trace_id = trace_id
+    # Ownership moves to _runs for this invoke; map stays empty
+    # until a later nested GraphInterrupt re-stores.
+    if resume_key is not None:
+        handler._open_hitl_roots.pop(resume_key, None)
+
+
+def _recover_failed_rebind(handler: Any, run_id: Any, resume_key: str | None) -> None:
+    """Undo a failed resume rebind so a new root span is created instead."""
+    handler._exit_propagation_context(run_id)
+    handler._reset(run_id)
+    if resume_key is not None:
+        failed = handler._open_hitl_roots.pop(resume_key, None)
+        if failed is not None:
+            _end_quietly(failed, "Failed to end open root after rebind failure")
+    logger.warning(
+        "HITL open-root resume rebind failed; falling back to new root span",
+        exc_info=True,
+    )
+
+
+def _hitl_root_chain_start(
+    handler: Any,
+    propagate_attributes: Any,
+    inputs: Any,
+    run_id: Any,
+    tags: list[str] | None,
+    metadata: dict[str, Any] | None,
+) -> bool:
+    """Handle HITL bookkeeping for a root chain start; True if resume rebound."""
+    # New user message while a HITL root is still open → close it.
+    if not handler._is_langgraph_resume(inputs):
+        _close_stale_hitl_root(handler, metadata)
+
+    # Resume: reuse the open orchestrator observation (no new root span).
+    if not handler._is_langgraph_resume(inputs):
+        return False
+    resume_key = handler._get_langgraph_resume_key(metadata)
+    open_obs = (
+        handler._open_hitl_roots.get(resume_key) if resume_key is not None else None
+    )
+    if open_obs is None:
+        return False
+    handler._track_run(run_id=run_id, parent_run_id=None, metadata=metadata)
+    try:
+        _rebind_open_root(
+            handler, propagate_attributes, run_id, open_obs, resume_key, tags, metadata
+        )
+        return True
+    except Exception:
+        _recover_failed_rebind(handler, run_id, resume_key)
+        # Fall through to super().on_chain_start.
+        return False
+
+
 def _build_hitl_aware_handler_class() -> type:
     """Build CallbackHandler that keeps one orchestrator span across HITL resume.
 
@@ -147,25 +336,7 @@ def _build_hitl_aware_handler_class() -> type:
 
         def _store_open_hitl_root(self, resume_key: str, root_obs: Any) -> None:
             """Remember an open root, evicting the oldest if over the cap."""
-            previous = self._open_hitl_roots.get(resume_key)
-            if previous is not None and previous is not root_obs:
-                try:
-                    previous.end()
-                except Exception:
-                    logger.warning(
-                        "Failed to end replaced HITL open root", exc_info=True
-                    )
-            if resume_key in self._open_hitl_roots:
-                self._open_hitl_roots.move_to_end(resume_key)
-            self._open_hitl_roots[resume_key] = root_obs
-            while len(self._open_hitl_roots) > _MAX_OPEN_HITL_ROOTS:
-                _, evicted = self._open_hitl_roots.popitem(last=False)
-                try:
-                    evicted.end()
-                except Exception:
-                    logger.warning(
-                        "Failed to end evicted HITL open root", exc_info=True
-                    )
+            _store_hitl_root(self, resume_key, root_obs)
 
         def on_chain_error(
             self,
@@ -175,44 +346,19 @@ def _build_hitl_aware_handler_class() -> type:
             parent_run_id: UUID | None = None,
             **kwargs: Any,
         ) -> None:
-            root_run_id: UUID | None = None
-            root_obs: Any | None = None
-            resume_key: str | None = None
             # Capture before super() — root hard errors clear resume_key upstream.
-            stale_resume_key: str | None = None
-            if parent_run_id is None:
-                root_state = self._get_root_run_state(run_id)
-                if root_state is not None:
-                    stale_resume_key = root_state.resume_key
-
-            # Only HITL GraphInterrupt — not ParentCommand / other GraphBubbleUp.
-            if (
-                parent_run_id is not None
-                and _GraphInterrupt is not None
-                and isinstance(error, _GraphInterrupt)
-            ):
-                state = self._get_run_state(run_id)
-                if state is not None:
-                    root_run_id = state.root_run_id
-                    root_obs = self._runs.get(root_run_id)
-                    root_state = self._root_run_states.get(root_run_id)
-                    if root_state is not None:
-                        resume_key = root_state.resume_key
+            stale_resume_key = _stale_root_resume_key(self, run_id, parent_run_id)
+            root_run_id, root_obs, resume_key = _interrupted_root(
+                self, error, run_id, parent_run_id, _GraphInterrupt
+            )
 
             super().on_chain_error(
                 error, run_id=run_id, parent_run_id=parent_run_id, **kwargs
             )
 
-            if (
-                root_run_id is not None
-                and root_obs is not None
-                and resume_key is not None
-            ):
-                self._store_open_hitl_root(resume_key, root_obs)
-                self._keep_open_root_run_ids.add(root_run_id)
-            elif stale_resume_key is not None:
-                # Root hard failure: never leave a dead obs for the next resume.
-                self._open_hitl_roots.pop(stale_resume_key, None)
+            _after_chain_error(
+                self, root_run_id, root_obs, resume_key, stale_resume_key
+            )
 
         def on_chain_end(
             self,
@@ -224,35 +370,12 @@ def _build_hitl_aware_handler_class() -> type:
         ) -> Any:
             # Interrupted root: keep the Langfuse observation open for resume.
             if parent_run_id is None and run_id in self._keep_open_root_run_ids:
-                try:
-                    span = self._detach_observation(run_id)
-                    if span is not None:
-                        span.update(
-                            output=outputs,
-                            input=kwargs.get("inputs"),
-                        )
-                        self._deregister_langfuse_prompt(run_id)
-                    self._clear_root_run_resume_key(run_id)
-                    self._exit_propagation_context(run_id)
-                except Exception:
-                    logger.warning("HITL open-root on_chain_end failed", exc_info=True)
-                finally:
-                    self._keep_open_root_run_ids.discard(run_id)
-                    if parent_run_id is None:
-                        try:
-                            self._reset(run_id)
-                        except Exception:
-                            logger.warning(
-                                "HITL open-root _reset failed", exc_info=True
-                            )
+                _end_interrupted_root(self, outputs, run_id, kwargs.get("inputs"))
                 return None
 
             # Final (or non-HITL) root end — drop open-root bookkeeping first.
             if parent_run_id is None:
-                root_state = self._get_root_run_state(run_id)
-                if root_state is not None and root_state.resume_key is not None:
-                    self._open_hitl_roots.pop(root_state.resume_key, None)
-                self._keep_open_root_run_ids.discard(run_id)
+                _drop_root_bookkeeping(self, run_id)
 
             return super().on_chain_end(
                 outputs, run_id=run_id, parent_run_id=parent_run_id, **kwargs
@@ -269,76 +392,10 @@ def _build_hitl_aware_handler_class() -> type:
             metadata: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> Any:
-            # New user message while a HITL root is still open → close it.
-            if parent_run_id is None and not self._is_langgraph_resume(inputs):
-                stale_key = self._get_langgraph_resume_key(metadata)
-                if stale_key is not None:
-                    stale = self._open_hitl_roots.pop(stale_key, None)
-                    if stale is not None:
-                        try:
-                            stale.end()
-                        except Exception:
-                            logger.warning(
-                                "Failed to end stale HITL open root", exc_info=True
-                            )
-
-            # Resume: reuse the open orchestrator observation (no new root span).
-            if parent_run_id is None and self._is_langgraph_resume(inputs):
-                resume_key = self._get_langgraph_resume_key(metadata)
-                open_obs = (
-                    self._open_hitl_roots.get(resume_key)
-                    if resume_key is not None
-                    else None
-                )
-                if open_obs is not None:
-                    self._track_run(
-                        run_id=run_id, parent_run_id=None, metadata=metadata
-                    )
-                    try:
-                        parsed = self._parse_langfuse_trace_attributes(
-                            metadata=metadata, tags=tags
-                        )
-                        propagation_context_manager = propagate_attributes(
-                            user_id=parsed.get("user_id", None),
-                            session_id=parsed.get("session_id", None),
-                            tags=parsed.get("tags", None),
-                            metadata=parsed.get("metadata", None),
-                            trace_name=parsed.get("trace_name", None),
-                        )
-                        root_run_state = self._get_root_run_state(run_id)
-                        if root_run_state is not None:
-                            root_run_state.propagation_context_manager = (
-                                propagation_context_manager
-                            )
-                        propagation_context_manager.__enter__()
-                        self._attach_observation(run_id, open_obs)
-                        trace_id = getattr(open_obs, "trace_id", None)
-                        if isinstance(trace_id, str):
-                            self.last_trace_id = trace_id
-                        # Ownership moves to _runs for this invoke; map stays empty
-                        # until a later nested GraphInterrupt re-stores.
-                        if resume_key is not None:
-                            self._open_hitl_roots.pop(resume_key, None)
-                        return None
-                    except Exception:
-                        self._exit_propagation_context(run_id)
-                        self._reset(run_id)
-                        if resume_key is not None:
-                            failed = self._open_hitl_roots.pop(resume_key, None)
-                            if failed is not None:
-                                try:
-                                    failed.end()
-                                except Exception:
-                                    logger.warning(
-                                        "Failed to end open root after rebind failure",
-                                        exc_info=True,
-                                    )
-                        logger.warning(
-                            "HITL open-root resume rebind failed; "
-                            "falling back to new root span",
-                            exc_info=True,
-                        )
-                        # Fall through to super().on_chain_start.
+            if parent_run_id is None and _hitl_root_chain_start(
+                self, propagate_attributes, inputs, run_id, tags, metadata
+            ):
+                return None
 
             return super().on_chain_start(
                 serialized,
@@ -353,6 +410,60 @@ def _build_hitl_aware_handler_class() -> type:
     _HitlAwareCallbackHandler.__name__ = "HitlAwareCallbackHandler"
     _HitlAwareCallbackHandler.__qualname__ = "HitlAwareCallbackHandler"
     return _HitlAwareCallbackHandler
+
+
+def _scrub_span_attributes(attributes: Any, scrub_fn: Any) -> dict:
+    """Return ``{key: scrubbed}`` for string attributes changed by ``scrub_fn``."""
+    replacements: dict = {}
+    for key, value in attributes.items():
+        if isinstance(value, str):
+            scrubbed = scrub_fn(value)
+            if scrubbed != value:
+                replacements[key] = scrubbed
+    return replacements
+
+
+def _register_pii_span_masking(get_scrubber: Any) -> None:
+    """Register a Langfuse ``mask_otel_spans`` hook that scrubs PII from spans."""
+    try:
+        from langfuse import Langfuse
+        from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
+
+        def _mask_otel_spans(*, params: Any) -> Any:
+            s = get_scrubber()
+            if s is None:
+                return None
+            use_hash = getattr(s._config, "trace_strategy", "redact") == "hash"
+            scrub_fn = s.scrub_for_trace_hash if use_hash else s.scrub_one_way
+            patches: dict = {}
+            for identifier, span in params.spans.items():
+                replacements = _scrub_span_attributes(span.attributes, scrub_fn)
+                if replacements:
+                    patches[identifier] = OtelSpanPatch(set_attributes=replacements)
+            return MaskOtelSpansResult(span_patches=patches)
+
+        Langfuse(mask_otel_spans=_mask_otel_spans)
+        logger.info(
+            "Langfuse: PII mask_otel_spans registered — all span attributes scrubbed before export"
+        )
+    except Exception:
+        logger.warning("Failed to register Langfuse mask_otel_spans", exc_info=True)
+
+
+def _register_langfuse_provider() -> None:
+    """Register ``LangfuseObservabilityProvider`` with Aegra's manager."""
+    try:
+        from aegra_api.observability.base import get_observability_manager
+
+        manager = get_observability_manager()
+        manager.register_provider(LangfuseObservabilityProvider())
+        logger.info("Langfuse observability provider registered with Aegra")
+    except ImportError:
+        logger.debug("aegra_api not available — skipping provider registration")
+    except Exception:
+        logger.warning(
+            "Failed to register Langfuse observability provider", exc_info=True
+        )
 
 
 def setup_langfuse_tracing() -> None:
@@ -387,38 +498,7 @@ def setup_langfuse_tracing() -> None:
         from deep_agent.src.pii import get_scrubber as _get_scrubber
 
         if _get_scrubber() is not None:
-            try:
-                from langfuse import Langfuse
-                from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
-
-                def _mask_otel_spans(*, params: Any) -> Any:
-                    s = _get_scrubber()
-                    if s is None:
-                        return None
-                    use_hash = getattr(s._config, "trace_strategy", "redact") == "hash"
-                    scrub_fn = s.scrub_for_trace_hash if use_hash else s.scrub_one_way
-                    patches: dict = {}
-                    for identifier, span in params.spans.items():
-                        replacements: dict = {}
-                        for key, value in span.attributes.items():
-                            if isinstance(value, str):
-                                scrubbed = scrub_fn(value)
-                                if scrubbed != value:
-                                    replacements[key] = scrubbed
-                        if replacements:
-                            patches[identifier] = OtelSpanPatch(
-                                set_attributes=replacements
-                            )
-                    return MaskOtelSpansResult(span_patches=patches)
-
-                Langfuse(mask_otel_spans=_mask_otel_spans)
-                logger.info(
-                    "Langfuse: PII mask_otel_spans registered — all span attributes scrubbed before export"
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to register Langfuse mask_otel_spans", exc_info=True
-                )
+            _register_pii_span_masking(_get_scrubber)
 
         HitlAwareCallbackHandler = _build_hitl_aware_handler_class()
         _shared_langfuse_handler = HitlAwareCallbackHandler()
@@ -442,18 +522,7 @@ def setup_langfuse_tracing() -> None:
         logger.warning("Failed to register Langfuse tracing hook", exc_info=True)
         return
 
-    try:
-        from aegra_api.observability.base import get_observability_manager
-
-        manager = get_observability_manager()
-        manager.register_provider(LangfuseObservabilityProvider())
-        logger.info("Langfuse observability provider registered with Aegra")
-    except ImportError:
-        logger.debug("aegra_api not available — skipping provider registration")
-    except Exception:
-        logger.warning(
-            "Failed to register Langfuse observability provider", exc_info=True
-        )
+    _register_langfuse_provider()
 
 
 class LangfuseObservabilityProvider:

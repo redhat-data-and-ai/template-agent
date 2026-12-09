@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import HTTPException
@@ -272,6 +273,20 @@ def _reject_server(mcp_name: str, allowed_servers: tuple[str, ...]) -> str:
     return f"Unknown or disallowed MCP server {mcp_name!r}. Allowed: {allowed}"
 
 
+async def _guarded_fetch(
+    fetch: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any
+) -> tuple[Any, str | None]:
+    """Await *fetch*; return ``(payload, None)`` or ``(None, tool error text)``."""
+    try:
+        return await fetch(*args, **kwargs), None
+    except NeedsAuthorization:
+        raise
+    except HTTPException as exc:
+        return None, _raise_or_format_http(exc)
+    except Exception as exc:
+        return None, _format_generic_failure(exc)
+
+
 def build_mcp_resource_tools(
     *,
     allowed_servers: list[str],
@@ -321,32 +336,26 @@ def build_mcp_resource_tools(
         if mcp_name not in servers:
             return _reject_server(mcp_name, servers)
         user_id, sso = _auth_context()
-        try:
-            payload = await list_resources(
-                mcp_name, cursor=cursor, user_id=user_id, sso_token=sso
-            )
-        except NeedsAuthorization:
-            raise
-        except HTTPException as exc:
-            return _raise_or_format_http(exc)
-        except Exception as exc:
-            return _format_generic_failure(exc)
+        payload, error = await _guarded_fetch(
+            list_resources, mcp_name, cursor=cursor, user_id=user_id, sso_token=sso
+        )
+        if error is not None:
+            return error
         return _dump(_filter_resources(payload, allowed_uris))
 
     async def _templates(mcp_name: str, cursor: str | None = None) -> str:
         if mcp_name not in servers:
             return _reject_server(mcp_name, servers)
         user_id, sso = _auth_context()
-        try:
-            payload = await list_resource_templates(
-                mcp_name, cursor=cursor, user_id=user_id, sso_token=sso
-            )
-        except NeedsAuthorization:
-            raise
-        except HTTPException as exc:
-            return _raise_or_format_http(exc)
-        except Exception as exc:
-            return _format_generic_failure(exc)
+        payload, error = await _guarded_fetch(
+            list_resource_templates,
+            mcp_name,
+            cursor=cursor,
+            user_id=user_id,
+            sso_token=sso,
+        )
+        if error is not None:
+            return error
         return _dump(_filter_templates(payload, allowed_uris))
 
     async def _read(
@@ -360,14 +369,11 @@ def build_mcp_resource_tools(
         if not _uri_allowed(uri, allowed_uris):
             return f"Resource URI not allowed: {uri}"
         user_id, sso = _auth_context()
-        try:
-            payload = await read_resource(mcp_name, uri, user_id=user_id, sso_token=sso)
-        except NeedsAuthorization:
-            raise
-        except HTTPException as exc:
-            return _raise_or_format_http(exc)
-        except Exception as exc:
-            return _format_generic_failure(exc)
+        payload, error = await _guarded_fetch(
+            read_resource, mcp_name, uri, user_id=user_id, sso_token=sso
+        )
+        if error is not None:
+            return error
         text = _extract_text(payload)
         return _paginate_text(
             text, uri, offset=offset, limit=limit, max_chars=max_chars

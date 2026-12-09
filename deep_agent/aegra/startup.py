@@ -50,14 +50,14 @@ async def run_startup() -> dict[str, str]:
     t0 = time.monotonic()
     results: dict[str, str] = {}
 
-    results["config"] = await _validate_config()
+    results["config"] = _validate_config()
     results["ldap"] = _init_ldap()
     results["aegra_db"] = await _init_aegra_db()
     results["database"] = await _ensure_database()
     _check_mcp_encryption_key()
     results["resume"] = await _resume_interrupted_runs()
     results["mcp_apps"] = _setup_mcp_apps_capability()
-    results["cache"] = await _warm_caches()
+    results["cache"] = _warm_caches()
     results["otel"] = _setup_otel()
     results["telemetry"] = _setup_telemetry()
     results["graph_warmup"] = _warmup_graph_imports()
@@ -300,7 +300,7 @@ async def _resume_interrupted_runs() -> str:
         return f"warning: {exc}"
 
 
-async def _validate_config() -> str:
+def _validate_config() -> str:
     """Validate core settings."""
     try:
         from deep_agent.src.settings import settings, validate_config
@@ -396,7 +396,7 @@ async def _ensure_database() -> str:
         raise
 
 
-async def _warm_caches() -> str:
+def _warm_caches() -> str:
     """Pre-populate caches if caching is enabled."""
     try:
         from deep_agent.src.cache.config import cache_settings

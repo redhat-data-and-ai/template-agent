@@ -19,28 +19,37 @@ def requested_scopes(oauth_cfg: dict[str, Any]) -> list[str]:
     return []
 
 
+def _split_scopes(raw: str) -> list[str]:
+    """Split a comma- or space-separated scope string into trimmed scopes."""
+    sep = "," if "," in raw else " "
+    return [part.strip() for part in raw.split(sep) if part.strip()]
+
+
+def _raw_token_scope(body: dict[str, Any]) -> Any:
+    """Return the raw ``scope`` value, falling back to ``authed_user.scope``."""
+    scope_raw = body.get("scope")
+    if scope_raw is None:
+        authed_user = body.get("authed_user")
+        if isinstance(authed_user, dict):
+            scope_raw = authed_user.get("scope")
+    return scope_raw
+
+
 def parse_token_scopes(body: dict[str, Any]) -> list[str] | None:
     """Parse granted scopes from an OAuth token response body.
 
     Handles standard OAuth (top-level ``scope``) and Slack-style responses
     where scopes live under ``authed_user.scope`` as a comma-separated string.
     """
-    scope_raw = body.get("scope")
-    if scope_raw is None:
-        authed_user = body.get("authed_user")
-        if isinstance(authed_user, dict):
-            scope_raw = authed_user.get("scope")
+    scope_raw = _raw_token_scope(body)
     if isinstance(scope_raw, str) and scope_raw:
-        sep = "," if "," in scope_raw else " "
-        return [s.strip() for s in scope_raw.split(sep) if s.strip()]
+        return _split_scopes(scope_raw)
     if isinstance(scope_raw, list):
         scopes: list[str] = []
         for s in scope_raw:
             raw = str(s).strip()
-            if not raw:
-                continue
-            sep = "," if "," in raw else " "
-            scopes.extend(part.strip() for part in raw.split(sep) if part.strip())
+            if raw:
+                scopes.extend(_split_scopes(raw))
         return scopes or None
     return None
 

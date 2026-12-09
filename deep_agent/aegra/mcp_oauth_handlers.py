@@ -8,7 +8,7 @@ import hashlib
 import html
 import json
 import secrets
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -172,7 +172,7 @@ async def handle_mcp_connect(
         "mcp_name": mcp_name,
         "code_verifier": code_verifier,
     }
-    if caller_origin and caller_origin == settings.ui_origin:
+    if caller_origin and caller_origin == settings.resolved_ui_origin:
         state_data_dict["caller_origin"] = caller_origin
     state_payload = json.dumps(state_data_dict)
     if not cache_set(
@@ -194,85 +194,61 @@ async def handle_mcp_connect(
     return {"authorize_url": authorize_url}
 
 
-async def handle_mcp_oauth_callback(
-    code: str | None, state: str | None, request: Request
-) -> HTMLResponse:
-    """Exchange authorization code and persist tokens, then notify the opener."""
-    if not code or not state:
-        return HTMLResponse(
-            _callback_html(error="Missing code or state parameter"),
-            status_code=400,
-        )
+class _CallbackError(Exception):
+    """Early-exit signal carrying the error page message and HTTP status."""
 
+    def __init__(self, error: str, status_code: int) -> None:
+        super().__init__(error)
+        self.error = error
+        self.status_code = status_code
+
+
+def _load_oauth_state(state: str) -> dict[str, Any]:
+    """Load and validate the cached OAuth state for a callback."""
     raw = cache_get(f"mcp_oauth_state:{state}")
     if not raw:
-        return HTMLResponse(
-            _callback_html(error="OAuth state expired or invalid"),
-            status_code=400,
-        )
+        raise _CallbackError("OAuth state expired or invalid", 400)
 
     try:
         state_data = json.loads(raw)
-        user_id = state_data["user_id"]
-        mcp_name = state_data["mcp_name"]
-        code_verifier = state_data["code_verifier"]
-        caller_origin = state_data.get("caller_origin")
+        return {
+            "user_id": state_data["user_id"],
+            "mcp_name": state_data["mcp_name"],
+            "code_verifier": state_data["code_verifier"],
+            "caller_origin": state_data.get("caller_origin"),
+        }
     except (json.JSONDecodeError, KeyError):
-        return HTMLResponse(
-            _callback_html(error="Corrupt OAuth state"),
-            status_code=400,
-        )
+        raise _CallbackError("Corrupt OAuth state", 400) from None
 
-    server_cfg = _get_mcp_server_config(mcp_name)
-    oauth_cfg = server_cfg.get("oauth") or {}
-    token_endpoint = oauth_cfg.get("token_endpoint")
-    redirect_uri = settings.oauth_callback_url
-    if not token_endpoint:
-        return HTMLResponse(
-            _callback_html(error="MCP OAuth is not configured"),
-            status_code=500,
-        )
 
-    callback_uri = _callback_redirect_uri(request)
-    if callback_uri != redirect_uri:
-        logger.warning(
-            "OAuth callback redirect_uri mismatch for '%s': expected %r, got %r",
-            mcp_name,
-            redirect_uri,
-            callback_uri,
-        )
-        return HTMLResponse(
-            _callback_html(error="OAuth redirect URI mismatch"),
-            status_code=400,
-        )
-
-    store = McpTokenStore(settings.database_uri)
-    auth_mode = server_cfg.get("auth_mode", "sso")
-    current_agent_name = settings.agent_deployment_id
-    if auth_mode == "oauth":
+async def _resolve_callback_client(
+    store: McpTokenStore,
+    server_cfg: dict[str, Any],
+    oauth_cfg: dict[str, Any],
+    mcp_name: str,
+    agent_name: str,
+) -> tuple[str, str | None]:
+    """Return the (client_id, client_secret) used for the token exchange."""
+    if server_cfg.get("auth_mode", "sso") == "oauth":
         client_id = oauth_cfg.get("client_id")
         client_secret = resolve_oauth_client_secret(oauth_cfg, mcp_name)
     else:
-        client = await store.get_client(current_agent_name, mcp_name)
+        client = await store.get_client(agent_name, mcp_name)
         client_id = client.client_id if client else None
         client_secret = client.client_secret if client else None
 
     if not client_id:
-        return HTMLResponse(
-            _callback_html(error="OAuth client not registered"),
-            status_code=400,
-        )
+        raise _CallbackError("OAuth client not registered", 400)
+    return client_id, client_secret
 
-    data: dict[str, str] = {
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": redirect_uri,
-        "client_id": client_id,
-        "code_verifier": code_verifier,
-    }
-    if client_secret:
-        data["client_secret"] = client_secret
 
+async def _exchange_authorization_code(
+    server_cfg: dict[str, Any],
+    token_endpoint: str,
+    data: dict[str, str],
+    mcp_name: str,
+) -> dict[str, Any]:
+    """POST the authorization code to the token endpoint and return the body."""
     try:
         async with httpx.AsyncClient(verify=mcp_httpx_verify(server_cfg)) as client:
             resp = await client.post(token_endpoint, data=data, timeout=30)
@@ -285,17 +261,17 @@ async def handle_mcp_oauth_callback(
                     mcp_name,
                     error_msg,
                 )
-                return HTMLResponse(
-                    _callback_html(error=f"Authentication failed: {error_msg}"),
-                    status_code=502,
-                )
+                raise _CallbackError(f"Authentication failed: {error_msg}", 502)
+    except _CallbackError:
+        raise
     except Exception:
         logger.error("OAuth token exchange failed for '%s'", mcp_name, exc_info=True)
-        return HTMLResponse(
-            _callback_html(error="Authentication failed. Please try again."),
-            status_code=502,
-        )
+        raise _CallbackError("Authentication failed. Please try again.", 502) from None
+    return body
 
+
+def _access_token_from_body(body: dict[str, Any], mcp_name: str) -> str:
+    """Extract the access token (top-level or Slack-style authed_user)."""
     access_token = body.get("access_token")
     if not access_token:
         authed_user = body.get("authed_user")
@@ -307,35 +283,14 @@ async def handle_mcp_oauth_callback(
             mcp_name,
             list(body.keys()),
         )
-        return HTMLResponse(
-            _callback_html(error="Token response missing access_token"),
-            status_code=502,
-        )
+        raise _CallbackError("Token response missing access_token", 502)
+    return cast(str, access_token)
 
-    expires_at = McpTokenStore.expires_at_from_token_response(body)
-    requested_scope_list = requested_scopes(oauth_cfg)
-    scopes = validate_granted_scopes(
-        parse_token_scopes(body),
-        requested_scope_list,
-        mcp_name,
-    )
-    if scopes is None and requested_scope_list:
-        return HTMLResponse(
-            _callback_html(
-                error="Authentication failed. Required permissions were not granted."
-            ),
-            status_code=502,
-        )
 
-    await store.upsert_token(
-        agent_name=current_agent_name,
-        user_id=user_id,
-        mcp_name=mcp_name,
-        access_token=access_token,
-        refresh_token=body.get("refresh_token"),
-        expires_at=expires_at,
-        scopes=scopes,
-    )
+async def _invalidate_caches_after_connect(
+    current_agent_name: str, user_id: str, mcp_name: str
+) -> None:
+    """Refresh auth-set membership and drop credential/tool/graph caches."""
     await asyncio.to_thread(
         cache_sadd,
         f"mcp_auth_set:{current_agent_name}:{user_id}",
@@ -355,7 +310,95 @@ async def handle_mcp_oauth_callback(
             "Graph cache invalidation failed in OAuth callback", exc_info=True
         )
 
-    opener_origin = caller_origin or settings.ui_origin
+
+async def handle_mcp_oauth_callback(
+    code: str | None, state: str | None, request: Request
+) -> HTMLResponse:
+    """Exchange authorization code and persist tokens, then notify the opener."""
+    if not code or not state:
+        return HTMLResponse(
+            _callback_html(error="Missing code or state parameter"),
+            status_code=400,
+        )
+    try:
+        return await _complete_oauth_callback(code, state, request)
+    except _CallbackError as exc:
+        return HTMLResponse(
+            _callback_html(error=exc.error),
+            status_code=exc.status_code,
+        )
+
+
+async def _complete_oauth_callback(
+    code: str, state: str, request: Request
+) -> HTMLResponse:
+    """Run the callback flow; raises _CallbackError for user-facing failures."""
+    state_data = _load_oauth_state(state)
+    user_id = state_data["user_id"]
+    mcp_name = state_data["mcp_name"]
+
+    server_cfg = _get_mcp_server_config(mcp_name)
+    oauth_cfg = server_cfg.get("oauth") or {}
+    token_endpoint = oauth_cfg.get("token_endpoint")
+    redirect_uri = settings.oauth_callback_url
+    if not token_endpoint:
+        raise _CallbackError("MCP OAuth is not configured", 500)
+
+    callback_uri = _callback_redirect_uri(request)
+    if callback_uri != redirect_uri:
+        logger.warning(
+            "OAuth callback redirect_uri mismatch for '%s': expected %r, got %r",
+            mcp_name,
+            redirect_uri,
+            callback_uri,
+        )
+        raise _CallbackError("OAuth redirect URI mismatch", 400)
+
+    store = McpTokenStore(settings.database_uri)
+    current_agent_name = settings.agent_deployment_id
+    client_id, client_secret = await _resolve_callback_client(
+        store, server_cfg, oauth_cfg, mcp_name, current_agent_name
+    )
+
+    data: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "code_verifier": state_data["code_verifier"],
+    }
+    if client_secret:
+        data["client_secret"] = client_secret
+
+    body = await _exchange_authorization_code(
+        server_cfg, token_endpoint, data, mcp_name
+    )
+    access_token = _access_token_from_body(body, mcp_name)
+
+    expires_at = McpTokenStore.expires_at_from_token_response(body)
+    requested_scope_list = requested_scopes(oauth_cfg)
+    scopes = validate_granted_scopes(
+        parse_token_scopes(body),
+        requested_scope_list,
+        mcp_name,
+    )
+    if scopes is None and requested_scope_list:
+        raise _CallbackError(
+            "Authentication failed. Required permissions were not granted.", 502
+        )
+
+    await store.upsert_token(
+        agent_name=current_agent_name,
+        user_id=user_id,
+        mcp_name=mcp_name,
+        access_token=access_token,
+        refresh_token=body.get("refresh_token"),
+        expires_at=expires_at,
+        scopes=scopes,
+    )
+    await _invalidate_caches_after_connect(current_agent_name, user_id, mcp_name)
+
+    opener_origin = state_data["caller_origin"] or settings.resolved_ui_origin
     return HTMLResponse(_callback_html(mcp_name=mcp_name, opener_origin=opener_origin))
 
 

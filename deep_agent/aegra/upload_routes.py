@@ -44,6 +44,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, TypeAlias
 from urllib.parse import unquote
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
@@ -60,6 +61,8 @@ from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.src.audit.events import AuditEventType
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
+
+_UPLOAD_BUSY_MSG = "another upload is in progress"
 
 logger = get_python_logger()
 
@@ -450,11 +453,7 @@ def _populate(
         UploadRejected: If any guard trips.
     """
     allowed = _allowed_extensions() if apply_allowlist else frozenset()
-    written_files = skipped = 0
-    written_bytes = 0
-    seen = 0
-    digests: dict[str, str] = {}
-    filtered: set[str] = set()
+    result = _PopulateResult(0, 0, 0, {}, set())
     # _safe_destination returns resolved paths, so the staging root has to be
     # resolved too for the relative_to() below to line up.
     staging_root = staging.resolve()
@@ -463,8 +462,7 @@ def _populate(
     # copy and the new one against the cap.
     tree_bytes = baseline
 
-    for entry in entries:
-        seen += 1
+    for seen, entry in enumerate(entries, start=1):
         if seen > settings.UPLOAD_MAX_FILE_COUNT:
             raise UploadRejected(
                 f"upload exceeds {settings.UPLOAD_MAX_FILE_COUNT} entries"
@@ -481,48 +479,75 @@ def _populate(
         # Symlinks and devices are skipped but DO count: unlike a directory,
         # the caller may have expected one of these to land.
         if not entry.is_regular:
-            skipped += 1
+            result.files_skipped += 1
             continue
 
-        # For entries that WILL be written, traversal is checked before the
-        # allowlist: a hostile path is rejected outright, not quietly skipped.
-        destination = _safe_destination(entry.name, staging)
-
-        landed = destination.relative_to(staging_root).as_posix()
-
-        if apply_allowlist and PurePosixPath(entry.name).suffix.lower() not in allowed:
-            skipped += 1
-            filtered.add(landed)
+        growth = _stage_entry(
+            entry,
+            staging,
+            staging_root,
+            result,
+            allowed=allowed if apply_allowlist else None,
+            digest=digest,
+        )
+        if growth is None:
             continue
 
-        replaced = destination.stat().st_size if destination.is_file() else 0
-
-        with entry.open() as source:
-            size, hexdigest = _write_entry(source, destination, digest=digest)
-
-        if hexdigest is not None:
-            # Keyed by where the bytes actually landed, NOT by the caller's
-            # spelling of the name. Deriving the key from the destination
-            # makes the map one-to-one with the filesystem by construction:
-            # two names that resolve to one file share a key, and two that
-            # resolve to different files can never collide. Keying on a
-            # normalized entry.name instead let " a.md" and "a.md" fold
-            # together, so one entry's digest vouched for the other and a
-            # file nobody declared was published.
-            digests[landed] = hexdigest
-
-        written_files += 1
-        written_bytes += size
-        tree_bytes += size - replaced
+        tree_bytes += growth
         if tree_bytes > settings.UPLOAD_MAX_EXTRACTED_BYTES:
             raise UploadRejected(
                 f"total size exceeds {settings.UPLOAD_MAX_EXTRACTED_BYTES} bytes"
             )
 
-    if written_files == 0:
+    if result.files_written == 0:
         raise UploadRejected("payload contained no permitted files")
 
-    return _PopulateResult(written_files, skipped, written_bytes, digests, filtered)
+    return result
+
+
+def _stage_entry(
+    entry: _Entry,
+    staging: Path,
+    staging_root: Path,
+    result: _PopulateResult,
+    *,
+    allowed: frozenset[str] | None,
+    digest: bool,
+) -> int | None:
+    """Write one regular entry into staging; return tree growth, None if filtered.
+
+    ``allowed`` is None when the extension allowlist does not apply.
+    """
+    # For entries that WILL be written, traversal is checked before the
+    # allowlist: a hostile path is rejected outright, not quietly skipped.
+    destination = _safe_destination(entry.name, staging)
+
+    landed = destination.relative_to(staging_root).as_posix()
+
+    if allowed is not None and PurePosixPath(entry.name).suffix.lower() not in allowed:
+        result.files_skipped += 1
+        result.filtered.add(landed)
+        return None
+
+    replaced = destination.stat().st_size if destination.is_file() else 0
+
+    with entry.open() as source:
+        size, hexdigest = _write_entry(source, destination, digest=digest)
+
+    if hexdigest is not None:
+        # Keyed by where the bytes actually landed, NOT by the caller's
+        # spelling of the name. Deriving the key from the destination
+        # makes the map one-to-one with the filesystem by construction:
+        # two names that resolve to one file share a key, and two that
+        # resolve to different files can never collide. Keying on a
+        # normalized entry.name instead let " a.md" and "a.md" fold
+        # together, so one entry's digest vouched for the other and a
+        # file nobody declared was published.
+        result.digests[landed] = hexdigest
+
+    result.files_written += 1
+    result.bytes_written += size
+    return size - replaced
 
 
 # ── Staging and publish ───────────────────────────────────────────────
@@ -593,86 +618,117 @@ def _upload_lock(data_root: Path) -> Iterator[None]:
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        try:
-            stale_stat = lock.stat()
-        except FileNotFoundError:
-            # Released between our attempt and the stat — caller can retry.
-            raise UploadBusy("another upload is in progress") from None
-        age = time.time() - stale_stat.st_mtime
-        if age < settings.UPLOAD_LOCK_TIMEOUT_SECONDS:
-            raise UploadBusy("another upload is in progress") from None
+        fd = _break_stale_lock(lock, data_root)
 
-        # Steal the stale lock by RENAMING it aside, not by unlinking it.
-        # Unlinking by path is unsafe: if two holders both see the same
-        # stale lock, the second one's unlink deletes the *fresh* lock the
-        # first just created, and both go on to publish concurrently.
-        stolen = data_root / f"{_LOCK_NAME}.stale-{uuid.uuid4().hex}"
+    our_token = _stamp_lock(fd)
+
+    try:
+        yield
+    finally:
+        _release_lock(lock, our_token)
+
+
+def _break_stale_lock(lock: Path, data_root: Path) -> int:
+    """Take over a lock older than the timeout and return the new lock's fd.
+
+    Called while handling the FileExistsError from the first acquire attempt.
+
+    Raises:
+        UploadBusy: If the lock is live, or another breaker got there first.
+    """
+    try:
+        stale_stat = lock.stat()
+    except FileNotFoundError:
+        # Released between our attempt and the stat — caller can retry.
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
+    age = time.time() - stale_stat.st_mtime
+    if age < settings.UPLOAD_LOCK_TIMEOUT_SECONDS:
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
+
+    # Steal the stale lock by RENAMING it aside, not by unlinking it.
+    # Unlinking by path is unsafe: if two holders both see the same
+    # stale lock, the second one's unlink deletes the *fresh* lock the
+    # first just created, and both go on to publish concurrently.
+    stolen = data_root / f"{_LOCK_NAME}.stale-{uuid.uuid4().hex}"
+    try:
+        os.rename(lock, stolen)
+    except OSError:
+        # Someone else stole it first; they now hold it.
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
+
+    _confirm_stolen_is_stale(lock, stolen, stale_stat.st_ino)
+
+    logger.warning("upload_lock_stale_broken", age_seconds=int(age))
+    Path(stolen).unlink(missing_ok=True)
+    try:
+        return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        # Stole the stale entry but lost the race to recreate it.
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
+
+
+def _confirm_stolen_is_stale(lock: Path, stolen: Path, stale_ino: int) -> None:
+    """Restore and raise UploadBusy if the renamed-aside lock was a live one.
+
+    rename() acts on whatever sits at the path *now*, which is not
+    necessarily the file we judged stale: a faster breaker may have
+    already swapped in its own fresh lock, and we would have taken
+    that. Confirm we got the stale inode before destroying it.
+
+    Inode identity is sound here, unlike on the release path: the
+    stale file is still allocated under its new name, so its number
+    cannot have been recycled for the replacement.
+    """
+    try:
+        stolen_ino = os.stat(stolen).st_ino
+    except OSError:
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
+
+    if stolen_ino != stale_ino:
+        # We took a live lock. Put it back under its original name and
+        # stand down; os.link recreates the entry for the same inode,
+        # so the holder's lock survives intact.
         try:
-            os.rename(lock, stolen)
+            os.link(stolen, lock)
         except OSError:
-            # Someone else stole it first; they now hold it.
-            raise UploadBusy("another upload is in progress") from None
-
-        # rename() acts on whatever sits at the path *now*, which is not
-        # necessarily the file we judged stale: a faster breaker may have
-        # already swapped in its own fresh lock, and we would have taken
-        # that. Confirm we got the stale inode before destroying it.
-        #
-        # Inode identity is sound here, unlike on the release path: the
-        # stale file is still allocated under its new name, so its number
-        # cannot have been recycled for the replacement.
-        try:
-            stolen_ino = os.stat(stolen).st_ino
-        except OSError:
-            raise UploadBusy("another upload is in progress") from None
-
-        if stolen_ino != stale_stat.st_ino:
-            # We took a live lock. Put it back under its original name and
-            # stand down; os.link recreates the entry for the same inode,
-            # so the holder's lock survives intact.
-            try:
-                os.link(stolen, lock)
-            except OSError:
-                # Another entry already occupies the path — the holder is
-                # represented there, so there is nothing to restore.
-                logger.warning("upload_lock_restore_skipped")
-            Path(stolen).unlink(missing_ok=True)
-            raise UploadBusy("another upload is in progress") from None
-
-        logger.warning("upload_lock_stale_broken", age_seconds=int(age))
+            # Another entry already occupies the path — the holder is
+            # represented there, so there is nothing to restore.
+            logger.warning("upload_lock_restore_skipped")
         Path(stolen).unlink(missing_ok=True)
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            # Stole the stale entry but lost the race to recreate it.
-            raise UploadBusy("another upload is in progress") from None
+        raise UploadBusy(_UPLOAD_BUSY_MSG) from None
 
-    # Stamp the lock with a unique token so release can tell our own lock
-    # from a successor's. Identifying it by inode instead would be wrong on
-    # Linux: ext4 recycles inode numbers, so a lock unlinked and recreated
-    # can land on the same st_ino and a stale-breaker's lock would look
-    # like ours. File contents are not recycled.
+
+def _stamp_lock(fd: int) -> str:
+    """Write a unique token into the freshly created lock and close it.
+
+    Release uses the token to tell our own lock from a successor's.
+    Identifying it by inode instead would be wrong on Linux: ext4 recycles
+    inode numbers, so a lock unlinked and recreated can land on the same
+    st_ino and a stale-breaker's lock would look like ours. File contents
+    are not recycled.
+    """
     our_token = uuid.uuid4().hex
     try:
         os.write(fd, f"{our_token}\n{os.getpid()}\n".encode())
     finally:
         os.close(fd)
+    return our_token
 
+
+def _release_lock(lock: Path, our_token: str) -> None:
+    """Remove the lock only if it still carries our token."""
+    held_by: str | None
     try:
-        yield
-    finally:
-        held_by: str | None
-        try:
-            held_by = lock.read_text().split("\n", 1)[0]
-        except OSError:
-            # Already gone, or unreadable — nothing of ours left to release.
-            held_by = None
-        if held_by == our_token:
-            lock.unlink(missing_ok=True)
-        elif held_by is not None:
-            # Our lock was broken as stale and someone else holds it now.
-            # Deleting theirs would admit a third writer alongside them.
-            logger.warning("upload_lock_not_ours_on_release")
+        held_by = lock.read_text().split("\n", 1)[0]
+    except OSError:
+        # Already gone, or unreadable — nothing of ours left to release.
+        held_by = None
+    if held_by == our_token:
+        lock.unlink(missing_ok=True)
+    elif held_by is not None:
+        # Our lock was broken as stale and someone else holds it now.
+        # Deleting theirs would admit a third writer alongside them.
+        logger.warning("upload_lock_not_ours_on_release")
 
 
 def _ingest(
@@ -885,7 +941,7 @@ async def _buffer(
     """
     total = 0
     hasher = hashlib.sha256() if digest else None
-    with destination.open("wb") as out:
+    async with await anyio.open_file(destination, "wb") as out:
         while chunk := await upload.read(_CHUNK):
             total += len(chunk)
             if total > settings.UPLOAD_MAX_ARCHIVE_BYTES:
@@ -898,7 +954,7 @@ async def _buffer(
                 )
             if hasher is not None:
                 hasher.update(chunk)
-            out.write(chunk)
+            await out.write(chunk)
     await upload.seek(0)
     return hasher.hexdigest() if hasher is not None else None
 
@@ -959,6 +1015,11 @@ _UPLOAD_REQUEST_BODY_SCHEMA = {
     "/upload",
     response_model=UploadResponse,
     openapi_extra=_UPLOAD_REQUEST_BODY_SCHEMA,
+    responses={
+        400: {"description": "Bad Request"},
+        409: {"description": "Conflict"},
+        500: {"description": "Internal Server Error"},
+    },
 )
 async def upload(request: Request) -> UploadResponse:
     """Publish an archive or a set of files to the agent's data directory.
@@ -1080,6 +1141,35 @@ async def _handle_upload(
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
 
+    expected_payload_digest, manifest = _parse_checksums(
+        user_id, raw_checksum, raw_checksums
+    )
+
+    payload: Path | list[UploadFile]
+    mode: Mode
+    if len(files) == 1:
+        payload, mode, payload_verified = await _prepare_single(
+            files, scratch, user_id, expected_payload_digest, manifest
+        )
+    else:
+        payload, mode, payload_verified = await _prepare_multiple(
+            files, user_id, expected_payload_digest, manifest
+        )
+
+    result = await _run_ingest(payload, mode, data_root, manifest, user_id)
+
+    # The archive's own digest is checked up in this function, before the
+    # payload is ever unpacked, so _ingest knows nothing about it.
+    result.checksum_verified = payload_verified
+
+    _record_published(result, user_id)
+    return result
+
+
+def _parse_checksums(
+    user_id: str, raw_checksum: str | None, raw_checksums: str | None
+) -> tuple[str | None, dict[str, str] | None]:
+    """Parse the caller's checksum fields, rejecting malformed ones with a 400."""
     # Parsed before the payload is touched, so a malformed digest or a missing
     # mandatory one costs nothing. Anything the caller did send is always
     # honoured, flag or no flag: they asserted something, and ignoring a
@@ -1097,98 +1187,131 @@ async def _handle_upload(
         )
     except ChecksumInvalid as exc:
         _reject(user_id, "unknown", str(exc))
+    return expected_payload_digest, manifest
 
-    payload: Path | list[UploadFile]
-    mode: Mode
-    if len(files) == 1:
-        buffered = scratch / "payload"
-        # Hash while buffering when there is something to compare against:
-        # one pass over bytes already being written to scratch.
-        actual_digest = await _buffer(
-            files[0], buffered, digest=expected_payload_digest is not None
-        )
-        # Mode is decided by content, never by filename or content-type.
-        try:
-            is_archive = _sniff_archive(buffered)
-        except UploadRejected as exc:
-            _reject(user_id, "unknown", str(exc))
 
-        # Known from here on, so rejections carry the real mode rather than
-        # the "unknown" the sniff-failure above has to use.
-        sniffed: Mode = "replace" if is_archive else "merge"
-
-        if is_archive and manifest is not None:
-            # An archive is verified as transmitted; its members are not.
-            # Accepting a per-file manifest here would report a verification
-            # that never happened.
-            _reject(
-                user_id,
-                sniffed,
-                "'checksums' applies to individually uploaded files. For an "
-                "archive, send 'checksum' over the archive file itself",
-            )
-
-        # A lone file is its own payload, so either spelling verifies the
-        # same bytes; an archive can only be covered by 'checksum'.
-        if settings.UPLOAD_CHECKSUM_REQUIRED and expected_payload_digest is None:
-            if is_archive:
-                _reject(user_id, sniffed, _REQUIRED_ARCHIVE_DETAIL)
-            if manifest is None:
-                _reject(user_id, sniffed, _REQUIRED_FILES_DETAIL)
-
-        if expected_payload_digest is not None and actual_digest != (
-            expected_payload_digest
-        ):
-            _reject(
-                user_id,
-                sniffed,
-                f"checksum mismatch: expected sha256:{expected_payload_digest}, "
-                f"got sha256:{actual_digest}",
-            )
-        payload_verified = expected_payload_digest is not None
-
-        if is_archive:
-            payload, mode = buffered, "replace"
-        else:
-            name = (files[0].filename or "").lower()
-            if name.endswith((".zip", ".tar")):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "File is named as an archive but is not a valid zip or tar"
-                    ),
-                )
-            payload, mode = files, "merge"
-    else:
-        # An archive is a snapshot and replaces the tree; loose files are
-        # merged into it. Mixing them in one request has no coherent
-        # meaning, and silently skipping the archive (it isn't on the
-        # extension allowlist) would look like a successful upload.
-        for candidate in files:
-            if await _looks_like_archive(candidate):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Archive '{candidate.filename}' must be uploaded on "
-                        f"its own, not alongside other files"
-                    ),
-                )
-        # Several parts, so there is no single stream to digest. Refusing a
-        # 'checksum' here beats letting the caller believe one was checked.
-        if expected_payload_digest is not None:
-            _reject(
-                user_id,
-                "merge",
-                "'checksum' covers a single uploaded file. Send 'checksums', "
-                "a JSON object of filename to sha256, for several files",
-            )
-        if settings.UPLOAD_CHECKSUM_REQUIRED and manifest is None:
-            _reject(user_id, "merge", _REQUIRED_FILES_DETAIL)
-        payload_verified = False
-        payload, mode = files, "merge"
-
+async def _prepare_single(
+    files: list[UploadFile],
+    scratch: Path,
+    user_id: str,
+    expected_payload_digest: str | None,
+    manifest: dict[str, str] | None,
+) -> tuple[Path | list[UploadFile], Mode, bool]:
+    """Buffer, sniff and verify a single part; return (payload, mode, verified)."""
+    buffered = scratch / "payload"
+    # Hash while buffering when there is something to compare against:
+    # one pass over bytes already being written to scratch.
+    actual_digest = await _buffer(
+        files[0], buffered, digest=expected_payload_digest is not None
+    )
+    # Mode is decided by content, never by filename or content-type.
     try:
-        result = await asyncio.to_thread(_ingest, payload, mode, data_root, manifest)
+        is_archive = _sniff_archive(buffered)
+    except UploadRejected as exc:
+        _reject(user_id, "unknown", str(exc))
+
+    _verify_single(
+        user_id, is_archive, expected_payload_digest, actual_digest, manifest
+    )
+    payload_verified = expected_payload_digest is not None
+
+    if is_archive:
+        return buffered, "replace", payload_verified
+    name = (files[0].filename or "").lower()
+    if name.endswith((".zip", ".tar")):
+        raise HTTPException(
+            status_code=400,
+            detail=("File is named as an archive but is not a valid zip or tar"),
+        )
+    return files, "merge", payload_verified
+
+
+def _verify_single(
+    user_id: str,
+    is_archive: bool,
+    expected_payload_digest: str | None,
+    actual_digest: str | None,
+    manifest: dict[str, str] | None,
+) -> None:
+    """Enforce the checksum rules for a single uploaded part."""
+    # Known from here on, so rejections carry the real mode rather than
+    # the "unknown" the sniff-failure has to use.
+    sniffed: Mode = "replace" if is_archive else "merge"
+
+    if is_archive and manifest is not None:
+        # An archive is verified as transmitted; its members are not.
+        # Accepting a per-file manifest here would report a verification
+        # that never happened.
+        _reject(
+            user_id,
+            sniffed,
+            "'checksums' applies to individually uploaded files. For an "
+            "archive, send 'checksum' over the archive file itself",
+        )
+
+    # A lone file is its own payload, so either spelling verifies the
+    # same bytes; an archive can only be covered by 'checksum'.
+    if settings.UPLOAD_CHECKSUM_REQUIRED and expected_payload_digest is None:
+        if is_archive:
+            _reject(user_id, sniffed, _REQUIRED_ARCHIVE_DETAIL)
+        if manifest is None:
+            _reject(user_id, sniffed, _REQUIRED_FILES_DETAIL)
+
+    if expected_payload_digest is not None and actual_digest != (
+        expected_payload_digest
+    ):
+        _reject(
+            user_id,
+            sniffed,
+            f"checksum mismatch: expected sha256:{expected_payload_digest}, "
+            f"got sha256:{actual_digest}",
+        )
+
+
+async def _prepare_multiple(
+    files: list[UploadFile],
+    user_id: str,
+    expected_payload_digest: str | None,
+    manifest: dict[str, str] | None,
+) -> tuple[Path | list[UploadFile], Mode, bool]:
+    """Validate several loose parts; return (payload, mode, verified)."""
+    # An archive is a snapshot and replaces the tree; loose files are
+    # merged into it. Mixing them in one request has no coherent
+    # meaning, and silently skipping the archive (it isn't on the
+    # extension allowlist) would look like a successful upload.
+    for candidate in files:
+        if await _looks_like_archive(candidate):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Archive '{candidate.filename}' must be uploaded on "
+                    f"its own, not alongside other files"
+                ),
+            )
+    # Several parts, so there is no single stream to digest. Refusing a
+    # 'checksum' here beats letting the caller believe one was checked.
+    if expected_payload_digest is not None:
+        _reject(
+            user_id,
+            "merge",
+            "'checksum' covers a single uploaded file. Send 'checksums', "
+            "a JSON object of filename to sha256, for several files",
+        )
+    if settings.UPLOAD_CHECKSUM_REQUIRED and manifest is None:
+        _reject(user_id, "merge", _REQUIRED_FILES_DETAIL)
+    return files, "merge", False
+
+
+async def _run_ingest(
+    payload: Path | list[UploadFile],
+    mode: Mode,
+    data_root: Path,
+    manifest: dict[str, str] | None,
+    user_id: str,
+) -> UploadResponse:
+    """Run _ingest in a worker thread, mapping its failures to HTTP errors."""
+    try:
+        return await asyncio.to_thread(_ingest, payload, mode, data_root, manifest)
     except UploadRejected as exc:
         _reject(user_id, mode, str(exc))
     except UploadBusy as exc:
@@ -1204,10 +1327,9 @@ async def _handle_upload(
             status_code=500, detail="Failed to publish upload"
         ) from None
 
-    # The archive's own digest is checked up in this function, before the
-    # payload is ever unpacked, so _ingest knows nothing about it.
-    result.checksum_verified = payload_verified
 
+def _record_published(result: UploadResponse, user_id: str) -> None:
+    """Log and audit a successfully published upload."""
     logger.info(
         "upload_published",
         user_id=user_id,
@@ -1228,10 +1350,16 @@ async def _handle_upload(
         checksum_verified=result.checksum_verified,
         files_verified=result.files_verified,
     )
-    return result
 
 
-@upload_router.delete("/upload", response_model=DeleteResponse)
+@upload_router.delete(
+    "/upload",
+    response_model=DeleteResponse,
+    responses={
+        409: {"description": "Conflict"},
+        500: {"description": "Internal Server Error"},
+    },
+)
 async def clear_uploaded_data(request: Request) -> DeleteResponse:
     """Delete everything previously published to the agent's data directory.
 

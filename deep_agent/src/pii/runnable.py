@@ -34,11 +34,27 @@ When only PII is enabled (Guardian off):
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from deep_agent.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
+
+
+def _merged_token_map(
+    container: dict[str, str], thread_id: str | None
+) -> dict[str, str]:
+    """Return the container merged with the thread's token map, or the container itself."""
+    if thread_id:
+        try:
+            from deep_agent.src.pii.scrubber import _thread_token_maps
+
+            merged = dict(container)
+            merged.update(_thread_token_maps.get(thread_id, {}))
+            return merged
+        except Exception:
+            pass
+    return container
 
 
 def _preview(value: Any, max_len: int = 120) -> str:
@@ -289,6 +305,19 @@ class PIIAwareRunnable:
         restored_output = _restore_args(output, container)
         return {**event, "data": {**data, "output": restored_output}}
 
+    def _restore_tool_event(
+        self,
+        event: dict,
+        event_type: str,
+        token_map: Callable[[], dict[str, str]],
+    ) -> dict:
+        """Restore tokens on on_tool_start / on_tool_end events; pass others through."""
+        if event_type == "on_tool_start":
+            return self._restore_tool_event_args(event, token_map())
+        if event_type == "on_tool_end":
+            return self._restore_tool_event_output(event, token_map())
+        return event
+
     # ── Core async interface ─────────────────────────────────────────────
 
     async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
@@ -304,23 +333,11 @@ class PIIAwareRunnable:
         container, owned = self._setup_container()
         thread_id: str | None = (config or {}).get("configurable", {}).get("thread_id")
 
-        def _token_map() -> dict[str, str]:
-            if thread_id:
-                try:
-                    from deep_agent.src.pii.scrubber import _thread_token_maps
-
-                    merged = dict(container)
-                    merged.update(_thread_token_maps.get(thread_id, {}))
-                    return merged
-                except Exception:
-                    pass
-            return container
-
         async for chunk in self._runnable.astream(input, config, **kwargs):
             if isinstance(chunk, tuple) and len(chunk) == 2:
                 mode, data = chunk
                 if mode == "messages":
-                    tok_map = _token_map()
+                    tok_map = _merged_token_map(container, thread_id)
                     if tok_map:
                         data = _restore_message_stream_data(data, tok_map)
                     yield (mode, data)
@@ -352,16 +369,7 @@ class PIIAwareRunnable:
 
         def _token_map() -> dict[str, str]:
             """Return the best available token map at yield time."""
-            if thread_id:
-                try:
-                    from deep_agent.src.pii.scrubber import _thread_token_maps
-
-                    merged = dict(container)
-                    merged.update(_thread_token_maps.get(thread_id, {}))
-                    return merged
-                except Exception:
-                    pass
-            return container
+            return _merged_token_map(container, thread_id)
 
         # Buffer on_chat_model_stream events per run_id (one LLM call), so each
         # call's output is restored and flushed independently — as soon as that
@@ -385,13 +393,7 @@ class PIIAwareRunnable:
                 yield event
                 continue
 
-            if event_type == "on_tool_start":
-                event = self._restore_tool_event_args(event, _token_map())
-
-            elif event_type == "on_tool_end":
-                event = self._restore_tool_event_output(event, _token_map())
-
-            yield event
+            yield self._restore_tool_event(event, event_type, _token_map)
 
         # Defensive: flush any run whose end event never arrived.
         for run_id, events in buffers.items():

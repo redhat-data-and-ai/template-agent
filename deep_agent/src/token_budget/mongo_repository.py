@@ -179,7 +179,7 @@ class TokenUsageMongoRepository:
         doc = await self._daily_collection.find_one({"user_id": user_id, "date": day})
         return cast(dict[str, Any] | None, doc)
 
-    async def close(self) -> None:
+    def close(self) -> None:
         """Close the underlying Motor client and release connections."""
         if self._client is not None:
             self._client.close()

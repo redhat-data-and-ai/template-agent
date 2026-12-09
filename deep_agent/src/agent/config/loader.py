@@ -18,6 +18,7 @@ Classes:
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -133,6 +134,32 @@ def _index_declared_providers(configs: ModelConfigs) -> dict[str, str]:
     return index
 
 
+def _consume_jsonc_string(text: str, i: int, result: list[str]) -> int:
+    """Copy the string literal opening at ``text[i]`` into result; return the index after it."""
+    n = len(text)
+    result.append(text[i])
+    i += 1
+    while i < n:
+        c = text[i]
+        result.append(c)
+        if c == "\\":
+            i += 1
+            if i < n:
+                result.append(text[i])
+        elif c == '"':
+            break
+        i += 1
+    return i + 1
+
+
+def _skip_jsonc_line_comment(text: str, i: int) -> int:
+    """Return the index of the line terminator ending the comment at ``text[i]`` (or EOF)."""
+    n = len(text)
+    while i < n and text[i] not in "\n\r":
+        i += 1
+    return i
+
+
 def _strip_jsonc_comments(text: str) -> str:
     """Remove ``//`` line comments outside JSON string literals."""
     result: list[str] = []
@@ -142,30 +169,35 @@ def _strip_jsonc_comments(text: str) -> str:
     while i < n:
         ch = text[i]
         if ch == '"':
-            result.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                result.append(c)
-                if c == "\\":
-                    i += 1
-                    if i < n:
-                        result.append(text[i])
-                elif c == '"':
-                    break
-                i += 1
-            i += 1
+            i = _consume_jsonc_string(text, i, result)
             continue
 
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] not in "\n\r":
-                i += 1
+            i = _skip_jsonc_line_comment(text, i)
             continue
 
         result.append(ch)
         i += 1
 
     return "".join(result)
+
+
+def _coerce_model_number(
+    data: dict[str, Any],
+    field: str,
+    convert: Callable[[Any], Any],
+    warning: str,
+    filename: str,
+) -> None:
+    """Convert ``data[field]`` in place; on failure log ``warning`` and drop the field."""
+    raw = data.get(field)
+    if raw is None:
+        return
+    try:
+        data[field] = convert(raw)
+    except (TypeError, ValueError):
+        logger.warning(warning, raw, filename)
+        data.pop(field)
 
 
 def _load_jsonc(path: Path) -> dict[str, Any]:
@@ -501,29 +533,20 @@ class AgentConfig:
                     continue
                 model_id = str(data.get("model_id", model_file.stem))
 
-                raw_temp = data.get("temperature")
-                if raw_temp is not None:
-                    try:
-                        data["temperature"] = float(raw_temp)
-                    except (TypeError, ValueError):
-                        logger.warning(
-                            "Invalid temperature %r in %s, using default",
-                            raw_temp,
-                            model_file.name,
-                        )
-                        data.pop("temperature")
-
-                raw_max = data.get("max_tokens")
-                if raw_max is not None:
-                    try:
-                        data["max_tokens"] = int(float(raw_max))
-                    except (TypeError, ValueError):
-                        logger.warning(
-                            "Invalid max_tokens %r in %s, using default",
-                            raw_max,
-                            model_file.name,
-                        )
-                        data.pop("max_tokens")
+                _coerce_model_number(
+                    data,
+                    "temperature",
+                    float,
+                    "Invalid temperature %r in %s, using default",
+                    model_file.name,
+                )
+                _coerce_model_number(
+                    data,
+                    "max_tokens",
+                    lambda v: int(float(v)),
+                    "Invalid max_tokens %r in %s, using default",
+                    model_file.name,
+                )
 
                 provider = _canonical_provider(data.get("provider"), model_file.name)
                 key: ModelConfigKey = (provider, model_id)
@@ -685,6 +708,11 @@ class AgentConfig:
             )
             return
 
+        AgentConfig._validate_oauth_block(name, auth_mode, oauth)
+
+    @staticmethod
+    def _validate_oauth_block(name: str, auth_mode: str, oauth: dict[str, Any]) -> None:
+        """Log errors/warnings for an ``oauth``/``dcr`` server's ``oauth`` block."""
         grant_type = oauth.get("grant_type", "authorization_code")
 
         if auth_mode == "dcr" and grant_type == "client_credentials":

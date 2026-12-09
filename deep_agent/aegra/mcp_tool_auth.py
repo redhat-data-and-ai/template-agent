@@ -25,6 +25,31 @@ def _mcp_auth_interrupt_payload(exc: NeedsAuthorization) -> str:
     )
 
 
+def _schema_accepts_string(prop: dict[str, Any]) -> bool:
+    """True when a schema property is typed (or union-typed) as string."""
+    expected_type = prop.get("type", "")
+    if expected_type == "string" or (
+        isinstance(expected_type, list) and "string" in expected_type
+    ):
+        return True
+    union_schemas = prop.get("anyOf", []) + prop.get("oneOf", [])
+    return any("string" in str(s.get("type", "")) for s in union_schemas)
+
+
+def _parse_json_container(value: str) -> dict[str, Any] | list[Any] | None:
+    """Parse *value* as a JSON object/array, or return None if it isn't one."""
+    stripped = value.strip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return None
+
+
 def _fix_stringified_json_args(tool: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     """Parse stringified JSON args when the tool schema expects object/array.
 
@@ -50,30 +75,18 @@ def _fix_stringified_json_args(tool: Any, kwargs: dict[str, Any]) -> dict[str, A
 
     fixed = dict(kwargs)
     for key, value in fixed.items():
-        if not isinstance(value, str):
-            continue
-        prop = schema_props.get(key, {})
-        expected_type = prop.get("type", "")
-        if expected_type == "string" or (
-            isinstance(expected_type, list) and "string" in expected_type
+        if not isinstance(value, str) or _schema_accepts_string(
+            schema_props.get(key, {})
         ):
             continue
-        union_schemas = prop.get("anyOf", []) + prop.get("oneOf", [])
-        if any("string" in str(s.get("type", "")) for s in union_schemas):
-            continue
-        stripped = value.strip()
-        if stripped and stripped[0] in ("{", "["):
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, (dict, list)):
-                    fixed[key] = parsed
-                    logger.debug(
-                        "Fixed stringified JSON arg '%s' for tool '%s'",
-                        key,
-                        getattr(tool, "name", "?"),
-                    )
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                pass
+        parsed = _parse_json_container(value)
+        if parsed is not None:
+            fixed[key] = parsed
+            logger.debug(
+                "Fixed stringified JSON arg '%s' for tool '%s'",
+                key,
+                getattr(tool, "name", "?"),
+            )
     return fixed
 
 
@@ -121,63 +134,77 @@ def _make_safe_ainvoke(target_tool: Any) -> Any:
     return safe_ainvoke
 
 
+def _auth_retrying_coroutine(tool: Any, coroutine: Any) -> Any:
+    """Wrap an async tool body so NeedsAuthorization interrupts and retries."""
+
+    async def wrapped_coroutine(**kwargs: Any) -> Any:
+        while True:
+            try:
+                kwargs = _fix_stringified_json_args(tool, kwargs)
+                return await coroutine(**kwargs)
+            except NeedsAuthorization as exc:
+                logger.warning(
+                    "[%s] MCP auth required — interrupting run (tool=%s)",
+                    exc.mcp_name,
+                    getattr(tool, "name", "?"),
+                )
+                interrupt(_mcp_auth_interrupt_payload(exc))
+
+    return wrapped_coroutine
+
+
+def _auth_retrying_func(tool: Any, func: Any) -> Any:
+    """Wrap a sync tool body so NeedsAuthorization interrupts and retries."""
+
+    def wrapped_func(**kwargs: Any) -> Any:
+        while True:
+            try:
+                kwargs = _fix_stringified_json_args(tool, kwargs)
+                return func(**kwargs)
+            except NeedsAuthorization as exc:
+                logger.warning(
+                    "[%s] MCP auth required — interrupting run (tool=%s)",
+                    exc.mcp_name,
+                    getattr(tool, "name", "?"),
+                )
+                interrupt(_mcp_auth_interrupt_payload(exc))
+
+    return wrapped_func
+
+
+def _install_wrapped_body(
+    tool: Any, attr: str, wrapped_body: Any, fallback_message: str
+) -> Any:
+    """Copy *tool* with *attr* replaced (patching in place on failure) + safe ainvoke."""
+    try:
+        wrapped = tool.model_copy(update={attr: wrapped_body})
+    except Exception:
+        logger.info(fallback_message, getattr(tool, "name", "?"))
+        setattr(tool, attr, wrapped_body)
+        wrapped = tool
+    object.__setattr__(wrapped, "ainvoke", _make_safe_ainvoke(wrapped))
+    return wrapped
+
+
 def _wrap_single_tool(tool: Any) -> Any:
     coroutine = getattr(tool, "coroutine", None)
     func = getattr(tool, "func", None)
 
     if inspect.iscoroutinefunction(coroutine):
-
-        async def wrapped_coroutine(**kwargs: Any) -> Any:
-            while True:
-                try:
-                    kwargs = _fix_stringified_json_args(tool, kwargs)
-                    return await coroutine(**kwargs)
-                except NeedsAuthorization as exc:
-                    logger.warning(
-                        "[%s] MCP auth required — interrupting run (tool=%s)",
-                        exc.mcp_name,
-                        getattr(tool, "name", "?"),
-                    )
-                    interrupt(_mcp_auth_interrupt_payload(exc))
-
-        try:
-            wrapped = tool.model_copy(update={"coroutine": wrapped_coroutine})
-        except Exception:
-            logger.info(
-                "model_copy failed for tool '%s' — patching coroutine directly",
-                getattr(tool, "name", "?"),
-            )
-            tool.coroutine = wrapped_coroutine
-            wrapped = tool
-        object.__setattr__(wrapped, "ainvoke", _make_safe_ainvoke(wrapped))
-        return wrapped
+        return _install_wrapped_body(
+            tool,
+            "coroutine",
+            _auth_retrying_coroutine(tool, coroutine),
+            "model_copy failed for tool '%s' — patching coroutine directly",
+        )
 
     if func is not None and inspect.isfunction(func):
-
-        def wrapped_func(**kwargs: Any) -> Any:
-            while True:
-                try:
-                    kwargs = _fix_stringified_json_args(tool, kwargs)
-                    return func(**kwargs)
-                except NeedsAuthorization as exc:
-                    logger.warning(
-                        "[%s] MCP auth required — interrupting run (tool=%s)",
-                        exc.mcp_name,
-                        getattr(tool, "name", "?"),
-                    )
-                    interrupt(_mcp_auth_interrupt_payload(exc))
-
-        try:
-            wrapped = tool.model_copy(update={"func": wrapped_func})
-        except Exception:
-            logger.info(
-                "model_copy failed for tool '%s' — patching func directly",
-                getattr(tool, "name", "?"),
-            )
-            tool.func = wrapped_func
-            wrapped = tool
-        object.__setattr__(wrapped, "ainvoke", _make_safe_ainvoke(wrapped))
-        return wrapped
+        return _install_wrapped_body(
+            tool,
+            "func",
+            _auth_retrying_func(tool, func),
+            "model_copy failed for tool '%s' — patching func directly",
+        )
 
     object.__setattr__(tool, "ainvoke", _make_safe_ainvoke(tool))
     return tool

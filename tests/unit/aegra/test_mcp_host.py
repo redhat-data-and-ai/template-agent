@@ -396,7 +396,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -426,7 +425,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -456,7 +454,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -496,7 +493,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -534,7 +530,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -570,7 +565,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -606,7 +600,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -637,7 +630,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -667,7 +659,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -695,7 +686,6 @@ class TestRouteWiring:
 
         with patch(
             "deep_agent.aegra.mcp_routes._authenticated_user_id",
-            new_callable=AsyncMock,
             return_value="user-1",
         ):
             request.json = AsyncMock(return_value=["x"])
@@ -717,7 +707,6 @@ class TestRouteWiring:
 
         with patch(
             "deep_agent.aegra.mcp_routes._authenticated_user_id",
-            new_callable=AsyncMock,
             return_value="user-1",
         ):
             request.json = AsyncMock(side_effect=ValueError("x"))
@@ -761,7 +750,6 @@ class TestRouteWiring:
 
         with patch(
             "deep_agent.aegra.mcp_routes._authenticated_user_id",
-            new_callable=AsyncMock,
             return_value="user-1",
         ):
             request.json = AsyncMock(side_effect=ValueError("bad"))
@@ -790,7 +778,6 @@ class TestRouteWiring:
 
         with patch(
             "deep_agent.aegra.mcp_routes._authenticated_user_id",
-            new_callable=AsyncMock,
             return_value="user-1",
         ):
             request.json = AsyncMock(return_value={"name": "t"})
@@ -825,7 +812,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -855,7 +841,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             pytest.raises(HTTPException) as exc,
@@ -876,7 +861,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             pytest.raises(HTTPException) as exc,
@@ -896,7 +880,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             pytest.raises(HTTPException) as exc,
@@ -916,7 +899,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             pytest.raises(HTTPException) as exc,
@@ -936,7 +918,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -962,7 +943,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             pytest.raises(HTTPException) as exc,
@@ -981,7 +961,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -1005,7 +984,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -1039,7 +1017,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -1063,7 +1040,6 @@ class TestRouteWiring:
         with (
             patch(
                 "deep_agent.aegra.mcp_routes._authenticated_user_id",
-                new_callable=AsyncMock,
                 return_value="user-1",
             ),
             patch(
@@ -1136,7 +1112,7 @@ class TestRouteAuthHelpers:
             patch("deep_agent.aegra.auth.ENVIRONMENT", "development"),
             patch("deep_agent.aegra.auth.DEV_USER_ID", "dev-user"),
         ):
-            user_id = await mcp_routes._authenticated_user_id(request)
+            user_id = mcp_routes._authenticated_user_id(request)
 
         assert user_id == "dev-user"
 
@@ -1152,7 +1128,7 @@ class TestRouteAuthHelpers:
             patch("deep_agent.aegra.auth.ENVIRONMENT", "production"),
             pytest.raises(HTTPException) as exc,
         ):
-            await mcp_routes._authenticated_user_id(request)
+            mcp_routes._authenticated_user_id(request)
 
         assert exc.value.status_code == 500
 
@@ -1168,7 +1144,7 @@ class TestRouteAuthHelpers:
             patch("deep_agent.aegra.auth.ENVIRONMENT", "development"),
             pytest.raises(HTTPException) as exc,
         ):
-            await mcp_routes._authenticated_user_id(request)
+            mcp_routes._authenticated_user_id(request)
 
         assert exc.value.status_code == 401
 
@@ -1187,7 +1163,7 @@ class TestRouteAuthHelpers:
                 return_value={"sub": "user-42"},
             ),
         ):
-            user_id = await mcp_routes._authenticated_user_id(request)
+            user_id = mcp_routes._authenticated_user_id(request)
 
         assert user_id == "user-42"
 

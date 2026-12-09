@@ -30,6 +30,8 @@ from deep_agent.src.schema import (
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
 
+_PROJECT_NOT_FOUND = "Project not found"
+
 logger = get_python_logger()
 
 projects_router = APIRouter(tags=["projects"])
@@ -74,7 +76,11 @@ def _is_duplicate_name(exc: BaseException) -> bool:
 # ── CRUD ──────────────────────────────────────────────────────
 
 
-@projects_router.get("/projects", response_model=ProjectListResponse)
+@projects_router.get(
+    "/projects",
+    response_model=ProjectListResponse,
+    responses={503: {"description": "Service Unavailable"}},
+)
 async def list_projects(request: Request) -> ProjectListResponse:
     """Return all projects for the authenticated user."""
     user_id = await authenticated_user_id(request, reject_anonymous=True)
@@ -83,7 +89,15 @@ async def list_projects(request: Request) -> ProjectListResponse:
     return ProjectListResponse(projects=[_row_to_project(r) for r in rows])
 
 
-@projects_router.post("/projects", response_model=Project, status_code=201)
+@projects_router.post(
+    "/projects",
+    response_model=Project,
+    status_code=201,
+    responses={
+        409: {"description": "Conflict"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def create_project(body: ProjectCreate, request: Request) -> Project:
     """Create a project; 409 if the name is already used by this user."""
     user_id = await authenticated_user_id(request, reject_anonymous=True)
@@ -101,7 +115,13 @@ async def create_project(body: ProjectCreate, request: Request) -> Project:
     return _row_to_project(row)
 
 
-@projects_router.post("/projects/assign")
+@projects_router.post(
+    "/projects/assign",
+    responses={
+        404: {"description": "Not Found"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def assign_thread(body: ProjectAssignRequest, request: Request) -> dict[str, Any]:
     """Assign or unassign a thread to a project."""
     user_id = await authenticated_user_id(request, reject_anonymous=True)
@@ -109,12 +129,12 @@ async def assign_thread(body: ProjectAssignRequest, request: Request) -> dict[st
 
     if body.project_id:
         if not await repo.verify_project_ownership(body.project_id, user_id):
-            raise HTTPException(status_code=404, detail="Project not found")
+            raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
 
     try:
         await repo.assign_thread_to_project(body.thread_id, body.project_id, user_id)
     except ProjectNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found") from None
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND) from None
     except ThreadNotFoundError:
         raise HTTPException(status_code=404, detail="Thread not found") from None
     return {
@@ -124,7 +144,16 @@ async def assign_thread(body: ProjectAssignRequest, request: Request) -> dict[st
     }
 
 
-@projects_router.patch("/projects/{project_id}", response_model=Project)
+@projects_router.patch(
+    "/projects/{project_id}",
+    response_model=Project,
+    responses={
+        404: {"description": "Not Found"},
+        409: {"description": "Conflict"},
+        422: {"description": "Unprocessable Content"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def update_project(
     project_id: str, body: ProjectUpdate, request: Request
 ) -> Project:
@@ -147,13 +176,19 @@ async def update_project(
             ) from exc
         raise
     if not row:
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
     tc = await repo.count_project_threads(project_id, user_id)
     return _row_to_project(row, thread_count=tc)
 
 
 @projects_router.delete(
-    "/projects/{project_id}", response_model=ProjectDeletionResponse
+    "/projects/{project_id}",
+    response_model=ProjectDeletionResponse,
+    responses={
+        404: {"description": "Not Found"},
+        500: {"description": "Internal Server Error"},
+        503: {"description": "Service Unavailable"},
+    },
 )
 async def delete_project(
     project_id: str, request: Request, keep_threads: bool = False
@@ -167,14 +202,14 @@ async def delete_project(
     repo = _get_repo()
 
     if not await repo.verify_project_ownership(project_id, user_id):
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
 
     try:
         deleted_thread_ids = await repo.delete_project_with_threads(
             project_id, user_id, keep_threads=keep_threads
         )
     except ProjectNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found") from None
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND) from None
     except ProjectsStorageError:
         logger.exception("project_delete_failed")
         raise HTTPException(
@@ -194,7 +229,13 @@ async def delete_project(
     )
 
 
-@projects_router.get("/projects/{project_id}/threads")
+@projects_router.get(
+    "/projects/{project_id}/threads",
+    responses={
+        404: {"description": "Not Found"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def get_project_threads(
     project_id: str, request: Request
 ) -> list[dict[str, Any]]:
@@ -203,13 +244,18 @@ async def get_project_threads(
     repo = _get_repo()
 
     if not await repo.verify_project_ownership(project_id, user_id):
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
 
     return await repo.get_project_threads(project_id, user_id)
 
 
 @projects_router.post(
-    "/projects/{project_id}/unassign-all", response_model=ProjectUnassignAllResponse
+    "/projects/{project_id}/unassign-all",
+    response_model=ProjectUnassignAllResponse,
+    responses={
+        404: {"description": "Not Found"},
+        503: {"description": "Service Unavailable"},
+    },
 )
 async def unassign_all_threads(
     project_id: str, request: Request
@@ -219,12 +265,12 @@ async def unassign_all_threads(
     repo = _get_repo()
 
     if not await repo.verify_project_ownership(project_id, user_id):
-        raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
 
     try:
         thread_ids = await repo.unassign_all_threads(project_id, user_id)
     except ProjectNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found") from None
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND) from None
     return ProjectUnassignAllResponse(
         status="success",
         message=f"{len(thread_ids)} conversation(s) moved to Chats.",

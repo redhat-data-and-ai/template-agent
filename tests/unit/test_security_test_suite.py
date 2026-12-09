@@ -41,7 +41,7 @@ class TestAuthBypassProd:
         ):
             request = MagicMock()
             with pytest.raises(HTTPException) as exc_info:
-                await _authenticated_user_id(request)
+                _authenticated_user_id(request)
 
             assert exc_info.value.status_code == 500
             assert "Authentication bypass disabled in production" in str(

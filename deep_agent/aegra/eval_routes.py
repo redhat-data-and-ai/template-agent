@@ -28,6 +28,14 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+from deep_agent.utils.pylogger import log_safe
+
+_BEARER_PREFIX = "Bearer "
+_EVAL_TRIGGER_SUB_KEY = "eval:trigger_sub"
+_DEFAULT_CONFIG_DIR = "config/agent"
+_EVAL_RUNNER_NOT_DEPLOYED = "EVAL_RUNNER_URL not set — eval runner is not deployed"
+_NO_COMPLETED_RESULTS = "no completed eval results"
+
 _bearer = HTTPBearer(auto_error=False)
 
 
@@ -172,31 +180,45 @@ _EVAL_INTERNAL_TOKEN: str = os.environ.get("EVAL_INTERNAL_TOKEN", "")
 _EVAL_KEY_TTL = 3600  # 60-min safety-net; explicit cleanup via /evals/internal/cleanup
 
 
-def _extract_sub(request: Request) -> str | None:
-    """Extract sub from the Bearer JWT in the request without signature verification."""
-    from deep_agent.aegra.auth import _decode_sub_unverified
+def _bearer_claims(request: Request) -> dict[str, Any] | None:
+    """Claims of the request's Bearer JWT: signature verified, expiry not checked.
+
+    With auth disabled (local dev) there is no JWKS to verify against, so the
+    caller is the configured dev user.
+    """
+    from deep_agent.aegra.auth import (
+        DEV_USER_ID,
+        DEV_USERNAME,
+        ENABLE_AUTH,
+        _decode_token,
+    )
 
     auth = request.headers.get("authorization", "")
-    if not auth.startswith("Bearer "):
+    if not auth.startswith(_BEARER_PREFIX):
         return None
-    return _decode_sub_unverified(auth[7:])
+    if not ENABLE_AUTH:
+        return {"sub": DEV_USER_ID, "preferred_username": DEV_USERNAME}
+    try:
+        return _decode_token(auth[len(_BEARER_PREFIX) :], verify_exp=False)
+    except Exception:
+        return None
+
+
+def _extract_sub(request: Request) -> str | None:
+    """Extract ``sub`` from the request's verified Bearer JWT."""
+    claims = _bearer_claims(request)
+    sub = claims.get("sub") if claims else None
+    return str(sub) if sub else None
 
 
 def _extract_username(request: Request) -> str | None:
-    """Extract preferred_username from the Bearer JWT (falls back to sub)."""
-    import jwt as _jwt
-
-    auth = request.headers.get("authorization", "")
-    if not auth.startswith("Bearer "):
+    """Extract preferred_username from the verified Bearer JWT (falls back to sub)."""
+    claims = _bearer_claims(request)
+    if not claims:
         return None
-    try:
-        payload = _jwt.decode(auth[7:], options={"verify_signature": False})
-        return (
-            str(payload.get("preferred_username") or payload.get("sub") or "").strip()
-            or None
-        )
-    except Exception:
-        return None
+    return (
+        str(claims.get("preferred_username") or claims.get("sub") or "").strip() or None
+    )
 
 
 def _write_eval_redis(sub: str, refresh_token: str) -> None:
@@ -212,7 +234,7 @@ def _write_eval_redis(sub: str, refresh_token: str) -> None:
             encrypted = encrypt_secret(refresh_token)
             if encrypted:
                 cache_set(f"eval:refresh:{sub}", encrypted, _EVAL_KEY_TTL)
-        cache_set("eval:trigger_sub", sub, _EVAL_KEY_TTL)
+        cache_set(_EVAL_TRIGGER_SUB_KEY, sub, _EVAL_KEY_TTL)
     except Exception:
         pass  # never block the eval trigger
 
@@ -230,7 +252,7 @@ _HASH_EXCLUDE_DIRS = {"evals", "deployment"}
 
 def _compute_config_hash() -> str:
     """SHA256 of behavior-relevant config files (prompts, skills, runtime, tools)."""
-    config_dir = Path(os.environ.get("AGENT_CONFIG_DIR", "config/agent"))
+    config_dir = Path(os.environ.get("AGENT_CONFIG_DIR", _DEFAULT_CONFIG_DIR))
     h = hashlib.sha256()
     if config_dir.exists():
         for fpath in sorted(config_dir.rglob("*")):
@@ -288,6 +310,34 @@ class EvalRunResponse(BaseModel):
     conversation_id: str
 
 
+def _ai_message_text(content: Any) -> str:
+    """Return the stripped text of an AI message's content ('' if none)."""
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        return " ".join(
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        ).strip()
+    return ""
+
+
+def _ai_message_tool_calls(msg: dict) -> list[dict[str, Any]]:
+    """Return the non-internal tool calls of a plain-dict AI message."""
+    calls: list[dict[str, Any]] = []
+    for tc in msg.get("tool_calls", []):
+        name = tc.get("name", "")
+        if name and name not in _INTERNAL_TOOLS:
+            calls.append(
+                {
+                    "tool_name": name,
+                    "arguments": tc.get("args", {}),
+                }
+            )
+    return calls
+
+
 def _extract_from_messages(messages: list[dict]) -> tuple[str, list[dict], list[str]]:
     """Extract response, MCP tool calls, and contexts from state messages (plain dicts)."""
     final_response = ""
@@ -298,27 +348,10 @@ def _extract_from_messages(messages: list[dict]) -> tuple[str, list[dict], list[
         msg_type = msg.get("type", "")
 
         if msg_type == "ai":
-            content = msg.get("content", "")
-            if isinstance(content, str) and content.strip():
-                final_response = content.strip()
-            elif isinstance(content, list):
-                text = " ".join(
-                    b.get("text", "")
-                    for b in content
-                    if isinstance(b, dict) and b.get("type") == "text"
-                ).strip()
-                if text:
-                    final_response = text
-
-            for tc in msg.get("tool_calls", []):
-                name = tc.get("name", "")
-                if name and name not in _INTERNAL_TOOLS:
-                    tool_calls.append(
-                        {
-                            "tool_name": name,
-                            "arguments": tc.get("args", {}),
-                        }
-                    )
+            text = _ai_message_text(msg.get("content", ""))
+            if text:
+                final_response = text
+            tool_calls.extend(_ai_message_tool_calls(msg))
 
         elif msg_type == "tool":
             content = msg.get("content", "")
@@ -350,45 +383,59 @@ async def _run_and_get_state(
     return resp.json()  # type: ignore[no-any-return]
 
 
+def _message_as_dict(msg: Any) -> dict:
+    """Return a message as a dict (its ``__dict__`` for objects, else {})."""
+    if isinstance(msg, dict):
+        return msg
+    return msg.__dict__ if hasattr(msg, "__dict__") else {}
+
+
+def _tool_call_name_and_args(tc: Any) -> tuple[Any, Any]:
+    """Return (name, args) from a dict or object tool call."""
+    if isinstance(tc, dict):
+        return tc.get("name", ""), tc.get("args", {})
+    return getattr(tc, "name", ""), getattr(tc, "args", {})
+
+
+def _parse_function_call_args(args_raw: Any) -> Any:
+    """Decode Gemini function_call arguments, falling back to {} on bad JSON."""
+    try:
+        return json.loads(args_raw) if isinstance(args_raw, str) else args_raw
+    except Exception:
+        return {}
+
+
+def _gemini_function_call(msg_dict: dict) -> dict[str, Any] | None:
+    """Return the non-internal additional_kwargs.function_call as a tool call."""
+    fc = msg_dict.get("additional_kwargs", {}).get("function_call")
+    if not fc:
+        return None
+    name = fc.get("name", "")
+    if not name or name in _INTERNAL_TOOLS:
+        return None
+    args = _parse_function_call_args(fc.get("arguments", "{}"))
+    return {"tool_name": name, "arguments": args}
+
+
 def _extract_tool_calls_from_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """Extract non-internal tool calls from a list of LangChain messages."""
     tool_calls: list[dict[str, Any]] = []
     for msg in messages:
-        msg_dict = (
-            msg
-            if isinstance(msg, dict)
-            else (msg.__dict__ if hasattr(msg, "__dict__") else {})
-        )
+        msg_dict = _message_as_dict(msg)
         if msg_dict.get("type") != "ai":
             continue
         # Format 1: tool_calls list (newer LangChain)
         for tc in msg_dict.get("tool_calls", []):
-            name = (
-                tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
-            )
-            args = (
-                tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-            )
+            name, args = _tool_call_name_and_args(tc)
             if name and name not in _INTERNAL_TOOLS:
                 tool_calls.append({"tool_name": name, "arguments": args})
         # Format 2: additional_kwargs.function_call (Gemini format)
         if not tool_calls or not any(
             tc["tool_name"] not in _INTERNAL_TOOLS for tc in tool_calls
         ):
-            fc = msg_dict.get("additional_kwargs", {}).get("function_call")
-            if fc:
-                name = fc.get("name", "")
-                if name and name not in _INTERNAL_TOOLS:
-                    args_raw = fc.get("arguments", "{}")
-                    try:
-                        args = (
-                            json.loads(args_raw)
-                            if isinstance(args_raw, str)
-                            else args_raw
-                        )
-                    except Exception:
-                        args = {}
-                    tool_calls.append({"tool_name": name, "arguments": args})
+            gemini_call = _gemini_function_call(msg_dict)
+            if gemini_call is not None:
+                tool_calls.append(gemini_call)
     return tool_calls
 
 
@@ -474,25 +521,44 @@ async def _collect_subagent_tool_calls_from_postgres(
             async for (blob,) in rows:
                 if blob is None:
                     continue
-                try:
-                    items = msgpack.unpackb(bytes(blob), raw=False, ext_hook=_ext_hook)
-                    if not isinstance(items, (list, tuple)):
-                        continue
-                    for item in items:
-                        # Each item: [module_path, class_name, message_dict]
-                        if not isinstance(item, (list, tuple)) or len(item) < 3:
-                            continue
-                        msg = item[2]
-                        if not isinstance(msg, dict) or msg.get("type") != "ai":
-                            continue
-                        tool_calls.extend(_extract_tool_calls_from_messages([msg]))
-                except Exception as exc:
-                    log.debug("Skipping blob for %s: %s", thread_id, exc)
-                    continue
+                _append_tool_calls_from_checkpoint_blob(
+                    blob, thread_id, msgpack, _ext_hook, tool_calls
+                )
     except Exception as exc:
         log.warning("Postgres subagent tool call extraction failed: %s", exc)
 
     return tool_calls
+
+
+def _append_tool_calls_from_blob_items(
+    items: Any, tool_calls: list[dict[str, Any]]
+) -> None:
+    """Append tool calls from decoded [module_path, class_name, message] items."""
+    if not isinstance(items, (list, tuple)):
+        return
+    for item in items:
+        # Each item: [module_path, class_name, message_dict]
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        msg = item[2]
+        if not isinstance(msg, dict) or msg.get("type") != "ai":
+            continue
+        tool_calls.extend(_extract_tool_calls_from_messages([msg]))
+
+
+def _append_tool_calls_from_checkpoint_blob(
+    blob: Any,
+    thread_id: str,
+    msgpack: Any,
+    ext_hook: Any,
+    tool_calls: list[dict[str, Any]],
+) -> None:
+    """Decode one checkpoint blob into tool_calls; log and skip it on failure."""
+    try:
+        items = msgpack.unpackb(bytes(blob), raw=False, ext_hook=ext_hook)
+        _append_tool_calls_from_blob_items(items, tool_calls)
+    except Exception as exc:
+        log.debug("Skipping blob for %s: %s", thread_id, exc)
 
 
 def _messages_from_run(run_state: dict) -> list[dict]:
@@ -560,7 +626,9 @@ def _detect_interrupt(run_state: dict) -> bool:
     )
 
 
-@router.get("/thread-tool-calls/{thread_id}")
+@router.get(
+    "/thread-tool-calls/{thread_id}", responses={403: {"description": "Forbidden"}}
+)
 async def get_thread_tool_calls(
     thread_id: str,
     request: Request,
@@ -603,6 +671,41 @@ async def _verify_thread_ownership(thread_id: str, request: Request) -> None:
         ) from exc
 
 
+def _pre_approval_text(messages: list[dict]) -> str | None:
+    """Return the latest non-empty AI text said before pausing for approval."""
+    for msg in reversed(messages):
+        if msg.get("type") == "ai":
+            content = msg.get("content", "")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return None
+
+
+async def _auto_approve_interrupts(
+    client: httpx.AsyncClient, thread_id: str, run_state: dict
+) -> dict:
+    """Resume HITL interrupts until the run completes or the limit is reached."""
+    for _ in range(MAX_HITL_APPROVALS):
+        resume = _auto_approval_responses(run_state)
+        if any(value == _QUESTION_STAND_IN for value in resume.values()):
+            log.info("Answering user question for thread %s", thread_id)
+        else:
+            log.info("Auto-approving HITL interrupt for thread %s", thread_id)
+        approve_body = {
+            "assistant_id": ASSISTANT_ID,
+            "command": {"resume": resume},
+        }
+        run_state = await _run_and_get_state(client, thread_id, approve_body)
+        if not _detect_interrupt(run_state):
+            break
+    else:
+        log.warning(
+            "HITL approval limit reached for thread %s — run may be incomplete",
+            thread_id,
+        )
+    return run_state
+
+
 @router.post("/run", response_model=EvalRunResponse)
 async def eval_run(
     body: EvalRunRequest,
@@ -633,37 +736,10 @@ async def eval_run(
         if _detect_interrupt(run_state):
             was_interrupted = True
             # Capture what the agent said when it paused for approval
-            for msg in reversed(messages):
-                if msg.get("type") == "ai":
-                    content = msg.get("content", "")
-                    if isinstance(content, str) and content.strip():
-                        pre_approval_response = content.strip()
-                        break
+            pre_approval_response = _pre_approval_text(messages)
 
             if body.auto_approve:
-                for _ in range(MAX_HITL_APPROVALS):
-                    resume = _auto_approval_responses(run_state)
-                    if any(value == _QUESTION_STAND_IN for value in resume.values()):
-                        log.info("Answering user question for thread %s", thread_id)
-                    else:
-                        log.info(
-                            "Auto-approving HITL interrupt for thread %s", thread_id
-                        )
-                    approve_body = {
-                        "assistant_id": ASSISTANT_ID,
-                        "command": {"resume": resume},
-                    }
-                    run_state = await _run_and_get_state(
-                        client, thread_id, approve_body
-                    )
-                    if not _detect_interrupt(run_state):
-                        break
-                else:
-                    log.warning(
-                        "HITL approval limit reached for thread %s — run may be incomplete",
-                        thread_id,
-                    )
-
+                run_state = await _auto_approve_interrupts(client, thread_id, run_state)
                 messages = _messages_from_run(run_state)
 
         # Collect subagent tool calls via RemoteGraph (falls back to Postgres on failure)
@@ -926,7 +1002,7 @@ async def _fire_eval_run(
     trigger endpoint can surface the failure directly to the UI.
     """
     if not _EVAL_RUNNER_URL:
-        msg = "EVAL_RUNNER_URL not set — eval runner is not deployed"
+        msg = _EVAL_RUNNER_NOT_DEPLOYED
         log.warning(msg)
         return msg
     try:
@@ -934,7 +1010,7 @@ async def _fire_eval_run(
         if auth_token:
             headers["Authorization"] = (
                 auth_token
-                if auth_token.startswith("Bearer ")
+                if auth_token.startswith(_BEARER_PREFIX)
                 else f"Bearer {auth_token}"
             )
         if _EVAL_INTERNAL_TOKEN:
@@ -1056,7 +1132,7 @@ async def _require_eval_files() -> None:
     has_pg = await _has_postgres_dataset()
     if not has_pg:
         is_dev = os.environ.get("ENVIRONMENT", "development").lower() == "development"
-        config_dir = os.environ.get("CONFIG_PATH", "config/agent")
+        config_dir = os.environ.get("CONFIG_PATH", _DEFAULT_CONFIG_DIR)
         eval_cases = Path(f"{config_dir}/evals/lightspeed/eval_cases.yaml")
         if is_dev and eval_cases.exists():
             log.info(
@@ -1079,7 +1155,14 @@ async def _require_eval_files() -> None:
             )
 
 
-@eval_mgmt_router.post("/trigger", response_model=None)
+@eval_mgmt_router.post(
+    "/trigger",
+    response_model=None,
+    responses={
+        400: {"description": "Bad Request"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def trigger_eval(
     request: Request, _token: str = Depends(_require_developer)
 ) -> Any:
@@ -1087,7 +1170,7 @@ async def trigger_eval(
     if not _EVAL_RUNNER_URL:
         raise HTTPException(
             status_code=503,
-            detail="EVAL_RUNNER_URL not set — eval runner is not deployed",
+            detail=_EVAL_RUNNER_NOT_DEPLOYED,
         )
 
     await _require_eval_files()
@@ -1153,7 +1236,14 @@ async def trigger_eval(
     return await _queue_eval_run(config_hash, request, record)
 
 
-@eval_mgmt_router.post("/force-trigger", response_model=None)
+@eval_mgmt_router.post(
+    "/force-trigger",
+    response_model=None,
+    responses={
+        400: {"description": "Bad Request"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def force_trigger_eval(
     request: Request, _token: str = Depends(_require_developer)
 ) -> Any:
@@ -1161,7 +1251,7 @@ async def force_trigger_eval(
     if not _EVAL_RUNNER_URL:
         raise HTTPException(
             status_code=503,
-            detail="EVAL_RUNNER_URL not set — eval runner is not deployed",
+            detail=_EVAL_RUNNER_NOT_DEPLOYED,
         )
 
     missing_auth = await _check_mcp_auth(request)
@@ -1234,7 +1324,7 @@ async def eval_status(
     """
     has_pg = await _has_postgres_dataset()
     if not has_pg:
-        config_dir = os.environ.get("CONFIG_PATH", "config/agent")
+        config_dir = os.environ.get("CONFIG_PATH", _DEFAULT_CONFIG_DIR)
         eval_cases = Path(f"{config_dir}/evals/lightspeed/eval_cases.yaml")
         if not eval_cases.exists():
             return {
@@ -1283,7 +1373,49 @@ _TURN_COLUMNS = (
 )
 
 
-@eval_mgmt_router.get("/results")
+async def _fetch_completed_eval_doc(conn: Any, completed_at: str | None) -> dict:
+    """Load the requested (or latest) completed eval row as a dict, else 404."""
+    if completed_at:
+        row = await conn.execute(
+            "SELECT * FROM evals "
+            "WHERE eval_status='completed' AND completed_at=%s "
+            "LIMIT 1",
+            (completed_at,),
+        )
+    else:
+        row = await conn.execute(
+            "SELECT * FROM evals WHERE eval_status='completed' "
+            "ORDER BY completed_at DESC LIMIT 1",
+        )
+    result = await row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail=_NO_COMPLETED_RESULTS)
+    doc = _pg_row_to_dict(result, row)
+    doc.pop("id", None)
+    return doc
+
+
+async def _attach_eval_turns(conn: Any, rd: dict, run_ids: list) -> None:
+    """Fill rd["turns"] from evaluation_results; log and skip on failure."""
+    if not run_ids:
+        return
+    try:
+        turns_cur = await conn.execute(
+            f"SELECT {_TURN_COLUMNS} "
+            "FROM evaluation_results "
+            "WHERE run_id = ANY(%s) ORDER BY id",
+            (run_ids,),
+        )
+        turn_cols = [d.name for d in turns_cur.description]
+        rd["turns"] = [dict(zip(turn_cols, t)) for t in await turns_cur.fetchall()]
+    except Exception as turns_exc:
+        log.warning(
+            "Could not fetch turns from evaluation_results: %s",
+            turns_exc,
+        )
+
+
+@eval_mgmt_router.get("/results", responses={404: {"description": "Not Found"}})
 async def eval_results(
     request: Request, _token: str = Depends(_require_developer)
 ) -> dict[str, Any]:
@@ -1300,23 +1432,7 @@ async def eval_results(
     await _ensure_evals_table_once()
     try:
         async with await _pg_conn() as conn:
-            if completed_at:
-                row = await conn.execute(
-                    "SELECT * FROM evals "
-                    "WHERE eval_status='completed' AND completed_at=%s "
-                    "LIMIT 1",
-                    (completed_at,),
-                )
-            else:
-                row = await conn.execute(
-                    "SELECT * FROM evals WHERE eval_status='completed' "
-                    "ORDER BY completed_at DESC LIMIT 1",
-                )
-            result = await row.fetchone()
-            if not result:
-                raise HTTPException(status_code=404, detail="no completed eval results")
-            doc = _pg_row_to_dict(result, row)
-            doc.pop("id", None)
+            doc = await _fetch_completed_eval_doc(conn, completed_at)
 
             # Fetch turn-level detail from evaluation_results if not already
             # embedded in results_detail (new runs strip turns to save space).
@@ -1325,24 +1441,7 @@ async def eval_results(
                 rd = json.loads(rd)
             doc["results_detail"] = rd
             if "turns" not in rd:
-                run_ids = doc.get("ls_run_ids") or []
-                if run_ids:
-                    try:
-                        turns_cur = await conn.execute(
-                            f"SELECT {_TURN_COLUMNS} "
-                            "FROM evaluation_results "
-                            "WHERE run_id = ANY(%s) ORDER BY id",
-                            (run_ids,),
-                        )
-                        turn_cols = [d.name for d in turns_cur.description]
-                        rd["turns"] = [
-                            dict(zip(turn_cols, t)) for t in await turns_cur.fetchall()
-                        ]
-                    except Exception as turns_exc:
-                        log.warning(
-                            "Could not fetch turns from evaluation_results: %s",
-                            turns_exc,
-                        )
+                await _attach_eval_turns(conn, rd, doc.get("ls_run_ids") or [])
 
             return doc
     except HTTPException:
@@ -1356,7 +1455,7 @@ async def eval_results(
             log.warning(
                 "evals table does not exist yet — no eval results available: %s", exc
             )
-            raise HTTPException(status_code=404, detail="no completed eval results")
+            raise HTTPException(status_code=404, detail=_NO_COMPLETED_RESULTS)
         raise
 
 
@@ -1373,7 +1472,7 @@ _EXPORT_COLUMNS = (
 _EXPORT_ROW_LIMIT = 50_000
 
 
-@eval_mgmt_router.get("/results/export")
+@eval_mgmt_router.get("/results/export", responses={404: {"description": "Not Found"}})
 async def export_results(
     request: Request, _token: str = Depends(_require_developer)
 ) -> dict[str, Any]:
@@ -1409,7 +1508,7 @@ async def export_results(
             )
         eval_row = await row.fetchone()
         if not eval_row:
-            raise HTTPException(status_code=404, detail="no completed eval results")
+            raise HTTPException(status_code=404, detail=_NO_COMPLETED_RESULTS)
 
         cols = [d.name for d in row.description]
         eval_doc = dict(zip(cols, eval_row))
@@ -1453,7 +1552,7 @@ async def export_results(
     }
 
 
-@eval_mgmt_router.get("/history")
+@eval_mgmt_router.get("/history", responses={400: {"description": "Bad Request"}})
 async def eval_history(
     request: Request, _token: str = Depends(_require_developer)
 ) -> dict[str, Any]:
@@ -1506,7 +1605,25 @@ async def eval_history(
     return {"runs": runs, "total": total}
 
 
-@eval_mgmt_router.get("/trends")
+def _append_metric_trend_points(
+    metrics: dict[str, list[dict]], by_metric_raw: Any, ts: str
+) -> None:
+    """Append one run's per-metric pass rates to the trend series."""
+    by_metric = by_metric_raw if isinstance(by_metric_raw, dict) else {}
+    for metric_name, stats in by_metric.items():
+        if metric_name not in metrics:
+            metrics[metric_name] = []
+        metrics[metric_name].append(
+            {
+                "completed_at": ts,
+                "pass_rate": stats.get("pass_rate")
+                if isinstance(stats, dict)
+                else None,
+            }
+        )
+
+
+@eval_mgmt_router.get("/trends", responses={400: {"description": "Bad Request"}})
 async def eval_trends(
     request: Request, _token: str = Depends(_require_developer)
 ) -> dict[str, Any]:
@@ -1542,19 +1659,7 @@ async def eval_trends(
                     else str(completed_at)
                 )
                 overall.append({"completed_at": ts, "eval_score": eval_score})
-
-                by_metric = by_metric_raw if isinstance(by_metric_raw, dict) else {}
-                for metric_name, stats in by_metric.items():
-                    if metric_name not in metrics:
-                        metrics[metric_name] = []
-                    metrics[metric_name].append(
-                        {
-                            "completed_at": ts,
-                            "pass_rate": stats.get("pass_rate")
-                            if isinstance(stats, dict)
-                            else None,
-                        }
-                    )
+                _append_metric_trend_points(metrics, by_metric_raw, ts)
     except Exception as exc:
         import psycopg
 
@@ -1590,7 +1695,7 @@ def _collect_agent_models() -> list[dict[str, Any]]:
 
     import yaml as _yaml  # noqa: PLC0415
 
-    config_dir = os.environ.get("CONFIG_PATH", "config/agent")
+    config_dir = os.environ.get("CONFIG_PATH", _DEFAULT_CONFIG_DIR)
     models: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -1643,7 +1748,9 @@ class DatasetUpsertRequest(BaseModel):
     judge_model: str | None = None
 
 
-@eval_mgmt_router.post("/dataset")
+@eval_mgmt_router.post(
+    "/dataset", responses={422: {"description": "Unprocessable Content"}}
+)
 async def upsert_dataset(
     body: DatasetUpsertRequest,
     request: Request,
@@ -1694,8 +1801,8 @@ async def upsert_dataset(
     log.info(
         "Dataset upserted: cases=%d judge_model=%s user=%s",
         len(body.cases),
-        body.judge_model,
-        username,
+        log_safe(body.judge_model),
+        log_safe(username),
     )
     return {"status": "ok", "case_count": len(body.cases)}
 
@@ -1742,7 +1849,9 @@ async def get_dataset(
     }
 
 
-@eval_mgmt_router.post("/internal/cleanup")
+@eval_mgmt_router.post(
+    "/internal/cleanup", responses={401: {"description": "Unauthorized"}}
+)
 async def cleanup_eval_redis(request: Request) -> dict[str, Any]:
     """Delete eval Redis keys when an eval run completes.
 
@@ -1764,8 +1873,8 @@ async def cleanup_eval_redis(request: Request) -> dict[str, Any]:
     try:
         from deep_agent.aegra.redis import cache_delete, cache_get
 
-        sub = cache_get("eval:trigger_sub")
-        cache_delete("eval:trigger_sub")
+        sub = cache_get(_EVAL_TRIGGER_SUB_KEY)
+        cache_delete(_EVAL_TRIGGER_SUB_KEY)
         if sub:
             cache_delete(f"eval:active:{sub}")
             cache_delete(f"eval:access:{sub}")

@@ -31,44 +31,37 @@ def _pending_ids(snapshot: Any) -> set[str]:
     }
 
 
-async def validate_checkpoint_resume(
-    session: Any, thread_id: str, request: Any, user: Any
-) -> None:
-    """Serialize resumes and reject stale/ambiguous responses before execution."""
-    from aegra_api.core.orm import Run, Thread
-    from aegra_api.services.langgraph_service import (
-        create_thread_config,
-        get_langgraph_service,
-    )
-
-    if not request.command or "resume" not in request.command:
-        return
-
-    response = request.command["resume"]
-    # An unkeyed response has no stable target, even when only one interrupt
-    # is pending. Reject it before waiting.
-    if not (
+def _is_keyed_response(response: Any) -> bool:
+    """Return True when the resume response is a non-empty dict keyed by interrupt ID."""
+    return bool(
         isinstance(response, dict)
         and response
         and all(
             isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key)
             for key in response
         )
-    ):
-        raise HTTPException(400, "Specify interrupt IDs for every approval response")
+    )
 
+
+async def _lock_settled_thread(
+    session: Any, thread_id: str, user: Any, run_model: Any, thread_model: Any
+) -> Any:
+    """Return the row-locked thread once no run is active and it is not busy."""
     thread_stmt = (
-        select(Thread)
-        .where(Thread.thread_id == thread_id, Thread.user_id == user.identity)
+        select(thread_model)
+        .where(
+            thread_model.thread_id == thread_id,
+            thread_model.user_id == user.identity,
+        )
         .with_for_update()
         .execution_options(populate_existing=True)
     )
     active_stmt = (
-        select(Run.run_id)
+        select(run_model.run_id)
         .where(
-            Run.thread_id == thread_id,
-            Run.user_id == user.identity,
-            Run.status.in_(("pending", "running")),
+            run_model.thread_id == thread_id,
+            run_model.user_id == user.identity,
+            run_model.status.in_(("pending", "running")),
         )
         .limit(1)
     )
@@ -88,6 +81,29 @@ async def validate_checkpoint_resume(
                 raise HTTPException(409, "An active run already exists for this thread")
             raise HTTPException(409, "Thread is not ready for an approval response")
         await asyncio.sleep(_RESUME_SETTLE_INTERVAL_SECONDS)
+    return thread
+
+
+async def validate_checkpoint_resume(
+    session: Any, thread_id: str, request: Any, user: Any
+) -> None:
+    """Serialize resumes and reject stale/ambiguous responses before execution."""
+    from aegra_api.core.orm import Run, Thread
+    from aegra_api.services.langgraph_service import (
+        create_thread_config,
+        get_langgraph_service,
+    )
+
+    if not request.command or "resume" not in request.command:
+        return
+
+    response = request.command["resume"]
+    # An unkeyed response has no stable target, even when only one interrupt
+    # is pending. Reject it before waiting.
+    if not _is_keyed_response(response):
+        raise HTTPException(400, "Specify interrupt IDs for every approval response")
+
+    thread = await _lock_settled_thread(session, thread_id, user, Run, Thread)
 
     graph_id = (thread.metadata_json or {}).get("graph_id")
     if not graph_id:

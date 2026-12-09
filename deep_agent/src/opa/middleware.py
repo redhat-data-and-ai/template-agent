@@ -54,6 +54,20 @@ class _NoStreamModel:
         return getattr(self._model, name)
 
 
+def _command_tool_content(result: Command[Any]) -> str:
+    """Return the content of the last non-empty ToolMessage in a Command's update."""
+    update = result.update or {}
+    messages = update.get("messages") or []
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage):
+            continue
+        if isinstance(message.content, str) and message.content.strip():
+            return message.content
+        if message.content:
+            return str(message.content)
+    return ""
+
+
 def _thinking_text(message: AIMessage) -> str:
     """Read Claude thinking text. The block and its signature stay unchanged."""
     content = message.content
@@ -212,15 +226,7 @@ class OPAMiddleware(AgentMiddleware):
             return str(result.content) if result.content else ""
 
         if isinstance(result, Command):
-            update = result.update or {}
-            messages = update.get("messages") or []
-            for message in reversed(messages):
-                if not isinstance(message, ToolMessage):
-                    continue
-                if isinstance(message.content, str) and message.content.strip():
-                    return message.content
-                if message.content:
-                    return str(message.content)
+            return _command_tool_content(result)
         return ""
 
     async def awrap_tool_call(

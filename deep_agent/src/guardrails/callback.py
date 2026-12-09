@@ -45,19 +45,23 @@ def _extract_messages_to_scan(
     return to_scan
 
 
+def _message_output_text(message: Any) -> str:
+    """Flatten a generation message's content (str or block list) to text."""
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        return " ".join(
+            c.get("text", "") if isinstance(c, dict) else str(c) for c in content
+        )
+    return str(content)
+
+
 def _extract_output_text(response: LLMResult) -> str:
     """Extract the first output text from an LLMResult."""
     for generation_list in response.generations:
         for generation in generation_list:
             message = getattr(generation, "message", None)
             if message is not None:
-                content = getattr(message, "content", "")
-                if isinstance(content, list):
-                    return " ".join(
-                        c.get("text", "") if isinstance(c, dict) else str(c)
-                        for c in content
-                    )
-                return str(content)
+                return _message_output_text(message)
             text = getattr(generation, "text", "")
             if text:
                 return text

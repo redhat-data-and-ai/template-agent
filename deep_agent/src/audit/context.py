@@ -9,6 +9,23 @@ _user_var: ContextVar[str | None] = ContextVar("audit_user", default=None)
 _org_var: ContextVar[str | None] = ContextVar("audit_org", default=None)
 
 
+_MAX_AUDIT_VALUE_LEN = 512  # Prevent memory exhaustion from extremely long strings
+
+
+def _set_validated(var: ContextVar[str | None], name: str, value: str | None) -> None:
+    """Validate, strip, and bind one audit identifier; no-op when value is None."""
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{name} cannot be empty or whitespace")
+    if len(value) > _MAX_AUDIT_VALUE_LEN:
+        raise ValueError(f"{name} exceeds maximum length of {_MAX_AUDIT_VALUE_LEN}")
+    var.set(value)
+
+
 def bind_audit_context(
     *,
     trace_id: str | None = None,
@@ -16,37 +33,9 @@ def bind_audit_context(
     org: str | None = None,
 ) -> None:
     """Bind audit identifiers for the current async context."""
-    MAX_LEN = 512  # Prevent memory exhaustion from extremely long strings
-
-    if trace_id is not None:
-        if not isinstance(trace_id, str):
-            raise TypeError("trace_id must be a string")
-        trace_id = trace_id.strip()
-        if not trace_id:
-            raise ValueError("trace_id cannot be empty or whitespace")
-        if len(trace_id) > MAX_LEN:
-            raise ValueError(f"trace_id exceeds maximum length of {MAX_LEN}")
-        _trace_id_var.set(trace_id)
-
-    if user is not None:
-        if not isinstance(user, str):
-            raise TypeError("user must be a string")
-        user = user.strip()
-        if not user:
-            raise ValueError("user cannot be empty or whitespace")
-        if len(user) > MAX_LEN:
-            raise ValueError(f"user exceeds maximum length of {MAX_LEN}")
-        _user_var.set(user)
-
-    if org is not None:
-        if not isinstance(org, str):
-            raise TypeError("org must be a string")
-        org = org.strip()
-        if not org:
-            raise ValueError("org cannot be empty or whitespace")
-        if len(org) > MAX_LEN:
-            raise ValueError(f"org exceeds maximum length of {MAX_LEN}")
-        _org_var.set(org)
+    _set_validated(_trace_id_var, "trace_id", trace_id)
+    _set_validated(_user_var, "user", user)
+    _set_validated(_org_var, "org", org)
 
 
 def clear_audit_context() -> None:

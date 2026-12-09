@@ -164,12 +164,9 @@ class ExtraContentChatOpenAI(ChatOpenAI):
         if not isinstance(messages, list):
             return payload
 
-        stashed: dict[str, Any] = {}
-        for message in self._convert_input(input_).to_messages():
-            if isinstance(message, AIMessage):
-                captured = message.additional_kwargs.get(EXTRA_CONTENT_KEY)
-                if isinstance(captured, dict):
-                    stashed.update(captured)
+        stashed = _collect_stashed_extra_content(
+            self._convert_input(input_).to_messages()
+        )
         if not stashed:
             return payload
 
@@ -188,14 +185,30 @@ class ExtraContentChatOpenAI(ChatOpenAI):
                 or message_dict.get("role") != "assistant"
             ):
                 continue
-            for tool_call in message_dict.get("tool_calls") or []:
-                if not isinstance(tool_call, dict):
-                    continue
-                call_id = tool_call.get("id")
-                if not isinstance(call_id, str):
-                    continue
-                extra = stashed.get(call_id)
-                if extra is not None:
-                    tool_call[EXTRA_CONTENT_KEY] = extra
+            _attach_extra_content(message_dict.get("tool_calls") or [], stashed)
 
         return payload
+
+
+def _collect_stashed_extra_content(messages: list[Any]) -> dict[str, Any]:
+    """Merge the captured ``extra_content`` maps from every AIMessage in input order."""
+    stashed: dict[str, Any] = {}
+    for message in messages:
+        if isinstance(message, AIMessage):
+            captured = message.additional_kwargs.get(EXTRA_CONTENT_KEY)
+            if isinstance(captured, dict):
+                stashed.update(captured)
+    return stashed
+
+
+def _attach_extra_content(tool_calls: list[Any], stashed: dict[str, Any]) -> None:
+    """Set ``extra_content`` on each outbound tool-call dict whose id was stashed."""
+    for tool_call in tool_calls:
+        if not isinstance(tool_call, dict):
+            continue
+        call_id = tool_call.get("id")
+        if not isinstance(call_id, str):
+            continue
+        extra = stashed.get(call_id)
+        if extra is not None:
+            tool_call[EXTRA_CONTENT_KEY] = extra

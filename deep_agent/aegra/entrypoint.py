@@ -19,8 +19,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+MCP_CONFIG_FILE = "mcp.json"
+
 CONFIG_PATH = Path(os.getenv("CONFIG_PATH", "/app/config/agent"))
-REQUIRED_FILES = ["PROMPT.md", "mcp.json"]
+REQUIRED_FILES = ["PROMPT.md", MCP_CONFIG_FILE]
 
 _LOGGER: Any = None
 
@@ -78,13 +80,13 @@ def validate_config_mount() -> None:
         "Config validation passed",
         config_path=str(CONFIG_PATH),
         prompt_md_bytes=(CONFIG_PATH / "PROMPT.md").stat().st_size,
-        mcp_json_bytes=(CONFIG_PATH / "mcp.json").stat().st_size,
+        mcp_json_bytes=(CONFIG_PATH / MCP_CONFIG_FILE).stat().st_size,
     )
 
     try:
         from deep_agent.src.agent.config.loader import _strip_jsonc_comments
 
-        with open(CONFIG_PATH / "mcp.json") as f:
+        with open(CONFIG_PATH / MCP_CONFIG_FILE) as f:
             mcp_config = json.loads(_strip_jsonc_comments(f.read()))
             servers = list(mcp_config.get("mcpServers", {}).keys())
             log.info("MCP servers configured", mcp_servers=servers)

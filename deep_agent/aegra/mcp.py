@@ -102,66 +102,13 @@ class _TokenInjectorInterceptor:
         self._server_key = server_key or mcp_name
 
     async def __call__(self, request: Any, handler: Any) -> Any:
-        from deep_agent.aegra.mcp_auth import (
-            NeedsAuthorization,
-            get_mcp_credential_resolver,
-        )
-
         user_id = _current_user_id.get()
         auth_mode = self._server_cfg.get("auth_mode", "sso")
 
         if auth_mode in _STATIC_CREDENTIAL_MODES:
             return await handler(request)
 
-        try:
-            if auth_mode in ("oauth", "dcr"):
-                if not user_id:
-                    if _mcp_tool_discovery.get():
-                        logger.info(
-                            "[%s] no user_id during %s tool discovery — proceeding unauthenticated",
-                            self._mcp_name,
-                            auth_mode,
-                        )
-                        access = None
-                    else:
-                        raise NeedsAuthorization(
-                            self._server_key,
-                            get_mcp_credential_resolver().connect_url(self._server_key),
-                        )
-                else:
-                    try:
-                        access = await get_mcp_credential_resolver().resolve(
-                            user_id, self._server_key, self._server_cfg
-                        )
-                    except NeedsAuthorization:
-                        if _mcp_tool_discovery.get():
-                            logger.info(
-                                "[%s] NeedsAuthorization during %s tool discovery "
-                                "— proceeding unauthenticated (will create placeholder)",
-                                self._mcp_name,
-                                auth_mode,
-                            )
-                            access = None
-                        else:
-                            raise
-            else:
-                access = _current_access_token.get()
-                if access:
-                    access = await refresh_access_token(
-                        access, _current_refresh_token.get()
-                    )
-        except NeedsAuthorization:
-            raise
-        except Exception as exc:
-            logger.error(
-                "[%s] credential resolution failed", self._mcp_name, exc_info=True
-            )
-            if auth_mode == "sso":
-                access = _current_access_token.get()
-            else:
-                raise RuntimeError(
-                    f"[{self._mcp_name}] {auth_mode} credential resolution failed"
-                ) from exc
+        access = await self._resolve_access(user_id, auth_mode)
 
         if access:
             request = request.override(headers={"Authorization": f"Bearer {access}"})
@@ -171,6 +118,67 @@ class _TokenInjectorInterceptor:
                 self._mcp_name,
             )
         return await handler(request)
+
+    async def _resolve_access(self, user_id: str | None, auth_mode: str) -> Any:
+        """Resolve the bearer token for this call, falling back per auth mode."""
+        from deep_agent.aegra.mcp_auth import NeedsAuthorization
+
+        try:
+            if auth_mode in ("oauth", "dcr"):
+                return await self._resolve_user_access(user_id, auth_mode)
+            access = _current_access_token.get()
+            if access:
+                access = await refresh_access_token(
+                    access, _current_refresh_token.get()
+                )
+            return access
+        except NeedsAuthorization:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[%s] credential resolution failed", self._mcp_name, exc_info=True
+            )
+            if auth_mode == "sso":
+                return _current_access_token.get()
+            raise RuntimeError(
+                f"[{self._mcp_name}] {auth_mode} credential resolution failed"
+            ) from exc
+
+    async def _resolve_user_access(
+        self, user_id: str | None, auth_mode: str
+    ) -> str | None:
+        """Resolve a per-user OAuth/DCR token, tolerating absence during discovery."""
+        from deep_agent.aegra.mcp_auth import (
+            NeedsAuthorization,
+            get_mcp_credential_resolver,
+        )
+
+        if not user_id:
+            if _mcp_tool_discovery.get():
+                logger.info(
+                    "[%s] no user_id during %s tool discovery — proceeding unauthenticated",
+                    self._mcp_name,
+                    auth_mode,
+                )
+                return None
+            raise NeedsAuthorization(
+                self._server_key,
+                get_mcp_credential_resolver().connect_url(self._server_key),
+            )
+        try:
+            return await get_mcp_credential_resolver().resolve(
+                user_id, self._server_key, self._server_cfg
+            )
+        except NeedsAuthorization:
+            if not _mcp_tool_discovery.get():
+                raise
+            logger.info(
+                "[%s] NeedsAuthorization during %s tool discovery "
+                "— proceeding unauthenticated (will create placeholder)",
+                self._mcp_name,
+                auth_mode,
+            )
+            return None
 
 
 def _get_mcp_breaker() -> CircuitBreaker:
@@ -259,6 +267,51 @@ async def refresh_access_token(
     )
 
 
+def _peer_refreshed_token(
+    cached: tuple[str, str] | None, access_token: str
+) -> tuple[str, float] | None:
+    """Return ``(token, remaining)`` if a peer already cached a fresh token."""
+    if not cached:
+        return None
+    cached_at = cached[0]
+    if cached_at == access_token:
+        return None
+    check_remaining = _jwt_exp(cached_at) - time.time()
+    if check_remaining > _SSO_REFRESH_BUFFER_SECS:
+        return cached_at, check_remaining
+    return None
+
+
+async def _refresh_unless_peer_did(
+    access_token: str,
+    refresh_token: str,
+    remaining: float,
+    user_id: str,
+    peer_message: str,
+) -> str:
+    """Reuse a peer-refreshed token if fresh, otherwise run the refresh grant."""
+    cached = _user_token_cache.get(user_id)
+    peer = _peer_refreshed_token(cached, access_token)
+    if peer:
+        logger.debug(peer_message)
+        return peer[0]
+    latest_rt = (cached[1] if cached else None) or refresh_token
+    return await _do_sso_refresh(access_token, latest_rt, remaining)
+
+
+def _token_after_lock_timeout(cached: tuple[str, str] | None, access_token: str) -> str:
+    """Pick the token to use when the distributed refresh lock timed out."""
+    peer = _peer_refreshed_token(cached, access_token)
+    if peer:
+        logger.info(
+            "SSO refresh lock timeout — another task refreshed (%.0fs left)",
+            peer[1],
+        )
+        return peer[0]
+    logger.warning("SSO refresh lock timeout — using current token")
+    return access_token
+
+
 async def _locked_sso_refresh(
     access_token: str,
     refresh_token: str,
@@ -274,42 +327,22 @@ async def _locked_sso_refresh(
         cached = _user_token_cache.get(user_id)
         if state == "no_redis":
             async with _sso_refresh_lock:
-                cached = _user_token_cache.get(user_id)
-                if cached:
-                    cached_at, cached_rt = cached
-                    if cached_at != access_token:
-                        check_remaining = _jwt_exp(cached_at) - time.time()
-                        if check_remaining > _SSO_REFRESH_BUFFER_SECS:
-                            logger.debug(
-                                "SSO token already refreshed by peer (no-redis path)"
-                            )
-                            return cached_at
-                latest_rt = (cached[1] if cached else None) or refresh_token
-                return await _do_sso_refresh(access_token, latest_rt, remaining)
-        elif state == "timeout":
-            if cached:
-                cached_at, _ = cached
-                if cached_at != access_token:
-                    check_remaining = _jwt_exp(cached_at) - time.time()
-                    if check_remaining > _SSO_REFRESH_BUFFER_SECS:
-                        logger.info(
-                            "SSO refresh lock timeout — another task refreshed (%.0fs left)",
-                            check_remaining,
-                        )
-                        return cached_at
-            logger.warning("SSO refresh lock timeout — using current token")
-            return access_token
-        else:
-            cached = _user_token_cache.get(user_id)
-            if cached:
-                cached_at, cached_rt = cached
-                if cached_at != access_token:
-                    check_remaining = _jwt_exp(cached_at) - time.time()
-                    if check_remaining > _SSO_REFRESH_BUFFER_SECS:
-                        logger.debug("SSO token already refreshed by another task")
-                        return cached_at
-            latest_rt = (cached[1] if cached else None) or refresh_token
-            return await _do_sso_refresh(access_token, latest_rt, remaining)
+                return await _refresh_unless_peer_did(
+                    access_token,
+                    refresh_token,
+                    remaining,
+                    user_id,
+                    "SSO token already refreshed by peer (no-redis path)",
+                )
+        if state == "timeout":
+            return _token_after_lock_timeout(cached, access_token)
+        return await _refresh_unless_peer_did(
+            access_token,
+            refresh_token,
+            remaining,
+            user_id,
+            "SSO token already refreshed by another task",
+        )
 
 
 async def _do_sso_refresh(
@@ -693,32 +726,9 @@ async def _connect_single_server(
     max_attempts = 2
     for attempt in range(1, max_attempts + 1):
         try:
-            async with asyncio.timeout(timeout):
-                client = MultiServerMCPClient(
-                    {name: config},
-                    tool_interceptors=[
-                        _TokenInjectorInterceptor(
-                            name, server_cfg, server_key=auth_key
-                        ),
-                        # Capture raw MCP CallToolResult before LC conversion so
-                        # UI-bound tools embed spec-faithful mcp_app.result.
-                        McpAppCallToolResultInterceptor(),
-                    ],
-                    tool_name_prefix=bool(server_cfg.get("tool_prefix", "")),
-                )
-                tools: list[Any] = await client.get_tools()
-            model_tools = prepare_tools_for_model(tools, auth_key)
-            skipped = len(tools) - len(model_tools)
-            if skipped:
-                logger.info(
-                    "[%s] hid %d app-only tool(s) from the model (%d model-visible)",
-                    name,
-                    skipped,
-                    len(model_tools),
-                )
-            logger.info(f"[{name}] loaded {len(model_tools)} tool(s)")
-            breaker.record_success()
-            return model_tools
+            return await _load_server_tools(
+                name, config, server_cfg, timeout, auth_key, breaker
+            )
         except TimeoutError:
             if attempt < max_attempts:
                 logger.warning(
@@ -731,50 +741,98 @@ async def _connect_single_server(
                 f"({redact_url_query(str(config.get('url', '')))})"
             )
         except Exception as exc:
-            if _is_needs_authorization(exc):
-                logger.info(
-                    "[%s] MCP OAuth required — returning auth placeholder tool (%s: %s)",
-                    name,
-                    type(exc).__name__,
-                    exc,
-                )
-                return prepare_tools_for_model(
-                    [_create_auth_placeholder_tool(auth_key, server_cfg)],
-                    auth_key,
-                )
-            elif _is_auth_error(exc):
-                auth_mode = server_cfg.get("auth_mode", "sso")
-                if auth_mode in ("oauth", "dcr"):
-                    logger.info(
-                        "[%s] MCP tool discovery auth failed (auth_mode=%s) "
-                        "— returning auth placeholder tool (%s: %s)",
-                        name,
-                        auth_mode,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return prepare_tools_for_model(
-                        [_create_auth_placeholder_tool(auth_key, server_cfg)],
-                        auth_key,
-                    )
-                else:
-                    logger.warning(
-                        f"[{name}] MCP auth failed — {type(exc).__name__}: {exc}"
-                    )
-            elif _is_connection_error(exc) and not required:
-                breaker.record_failure()
-                logger.warning(
-                    f"[{name}] not reachable "
-                    f"({redact_url_query(str(config.get('url', '')))}) — skipped"
-                )
-            else:
-                breaker.record_failure()
-                logger.error(
-                    f"[{name}] connection failed "
-                    f"({redact_url_query(str(config.get('url', '')))})",
-                    exc_info=True,
-                )
-            return []
+            return _handle_connect_failure(
+                exc, name, config, server_cfg, auth_key, breaker, required=required
+            )
+    return []
+
+
+async def _load_server_tools(
+    name: str,
+    config: dict[str, Any],
+    server_cfg: dict[str, Any],
+    timeout: int,
+    auth_key: str,
+    breaker: CircuitBreaker,
+) -> list[Any]:
+    """Fetch one server's tools within *timeout* and filter app-only tools."""
+    async with asyncio.timeout(timeout):
+        client = MultiServerMCPClient(
+            {name: config},
+            tool_interceptors=[
+                _TokenInjectorInterceptor(name, server_cfg, server_key=auth_key),
+                # Capture raw MCP CallToolResult before LC conversion so
+                # UI-bound tools embed spec-faithful mcp_app.result.
+                McpAppCallToolResultInterceptor(),
+            ],
+            tool_name_prefix=bool(server_cfg.get("tool_prefix", "")),
+        )
+        tools: list[Any] = await client.get_tools()
+    model_tools = prepare_tools_for_model(tools, auth_key)
+    skipped = len(tools) - len(model_tools)
+    if skipped:
+        logger.info(
+            "[%s] hid %d app-only tool(s) from the model (%d model-visible)",
+            name,
+            skipped,
+            len(model_tools),
+        )
+    logger.info(f"[{name}] loaded {len(model_tools)} tool(s)")
+    breaker.record_success()
+    return model_tools
+
+
+def _handle_connect_failure(
+    exc: Exception,
+    name: str,
+    config: dict[str, Any],
+    server_cfg: dict[str, Any],
+    auth_key: str,
+    breaker: CircuitBreaker,
+    *,
+    required: bool,
+) -> list[Any]:
+    """Classify a connection failure; return placeholder tools or an empty list."""
+    if _is_needs_authorization(exc):
+        logger.info(
+            "[%s] MCP OAuth required — returning auth placeholder tool (%s: %s)",
+            name,
+            type(exc).__name__,
+            exc,
+        )
+        return prepare_tools_for_model(
+            [_create_auth_placeholder_tool(auth_key, server_cfg)],
+            auth_key,
+        )
+    if _is_auth_error(exc):
+        auth_mode = server_cfg.get("auth_mode", "sso")
+        if auth_mode in ("oauth", "dcr"):
+            logger.info(
+                "[%s] MCP tool discovery auth failed (auth_mode=%s) "
+                "— returning auth placeholder tool (%s: %s)",
+                name,
+                auth_mode,
+                type(exc).__name__,
+                exc,
+            )
+            return prepare_tools_for_model(
+                [_create_auth_placeholder_tool(auth_key, server_cfg)],
+                auth_key,
+            )
+        logger.warning(f"[{name}] MCP auth failed — {type(exc).__name__}: {exc}")
+    elif _is_connection_error(exc) and not required:
+        breaker.record_failure()
+        logger.warning(
+            f"[{name}] not reachable "
+            f"({redact_url_query(str(config.get('url', '')))}) — skipped"
+        )
+    else:
+        breaker.record_failure()
+        logger.error(
+            f"[{name}] connection failed "
+            f"({redact_url_query(str(config.get('url', '')))})",
+            exc_info=True,
+        )
     return []
 
 
@@ -794,16 +852,21 @@ def _is_needs_authorization(exc: BaseException) -> bool:
     return False
 
 
+def _signals_auth_failure(sub: BaseException) -> bool:
+    """True when *sub* itself carries a 401/403 status or auth-failure message."""
+    response = getattr(sub, "response", None)
+    if response is not None:
+        status = getattr(response, "status_code", None)
+        if status in (401, 403):
+            return True
+    msg: str = str(sub)
+    return "401" in msg or "403" in msg or "Unauthorized" in msg or "Forbidden" in msg
+
+
 def _is_auth_error(exc: BaseException) -> bool:
     """Check if an exception is caused by an HTTP 401/403 response."""
     for sub in getattr(exc, "exceptions", [exc]):
-        response = getattr(sub, "response", None)
-        if response is not None:
-            status = getattr(response, "status_code", None)
-            if status in (401, 403):
-                return True
-        msg: str = str(sub)
-        if "401" in msg or "403" in msg or "Unauthorized" in msg or "Forbidden" in msg:
+        if _signals_auth_failure(sub):
             return True
         if sub.__cause__ and _is_auth_error(sub.__cause__):
             return True
@@ -905,37 +968,14 @@ async def get_mcp_tools(
     """
     server_key = ",".join(sorted(server_names)) if server_names else ""
     cache_key: str | None = f"{user_id}:{server_key}" if user_id else None
-    cached = _cached_tools.get(cache_key) if cache_key else None
-    cached_ts = _cached_tools_ts.get(cache_key, 0.0) if cache_key else 0.0
 
-    from deep_agent.aegra.redis import cache_expire, cache_smembers
+    from deep_agent.aegra.redis import cache_smembers
 
     auth_set_key = f"mcp_auth_set:{settings.agent_deployment_id}:{user_id}"
 
-    if cached and len(cached) > 0 and (time.time() - cached_ts) < _MCP_TOOL_CACHE_TTL:
-        redis_set = await asyncio.to_thread(cache_smembers, auth_set_key)
-        if redis_set is None:
-            return cached
-        await asyncio.to_thread(cache_expire, auth_set_key, _MCP_AUTH_SET_TTL)
-        local_set = _cached_connected_set.get(cache_key, set())
-        if redis_set == local_set:
-            logger.info(
-                "MCP tool cache hit (%d tools, %.0fs old, user=%s)",
-                len(cached),
-                time.time() - cached_ts,
-                cache_key or "anonymous",
-            )
-            return cached
-        else:
-            logger.info(
-                "MCP auth set changed (redis=%s, local=%s), invalidating cache for %s",
-                redis_set,
-                local_set,
-                cache_key,
-            )
-            _cached_tools.pop(cache_key, None)
-            _cached_tools_ts.pop(cache_key, None)
-            _cached_connected_set.pop(cache_key, None)
+    cached = await _get_valid_cached_tools(cache_key, auth_set_key)
+    if cached is not None:
+        return cached
 
     servers: dict[str, dict[str, Any]] = _get_server_configs()
     enabled: dict[str, dict[str, Any]] = {
@@ -961,65 +1001,18 @@ async def get_mcp_tools(
     has_auth: bool = bool(sso_token or user_id)
     discovery_token = _mcp_tool_discovery.set(True)
     try:
-        connect_jobs = []
-        placeholder_tools: list[list[Any]] = []
-        for name, entry in enabled.items():
-            mcp_prefix_name = entry.get("tool_prefix") or name
-            bearer = await _resolve_connection_token(name, entry, sso_token, user_id)
-            auth_mode = entry.get("auth_mode", "sso")
-            if auth_mode in ("oauth", "dcr") and bearer is None:
-                logger.info(
-                    "[%s] No OAuth token for %s server — using auth placeholder",
-                    mcp_prefix_name,
-                    auth_mode,
-                )
-                placeholder_tools.append(
-                    prepare_tools_for_model(
-                        [_create_auth_placeholder_tool(name, entry)],
-                        name,
-                    )
-                )
-                continue
-            connect_jobs.append(
-                _connect_single_server(
-                    name=mcp_prefix_name,
-                    config=_build_server_config(entry, bearer),
-                    server_cfg=entry,
-                    timeout=entry.get("timeout", 30),
-                    required=has_auth,
-                    server_key=name,
-                )
-            )
+        connect_jobs, placeholder_tools = await _plan_server_connections(
+            enabled, sso_token, user_id, has_auth
+        )
         results: list[list[Any]] = await asyncio.gather(*connect_jobs)
         results.extend(placeholder_tools)
     finally:
         _mcp_tool_discovery.reset(discovery_token)
 
-    seen: set[str] = set()
-    tools: list[Any] = []
-    for tool_list in results:
-        for tool in tool_list:
-            if tool.name not in seen:
-                seen.add(tool.name)
-                tools.append(tool)
-            else:
-                logger.warning(f"Duplicate tool '{tool.name}' skipped")
+    tools, seen = _dedupe_tools(results)
 
     if not tools:
-        oauth_mcps = [
-            name
-            for name, entry in enabled.items()
-            if entry.get("auth_mode") in ("oauth", "dcr")
-        ]
-        if oauth_mcps:
-            logger.warning(
-                "All MCP servers failed to load tools — connect OAuth first: %s",
-                ", ".join(f"POST /mcp/{n}/connect" for n in oauth_mcps),
-            )
-        elif sso_token:
-            logger.warning("All MCP servers failed to load tools (token present)")
-        else:
-            logger.warning("MCP tools deferred — no auth token at startup")
+        _log_no_tools_loaded(enabled, sso_token)
         return []
 
     if cache_key is not None:
@@ -1038,3 +1031,114 @@ async def get_mcp_tools(
         cache_key or "anonymous",
     )
     return tools
+
+
+async def _get_valid_cached_tools(
+    cache_key: str | None, auth_set_key: str
+) -> list[Any] | None:
+    """Return cached tools if fresh and the Redis auth set is unchanged, else None."""
+    from deep_agent.aegra.redis import cache_expire, cache_smembers
+
+    cached = _cached_tools.get(cache_key) if cache_key else None
+    cached_ts = _cached_tools_ts.get(cache_key, 0.0) if cache_key else 0.0
+    if not (
+        cached and len(cached) > 0 and (time.time() - cached_ts) < _MCP_TOOL_CACHE_TTL
+    ):
+        return None
+
+    redis_set = await asyncio.to_thread(cache_smembers, auth_set_key)
+    if redis_set is None:
+        return cached
+    await asyncio.to_thread(cache_expire, auth_set_key, _MCP_AUTH_SET_TTL)
+    local_set = _cached_connected_set.get(cache_key, set())
+    if redis_set == local_set:
+        logger.info(
+            "MCP tool cache hit (%d tools, %.0fs old, user=%s)",
+            len(cached),
+            time.time() - cached_ts,
+            cache_key or "anonymous",
+        )
+        return cached
+    logger.info(
+        "MCP auth set changed (redis=%s, local=%s), invalidating cache for %s",
+        redis_set,
+        local_set,
+        cache_key,
+    )
+    _cached_tools.pop(cache_key, None)
+    _cached_tools_ts.pop(cache_key, None)
+    _cached_connected_set.pop(cache_key, None)
+    return None
+
+
+async def _plan_server_connections(
+    enabled: dict[str, dict[str, Any]],
+    sso_token: str | None,
+    user_id: str | None,
+    has_auth: bool,
+) -> tuple[list[Any], list[list[Any]]]:
+    """Build per-server connect coroutines and auth placeholder tool lists."""
+    connect_jobs = []
+    placeholder_tools: list[list[Any]] = []
+    for name, entry in enabled.items():
+        mcp_prefix_name = entry.get("tool_prefix") or name
+        bearer = await _resolve_connection_token(name, entry, sso_token, user_id)
+        auth_mode = entry.get("auth_mode", "sso")
+        if auth_mode in ("oauth", "dcr") and bearer is None:
+            logger.info(
+                "[%s] No OAuth token for %s server — using auth placeholder",
+                mcp_prefix_name,
+                auth_mode,
+            )
+            placeholder_tools.append(
+                prepare_tools_for_model(
+                    [_create_auth_placeholder_tool(name, entry)],
+                    name,
+                )
+            )
+            continue
+        connect_jobs.append(
+            _connect_single_server(
+                name=mcp_prefix_name,
+                config=_build_server_config(entry, bearer),
+                server_cfg=entry,
+                timeout=entry.get("timeout", 30),
+                required=has_auth,
+                server_key=name,
+            )
+        )
+    return connect_jobs, placeholder_tools
+
+
+def _dedupe_tools(results: list[list[Any]]) -> tuple[list[Any], set[str]]:
+    """Flatten tool lists, keeping the first tool per name."""
+    seen: set[str] = set()
+    tools: list[Any] = []
+    for tool_list in results:
+        for tool in tool_list:
+            if tool.name not in seen:
+                seen.add(tool.name)
+                tools.append(tool)
+            else:
+                logger.warning(f"Duplicate tool '{tool.name}' skipped")
+    return tools, seen
+
+
+def _log_no_tools_loaded(
+    enabled: dict[str, dict[str, Any]], sso_token: str | None
+) -> None:
+    """Log why no MCP tools were loaded."""
+    oauth_mcps = [
+        name
+        for name, entry in enabled.items()
+        if entry.get("auth_mode") in ("oauth", "dcr")
+    ]
+    if oauth_mcps:
+        logger.warning(
+            "All MCP servers failed to load tools — connect OAuth first: %s",
+            ", ".join(f"POST /mcp/{n}/connect" for n in oauth_mcps),
+        )
+    elif sso_token:
+        logger.warning("All MCP servers failed to load tools (token present)")
+    else:
+        logger.warning("MCP tools deferred — no auth token at startup")

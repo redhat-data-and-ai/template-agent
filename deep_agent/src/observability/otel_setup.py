@@ -27,14 +27,11 @@ def _otlp_grpc_exporter_kwargs(endpoint: str, settings: Any) -> dict[str, Any]:
     """Build OTLP/gRPC exporter kwargs from a config endpoint string."""
     raw = endpoint.strip()
     kwargs: dict[str, Any] = {}
-    lower = raw.lower()
-    if lower.startswith("https://"):
-        kwargs["endpoint"] = raw[len("https://") :]
-    elif lower.startswith("http://"):
-        kwargs["endpoint"] = raw[len("http://") :]
-        kwargs["insecure"] = True
-    else:
-        kwargs["endpoint"] = raw
+    scheme, sep, rest = raw.partition("://")
+    scheme = scheme.lower() if sep else ""
+    # gRPC takes host:port; TLS unless the endpoint is explicitly plaintext.
+    kwargs["endpoint"] = rest if scheme in ("http", "https") else raw
+    if scheme != "https":
         kwargs["insecure"] = True
     token = (getattr(settings, "OTEL_AUTH_TOKEN", None) or "").strip()
     if token and not token.startswith("<"):

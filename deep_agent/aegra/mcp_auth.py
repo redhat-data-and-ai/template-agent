@@ -24,7 +24,7 @@ from deep_agent.aegra.mcp_oauth_scopes import (
 from deep_agent.aegra.mcp_token_store import McpOAuthToken, McpTokenStore
 from deep_agent.aegra.redis import distributed_lock
 from deep_agent.src.settings import settings
-from deep_agent.utils.pylogger import get_python_logger
+from deep_agent.utils.pylogger import get_python_logger, log_safe
 
 logger = get_python_logger()
 
@@ -56,7 +56,7 @@ def resolve_oauth_client_secret(oauth_cfg: dict[str, Any], mcp_name: str) -> str
         logger.warning(
             "MCP '%s': oauth.client_secret in mcp.json is insecure — "
             "set oauth.client_secret_env to an environment variable name instead",
-            mcp_name,
+            log_safe(mcp_name),
         )
         return str(inline)
 
@@ -85,7 +85,7 @@ class McpCredentialResolver:
     @staticmethod
     def connect_url(mcp_name: str) -> str:
         """Build the agent connect endpoint URL for *mcp_name*."""
-        base = settings.agent_public_base_url.rstrip("/")
+        base = settings.resolved_public_base_url.rstrip("/")
         return f"{base}/mcp/{mcp_name}/connect"
 
     async def resolve(
@@ -150,17 +150,24 @@ class McpCredentialResolver:
             return ""
         return await refresh_access_token(access, refresh)
 
+    def _fresh_cc_token(self, mcp_name: str) -> str | None:
+        """Return the cached client_credentials token if not near expiry."""
+        cached = self._cc_cache.get(mcp_name)
+        if cached:
+            token, expires_at = cached
+            if (expires_at - time.time()) > _TOKEN_EXPIRY_BUFFER_SECONDS:
+                return token
+        return None
+
     async def _resolve_client_credentials_grant(
         self,
         mcp_name: str,
         server_cfg: dict[str, Any],
     ) -> str:
         """Acquire a token using the client_credentials grant (no user interaction)."""
-        cached = self._cc_cache.get(mcp_name)
-        if cached:
-            token, expires_at = cached
-            if (expires_at - time.time()) > _TOKEN_EXPIRY_BUFFER_SECONDS:
-                return token
+        token = self._fresh_cc_token(mcp_name)
+        if token is not None:
+            return token
 
         lock_name = f"mcp_cc_token:{mcp_name}"
         async with distributed_lock(
@@ -168,11 +175,9 @@ class McpCredentialResolver:
             ttl_seconds=_TOKEN_REFRESH_LOCK_TTL_SECONDS,
             wait_seconds=_TOKEN_REFRESH_LOCK_WAIT_SECONDS,
         ) as lock_state:
-            cached = self._cc_cache.get(mcp_name)
-            if cached:
-                token, expires_at = cached
-                if (expires_at - time.time()) > _TOKEN_EXPIRY_BUFFER_SECONDS:
-                    return token
+            token = self._fresh_cc_token(mcp_name)
+            if token is not None:
+                return token
 
             if lock_state == "timeout":
                 raise RuntimeError(
@@ -312,7 +317,7 @@ class McpCredentialResolver:
             if lock_state == "no_redis":
                 logger.warning(
                     "Redis unavailable; refreshing MCP token for '%s' without lock",
-                    mcp_name,
+                    log_safe(mcp_name),
                 )
 
             refreshed = await self._refresh_mcp_token(stored, server_cfg)

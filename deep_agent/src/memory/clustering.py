@@ -45,7 +45,9 @@ _STOPWORDS = frozenset(
     }
 )
 
-_UNIT_PATTERN = re.compile(r"(\d+)\s*(kg|cm|lbs|ft|in|bmi|mph|km|m|g|lb)\b", re.I)
+_UNIT_PATTERN = re.compile(
+    r"(?<!\d)(\d+)\s*(kg|cm|lbs|ft|in|bmi|mph|km|m|g|lb)\b", re.I
+)
 _NUMBER_PATTERN = re.compile(r"(\d+\.?\d*)")
 
 

@@ -8,7 +8,7 @@ import pytest
 
 from deep_agent.aegra.auth import (
     _build_dev_user,
-    _decode_sub_unverified,
+    _decode_sub_ignoring_expiry,
     _make_user,
     _resolve_jwks_uri,
     encrypt_user_id,
@@ -182,22 +182,45 @@ class TestResolveJwksUri:
                         _resolve_jwks_uri()
 
 
-class TestDecodeSubUnverified:
-    def test_valid_jwt_returns_sub(self):
+class TestDecodeSubIgnoringExpiry:
+    def test_verified_token_returns_sub(self):
+        with patch(
+            "deep_agent.aegra.auth._decode_token", return_value={"sub": "user-42"}
+        ) as decode:
+            assert _decode_sub_ignoring_expiry("tok") == "user-42"
+        decode.assert_called_once_with("tok", verify_exp=False)
+
+    def test_token_without_sub_returns_none(self):
+        with patch("deep_agent.aegra.auth._decode_token", return_value={}):
+            assert _decode_sub_ignoring_expiry("tok") is None
+
+    def test_bad_signature_returns_none(self):
+        with patch(
+            "deep_agent.aegra.auth._decode_token",
+            side_effect=pyjwt.InvalidSignatureError("bad"),
+        ):
+            assert _decode_sub_ignoring_expiry("tok") is None
+
+    def test_unsigned_token_is_rejected(self):
+        """An alg=none token must not yield a sub (the old unverified decode did)."""
         token = pyjwt.encode(
-            {"sub": "user-42", "exp": 9999999999}, "secret", algorithm="HS256"
+            {"sub": "attacker", "exp": 9999999999}, None, algorithm="none"
         )
-        assert _decode_sub_unverified(token) == "user-42"
+        with patch("deep_agent.aegra.auth._get_jwks_client") as jwks:
+            jwks.return_value.get_signing_key_from_jwt.return_value.key = "k"
+            assert _decode_sub_ignoring_expiry(token) is None
 
-    def test_jwt_without_sub_returns_none(self):
-        token = pyjwt.encode({"exp": 9999999999}, "secret", algorithm="HS256")
-        assert _decode_sub_unverified(token) is None
+    def test_decode_token_skips_only_expiry(self):
+        with (
+            patch("deep_agent.aegra.auth._get_jwks_client"),
+            patch("deep_agent.aegra.auth.jwt.decode", return_value={"sub": "s"}) as dec,
+        ):
+            from deep_agent.aegra.auth import _decode_token
 
-    def test_malformed_token_returns_none(self):
-        assert _decode_sub_unverified("not.a.jwt") is None
-
-    def test_empty_string_returns_none(self):
-        assert _decode_sub_unverified("") is None
+            _decode_token("tok", verify_exp=False)
+        options = dec.call_args.kwargs["options"]
+        assert options["verify_exp"] is False
+        assert options["require"] == ["exp", "iss", "sub"]
 
 
 class TestOidcRefresh:
@@ -546,7 +569,9 @@ class TestAuthenticate:
                 side_effect=pyjwt.ExpiredSignatureError(),
             ),
             patch("deep_agent.aegra.redis.get_redis_client", return_value=MagicMock()),
-            patch("deep_agent.aegra.auth._decode_sub_unverified", return_value=None),
+            patch(
+                "deep_agent.aegra.auth._decode_sub_ignoring_expiry", return_value=None
+            ),
         ):
             with pytest.raises(PermissionError, match="sub unreadable"):
                 await authenticate(
@@ -565,7 +590,8 @@ class TestAuthenticate:
             ),
             patch("deep_agent.aegra.redis.get_redis_client", return_value=MagicMock()),
             patch(
-                "deep_agent.aegra.auth._decode_sub_unverified", return_value="user-x"
+                "deep_agent.aegra.auth._decode_sub_ignoring_expiry",
+                return_value="user-x",
             ),
             patch("deep_agent.aegra.redis.cache_get", return_value=None),
         ):
@@ -598,7 +624,7 @@ class TestAuthenticate:
             ),
             patch("deep_agent.aegra.redis.get_redis_client", return_value=MagicMock()),
             patch(
-                "deep_agent.aegra.auth._decode_sub_unverified",
+                "deep_agent.aegra.auth._decode_sub_ignoring_expiry",
                 return_value="user-cache",
             ),
             patch("deep_agent.aegra.redis.cache_get", side_effect=_cache_get),
@@ -647,7 +673,7 @@ class TestAuthenticate:
             ),
             patch("deep_agent.aegra.redis.get_redis_client", return_value=MagicMock()),
             patch(
-                "deep_agent.aegra.auth._decode_sub_unverified",
+                "deep_agent.aegra.auth._decode_sub_ignoring_expiry",
                 return_value="user-winner",
             ),
             patch("deep_agent.aegra.redis.cache_get", side_effect=_cache_get),
@@ -709,7 +735,7 @@ class TestAuthenticate:
             ),
             patch("deep_agent.aegra.redis.get_redis_client", return_value=MagicMock()),
             patch(
-                "deep_agent.aegra.auth._decode_sub_unverified",
+                "deep_agent.aegra.auth._decode_sub_ignoring_expiry",
                 return_value="user-loser",
             ),
             patch("deep_agent.aegra.redis.cache_get", side_effect=_cache_get),
@@ -731,3 +757,10 @@ class TestAuthenticate:
 
         assert result["identity"] == "user-loser"
         assert result["display_name"] == "Loser"
+
+
+def test_authenticate_is_the_registered_auth_handler():
+    """The Aegra auth object must dispatch to ``authenticate`` itself."""
+    from deep_agent.aegra import auth as auth_module
+
+    assert auth_module.auth._authenticate_handler is auth_module.authenticate

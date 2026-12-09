@@ -260,6 +260,43 @@ def _resolve_service_name() -> str:
         return fallback
 
 
+def _version_from_package_metadata() -> str | None:
+    """Return the installed ``deep-agent`` package version, or ``None``."""
+    try:
+        from importlib.metadata import version as pkg_version
+
+        return pkg_version("deep-agent")
+    except Exception:
+        return None
+
+
+def _version_from_pyproject() -> str | None:
+    """Return the ``project.version`` field from pyproject.toml, or ``None``."""
+    try:
+        pyproject_path = Path(__file__).parent.parent.parent / "pyproject.toml"
+        if pyproject_path.exists():
+            import tomllib
+
+            with open(pyproject_path, "rb") as f:
+                data = tomllib.load(f)
+                proj_version = data.get("project", {}).get("version")
+                if isinstance(proj_version, str) and proj_version:
+                    return proj_version
+    except Exception:
+        pass
+    return None
+
+
+def _discover_service_version() -> str:
+    """Package metadata, else pyproject.toml, else the default version."""
+    resolved = _version_from_package_metadata()
+    if resolved is None:
+        resolved = _version_from_pyproject()
+    if resolved is None:
+        resolved = _DEFAULT_SERVICE_VERSION
+    return resolved
+
+
 def _resolve_service_version() -> str:
     """Resolve service version from env var, package metadata, or pyproject.toml.
 
@@ -282,33 +319,7 @@ def _resolve_service_version() -> str:
     if _resolved_version is None:
         with _version_lock:
             if _resolved_version is None:
-                # Try package metadata
-                try:
-                    from importlib.metadata import version as pkg_version
-
-                    _resolved_version = pkg_version("deep-agent")
-                except Exception:
-                    pass
-
-                if _resolved_version is None:
-                    # Try reading from pyproject.toml (development)
-                    try:
-                        pyproject_path = (
-                            Path(__file__).parent.parent.parent / "pyproject.toml"
-                        )
-                        if pyproject_path.exists():
-                            import tomllib
-
-                            with open(pyproject_path, "rb") as f:
-                                data = tomllib.load(f)
-                                proj_version = data.get("project", {}).get("version")
-                                if isinstance(proj_version, str) and proj_version:
-                                    _resolved_version = proj_version
-                    except Exception:
-                        pass
-
-                if _resolved_version is None:
-                    _resolved_version = _DEFAULT_SERVICE_VERSION
+                _resolved_version = _discover_service_version()
 
     return _resolved_version
 
@@ -615,22 +626,23 @@ def get_metrics_snapshot() -> dict[str, Any]:
     for resource_metrics in data.resource_metrics:
         for scope_metrics in resource_metrics.scope_metrics:
             for metric in scope_metrics.metrics:
-                name = metric.name
                 points = list(metric.data.data_points)
-                if not points:
-                    continue
-
-                if hasattr(points[0], "bucket_counts"):
-                    total_count = sum(pt.count for pt in points)
-                    total_sum = sum(pt.sum for pt in points)
-                    result[name] = {
-                        "count": total_count,
-                        "sum": round(total_sum, 3),
-                    }
-                else:
-                    result[name] = sum(pt.value for pt in points)
+                if points:
+                    result[metric.name] = _aggregate_points(points)
 
     return result
+
+
+def _aggregate_points(points: list[Any]) -> Any:
+    """Sum counter points, or ``{"count", "sum"}`` for histogram points."""
+    if hasattr(points[0], "bucket_counts"):
+        total_count = sum(pt.count for pt in points)
+        total_sum = sum(pt.sum for pt in points)
+        return {
+            "count": total_count,
+            "sum": round(total_sum, 3),
+        }
+    return sum(pt.value for pt in points)
 
 
 # ---------------------------------------------------------------------------

@@ -87,7 +87,14 @@ async def _delete_token_usage(thread_id: str) -> bool:
     return bool(result.deleted_count > 0)
 
 
-@thread_cleanup_router.delete("/threads/{thread_id}")
+@thread_cleanup_router.delete(
+    "/threads/{thread_id}",
+    responses={
+        400: {"description": "Bad Request"},
+        404: {"description": "Not Found"},
+        503: {"description": "Service Unavailable"},
+    },
+)
 async def delete_thread_with_cleanup(
     thread_id: str, request: Request
 ) -> dict[str, Any]:

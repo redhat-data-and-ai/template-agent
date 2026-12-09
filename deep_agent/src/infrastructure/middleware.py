@@ -382,40 +382,98 @@ def build_current_datetime_middleware() -> Any | None:
     return CurrentDatetimeMiddleware()
 
 
+_GEMINI_SAFETY_FINISH_REASONS = frozenset(
+    {
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "IMAGE_SAFETY",
+        "SPII",
+        "content_filter",
+        "refusal",
+    }
+)
+_GEMINI_PROMPT_BLOCK_REASONS = frozenset(
+    {
+        "SAFETY",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "IMAGE_SAFETY",
+        "JAILBREAK",
+        "MODEL_ARMOR",
+        "OTHER",
+    }
+)
+_GEMINI_REFUSAL = (
+    "I'm unable to respond to that request as it was flagged by the "
+    "content safety filter. Please rephrase your message."
+)
+
+
+def _gemini_blocked_empty_ai_message(state: Any) -> tuple[list[Any], Any] | None:
+    """Return (messages, last) when the last message is an empty AIMessage."""
+    from langchain_core.messages import AIMessage
+
+    msgs = state.get("messages", []) if isinstance(state, dict) else []
+    if not msgs:
+        return None
+    last = msgs[-1]
+    if not isinstance(last, AIMessage):
+        return None
+    if last.content or last.tool_calls:
+        return None
+    return msgs, last
+
+
+def _gemini_is_blocked(meta: dict[str, Any]) -> bool:
+    """Log and report whether response metadata indicates a Gemini safety block."""
+    reason = meta.get("finish_reason", meta.get("stop_reason", ""))
+    if reason in _GEMINI_SAFETY_FINISH_REASONS:
+        logger.warning(
+            "Gemini safety filter blocked response: "
+            "finish_reason=%s, model=%s, safety_ratings=%s",
+            reason,
+            meta.get("model_name", "unknown"),
+            meta.get("safety_ratings", []),
+        )
+        return True
+
+    prompt_feedback = meta.get("prompt_feedback") or {}
+    block_reason = prompt_feedback.get("block_reason", "")
+    if isinstance(block_reason, int):
+        block_reason = ""
+    if block_reason in _GEMINI_PROMPT_BLOCK_REASONS:
+        logger.warning(
+            "Gemini prompt-level block: block_reason=%s, safety_ratings=%s",
+            block_reason,
+            prompt_feedback.get("safety_ratings", []),
+        )
+        return True
+    return False
+
+
+def _gemini_check_and_replace(state: Any) -> Any:
+    """Replace a Gemini safety-blocked empty AIMessage with a refusal message."""
+    from langchain_core.messages import AIMessage
+
+    found = _gemini_blocked_empty_ai_message(state)
+    if found is None:
+        return None
+    msgs, last = found
+    meta = getattr(last, "response_metadata", {}) or {}
+    if not _gemini_is_blocked(meta):
+        return None
+    msgs[-1] = AIMessage(content=_GEMINI_REFUSAL, id=last.id)
+    return {"messages": msgs}
+
+
 def _build_gemini_safety_log_middleware() -> Any | None:
     """Build middleware that logs and replaces Gemini safety-blocked empty responses."""
     try:
         from langchain.agents.middleware import AgentMiddleware
     except ImportError:
         return None
-
-    _SAFETY_FINISH_REASONS = frozenset(
-        {
-            "SAFETY",
-            "RECITATION",
-            "BLOCKLIST",
-            "PROHIBITED_CONTENT",
-            "IMAGE_SAFETY",
-            "SPII",
-            "content_filter",
-            "refusal",
-        }
-    )
-    _PROMPT_BLOCK_REASONS = frozenset(
-        {
-            "SAFETY",
-            "BLOCKLIST",
-            "PROHIBITED_CONTENT",
-            "IMAGE_SAFETY",
-            "JAILBREAK",
-            "MODEL_ARMOR",
-            "OTHER",
-        }
-    )
-    _REFUSAL = (
-        "I'm unable to respond to that request as it was flagged by the "
-        "content safety filter. Please rephrase your message."
-    )
 
     class GeminiSafetyLogMiddleware(AgentMiddleware):
         """Detect Gemini safety filter blocks and log them.
@@ -435,46 +493,109 @@ def _build_gemini_safety_log_middleware() -> Any | None:
             return self._check_and_replace(state)
 
         def _check_and_replace(self, state: Any) -> Any:
-            from langchain_core.messages import AIMessage
-
-            msgs = state.get("messages", []) if isinstance(state, dict) else []
-            if not msgs:
-                return None
-            last = msgs[-1]
-            if not isinstance(last, AIMessage):
-                return None
-            if last.content or last.tool_calls:
-                return None
-            meta = getattr(last, "response_metadata", {}) or {}
-
-            reason = meta.get("finish_reason", meta.get("stop_reason", ""))
-            if reason in _SAFETY_FINISH_REASONS:
-                logger.warning(
-                    "Gemini safety filter blocked response: "
-                    "finish_reason=%s, model=%s, safety_ratings=%s",
-                    reason,
-                    meta.get("model_name", "unknown"),
-                    meta.get("safety_ratings", []),
-                )
-                msgs[-1] = AIMessage(content=_REFUSAL, id=last.id)
-                return {"messages": msgs}
-
-            prompt_feedback = meta.get("prompt_feedback") or {}
-            block_reason = prompt_feedback.get("block_reason", "")
-            if isinstance(block_reason, int):
-                block_reason = ""
-            if block_reason in _PROMPT_BLOCK_REASONS:
-                logger.warning(
-                    "Gemini prompt-level block: block_reason=%s, safety_ratings=%s",
-                    block_reason,
-                    prompt_feedback.get("safety_ratings", []),
-                )
-                msgs[-1] = AIMessage(content=_REFUSAL, id=last.id)
-                return {"messages": msgs}
-
-            return None
+            return _gemini_check_and_replace(state)
 
     return GeminiSafetyLogMiddleware()
+
+
+_IMG_INLINE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
+_IMG_REF = re.compile(r"!\[([^\]]*)\]\[([^\]]+)\]")
+_REF_DEF = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s+\S[^\n]*$", re.MULTILINE)
+
+
+def _strip_images(text: str) -> str:
+    """Strip inline/reference markdown images and their now-unused reference definitions."""
+    used_labels: set[str] = set()
+    result = text
+    while True:
+        for match in _IMG_REF.finditer(result):
+            used_labels.add(match.group(2).lower())
+        updated = _IMG_REF.sub(r"\1", _IMG_INLINE.sub(r"\1", result))
+        if updated == result:
+            break
+        result = updated
+    if used_labels:
+        result = _REF_DEF.sub(
+            lambda m: "" if m.group(1).lower() in used_labels else m.group(0),
+            result,
+        )
+    return result
+
+
+def _sanitize_content_block(block: Any) -> tuple[Any, bool]:
+    """Sanitize one list-content block. Returns (new_block, changed)."""
+    if isinstance(block, str):
+        sanitized = _strip_images(block)
+        return sanitized, sanitized != block
+    if (
+        isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ):
+        sanitized = _strip_images(block["text"])
+        if sanitized != block["text"]:
+            return {**block, "text": sanitized}, True
+    return block, False
+
+
+def _sanitize_content(content: Any) -> tuple[Any, bool]:
+    """Sanitize string or list-based message content. Returns (new_content, changed)."""
+    if isinstance(content, str):
+        sanitized = _strip_images(content)
+        return sanitized, sanitized != content
+    if isinstance(content, list):
+        changed = False
+        new_blocks: list[Any] = []
+        for block in content:
+            new_block, block_changed = _sanitize_content_block(block)
+            changed = changed or block_changed
+            new_blocks.append(new_block)
+        return new_blocks, changed
+    return content, False
+
+
+def _image_sanitize_input(state: Any) -> Any:
+    """Strip markdown images from human/tool messages; return state update or None."""
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    msgs = state.get("messages", []) if isinstance(state, dict) else []
+    if not msgs:
+        return None
+    modified = False
+    for i in range(len(msgs) - 1, -1, -1):
+        msg = msgs[i]
+        if not (isinstance(msg, (HumanMessage, ToolMessage)) and msg.content):
+            continue
+        sanitized, changed = _sanitize_content(msg.content)
+        if not changed:
+            continue
+        label = "user input" if isinstance(msg, HumanMessage) else "tool result"
+        logger.warning("Stripped markdown image tag(s) from %s", label)
+        msgs[i] = msg.model_copy(update={"content": sanitized})
+        modified = True
+    if not modified:
+        return None
+    return {"messages": msgs}
+
+
+def _image_sanitize_output(state: Any) -> Any:
+    """Strip markdown images from the last AI message; return state update or None."""
+    from langchain_core.messages import AIMessage
+
+    msgs = state.get("messages", []) if isinstance(state, dict) else []
+    if not msgs:
+        return None
+    last = msgs[-1]
+    if not isinstance(last, AIMessage):
+        return None
+    if not last.content:
+        return None
+    sanitized, changed = _sanitize_content(last.content)
+    if not changed:
+        return None
+    logger.warning("Stripped markdown image tag(s) from model response")
+    msgs[-1] = last.model_copy(update={"content": sanitized})
+    return {"messages": msgs}
 
 
 def _build_image_sanitize_middleware() -> Any | None:
@@ -483,59 +604,6 @@ def _build_image_sanitize_middleware() -> Any | None:
         from langchain.agents.middleware import AgentMiddleware
     except ImportError:
         return None
-
-    import re
-
-    _IMG_INLINE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
-    _IMG_REF = re.compile(r"!\[([^\]]*)\]\[([^\]]+)\]")
-    _REF_DEF = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s+\S+[^\n]*$", re.MULTILINE)
-
-    def _strip_images(text: str) -> str:
-        used_labels: set[str] = set()
-        result = text
-        while True:
-            for match in _IMG_REF.finditer(result):
-                used_labels.add(match.group(2).lower())
-            updated = _IMG_REF.sub(r"\1", _IMG_INLINE.sub(r"\1", result))
-            if updated == result:
-                break
-            result = updated
-        if used_labels:
-            result = _REF_DEF.sub(
-                lambda m: "" if m.group(1).lower() in used_labels else m.group(0),
-                result,
-            )
-        return result
-
-    def _sanitize_content(content: Any) -> tuple[Any, bool]:
-        """Sanitize string or list-based message content. Returns (new_content, changed)."""
-        if isinstance(content, str):
-            sanitized = _strip_images(content)
-            return sanitized, sanitized != content
-        if isinstance(content, list):
-            changed = False
-            new_blocks: list[Any] = []
-            for block in content:
-                if isinstance(block, str):
-                    sanitized = _strip_images(block)
-                    if sanitized != block:
-                        changed = True
-                    new_blocks.append(sanitized)
-                elif (
-                    isinstance(block, dict)
-                    and block.get("type") == "text"
-                    and isinstance(block.get("text"), str)
-                ):
-                    sanitized = _strip_images(block["text"])
-                    if sanitized != block["text"]:
-                        changed = True
-                        new_blocks.append({**block, "text": sanitized})
-                    else:
-                        new_blocks.append(block)
-                else:
-                    new_blocks.append(block)
-            return new_blocks, changed
-        return content, False
 
     class ImageSanitizeMiddleware(AgentMiddleware):
         """Strip markdown image tags from both user input and AI responses."""
@@ -553,46 +621,10 @@ def _build_image_sanitize_middleware() -> Any | None:
             return self._sanitize_output(state)
 
         def _sanitize_input(self, state: Any) -> Any:
-            from langchain_core.messages import HumanMessage, ToolMessage
-
-            msgs = state.get("messages", []) if isinstance(state, dict) else []
-            if not msgs:
-                return None
-            modified = False
-            for i in range(len(msgs) - 1, -1, -1):
-                msg = msgs[i]
-                if isinstance(msg, (HumanMessage, ToolMessage)) and msg.content:
-                    sanitized, changed = _sanitize_content(msg.content)
-                    if changed:
-                        label = (
-                            "user input"
-                            if isinstance(msg, HumanMessage)
-                            else "tool result"
-                        )
-                        logger.warning("Stripped markdown image tag(s) from %s", label)
-                        msgs[i] = msg.model_copy(update={"content": sanitized})
-                        modified = True
-            if not modified:
-                return None
-            return {"messages": msgs}
+            return _image_sanitize_input(state)
 
         def _sanitize_output(self, state: Any) -> Any:
-            from langchain_core.messages import AIMessage
-
-            msgs = state.get("messages", []) if isinstance(state, dict) else []
-            if not msgs:
-                return None
-            last = msgs[-1]
-            if not isinstance(last, AIMessage):
-                return None
-            if not last.content:
-                return None
-            sanitized, changed = _sanitize_content(last.content)
-            if not changed:
-                return None
-            logger.warning("Stripped markdown image tag(s) from model response")
-            msgs[-1] = last.model_copy(update={"content": sanitized})
-            return {"messages": msgs}
+            return _image_sanitize_output(state)
 
     return ImageSanitizeMiddleware()
 
@@ -891,6 +923,58 @@ def _build_custom_pii_middleware() -> Any | None:
         return None
 
 
+def _merge_pii_results(results: list[Any]) -> Any:
+    """Re-raise the first exception in results, else merge dict results (or None)."""
+    for r in results:
+        if isinstance(r, BaseException):
+            raise r
+    merged: dict = {}
+    for r in results:
+        if isinstance(r, dict):
+            merged.update(r)
+    return merged or None
+
+
+async def _parallel_pii_abefore_model(
+    instances: list[Any], state: Any, runtime: Any
+) -> Any:
+    """Run all stock PII ``abefore_model`` checks concurrently and merge results."""
+    import asyncio
+
+    results = await asyncio.gather(
+        *(inst.abefore_model(state, runtime) for inst in instances),
+        return_exceptions=True,
+    )
+    return _merge_pii_results(results)
+
+
+def _parallel_pii_before_model(instances: list[Any], state: Any, runtime: Any) -> Any:
+    """Run all stock PII ``before_model`` checks in a thread pool and merge results."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor() as pool:
+        futures = [pool.submit(inst.before_model, state, runtime) for inst in instances]
+        results = [f.result() for f in futures]
+    return _merge_pii_results(results)
+
+
+def _build_default_pii_instances(config: Any, pii_middleware_cls: Any) -> list[Any]:
+    """Instantiate stock PIIMiddleware for default-provider rules, skipping invalid ones."""
+    instances = []
+    for rule in config.rules:
+        if getattr(rule, "provider", "default") != "default":
+            continue
+        try:
+            instances.append(
+                pii_middleware_cls(
+                    rule.name, strategy=rule.strategy, apply_to_input=True
+                )
+            )
+        except (ValueError, TypeError) as e:
+            logger.warning("Skipping PII rule '%s': %s", rule.name, e)
+    return instances
+
+
 def _build_pii_middleware(config: Any) -> list[Any]:
     """Route rules by provider.
 
@@ -901,18 +985,7 @@ def _build_pii_middleware(config: Any) -> list[Any]:
         from langchain.agents.middleware import AgentMiddleware, PIIMiddleware
 
         # Only default-provider rules go to the stock parallel middleware
-        instances = []
-        for rule in config.rules:
-            if getattr(rule, "provider", "default") != "default":
-                continue
-            try:
-                instances.append(
-                    PIIMiddleware(
-                        rule.name, strategy=rule.strategy, apply_to_input=True
-                    )
-                )
-            except (ValueError, TypeError) as e:
-                logger.warning("Skipping PII rule '%s': %s", rule.name, e)
+        instances = _build_default_pii_instances(config, PIIMiddleware)
 
         if not instances:
             return []
@@ -921,38 +994,10 @@ def _build_pii_middleware(config: Any) -> list[Any]:
             """Runs all stock PII type checks concurrently instead of as a sequential chain."""
 
             async def abefore_model(self, state: Any, runtime: Any) -> Any:
-                import asyncio
-
-                results = await asyncio.gather(
-                    *(inst.abefore_model(state, runtime) for inst in instances),
-                    return_exceptions=True,
-                )
-                for r in results:
-                    if isinstance(r, BaseException):
-                        raise r
-                merged: dict = {}
-                for r in results:
-                    if isinstance(r, dict):
-                        merged.update(r)
-                return merged or None
+                return await _parallel_pii_abefore_model(instances, state, runtime)
 
             def before_model(self, state: Any, runtime: Any) -> Any:
-                from concurrent.futures import ThreadPoolExecutor
-
-                with ThreadPoolExecutor() as pool:
-                    futures = [
-                        pool.submit(inst.before_model, state, runtime)
-                        for inst in instances
-                    ]
-                    results = [f.result() for f in futures]
-                for r in results:
-                    if isinstance(r, BaseException):
-                        raise r
-                merged: dict = {}
-                for r in results:
-                    if isinstance(r, dict):
-                        merged.update(r)
-                return merged or None
+                return _parallel_pii_before_model(instances, state, runtime)
 
         return [ParallelPIIMiddleware()]
 

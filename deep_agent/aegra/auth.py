@@ -78,14 +78,14 @@ _EVAL_REFRESH_TTL = 3600
 _EVAL_ACCESS_TTL = 270  # 5-min token − 30s MCP buffer
 
 
-def _decode_sub_unverified(token: str) -> str | None:
-    """Extract sub from a JWT without signature verification."""
+def _decode_sub_ignoring_expiry(token: str) -> str | None:
+    """Return ``sub`` from a JWT whose signature is valid, even if it has expired."""
     try:
-        payload = jwt.decode(token, options={"verify_signature": False})
-        sub = payload.get("sub")
-        return str(sub) if sub else None
+        payload = _decode_token(token, verify_exp=False)
     except Exception:
         return None
+    sub = payload.get("sub")
+    return str(sub) if sub else None
 
 
 async def _oidc_refresh(refresh_token: str) -> tuple[str, str]:
@@ -163,12 +163,18 @@ def _get_jwks_client() -> jwt.PyJWKClient:
     return _jwks_client
 
 
-def _decode_token(token: str) -> dict[str, Any]:
-    """Decode and validate a JWT against the SSO provider's JWKS."""
+def _decode_token(token: str, *, verify_exp: bool = True) -> dict[str, Any]:
+    """Decode and validate a JWT against the SSO provider's JWKS.
+
+    ``verify_exp=False`` still checks the signature, issuer and audience; it
+    only skips the expiry check (used to identify the owner of an expired token).
+    """
     client = _get_jwks_client()
     signing_key = client.get_signing_key_from_jwt(token)
 
     decode_options: dict[str, Any] = {"require": ["exp", "iss", "sub"]}
+    if not verify_exp:
+        decode_options["verify_exp"] = False
     kwargs: dict[str, Any] = {
         "algorithms": [a.strip() for a in SSO_JWT_ALGORITHMS],
         "options": decode_options,
@@ -221,6 +227,148 @@ def _check_ldap_access(role: str | None) -> None:
         )
 
 
+async def _user_from_payload(
+    payload: dict[str, Any], access_token: str, refresh_token: str
+) -> dict[str, Any]:
+    """Build the user dict, attach the LDAP role and enforce LDAP access."""
+    user = _make_user(payload, access_token, refresh_token)
+    ldap_role = await _resolve_ldap_role(payload)
+    user["ldap_role"] = ldap_role
+    _check_ldap_access(ldap_role)
+    return user
+
+
+async def _user_from_encrypted_access(enc_access: str, sub: str) -> dict[str, Any]:
+    """Build a user from a cached encrypted access token plus stored refresh token."""
+    from deep_agent.aegra.mcp_crypto import decrypt_secret
+    from deep_agent.aegra.redis import cache_get
+
+    token = decrypt_secret(enc_access) or ""
+    p = _decode_token(token)
+    enc_rt = await asyncio.to_thread(cache_get, f"eval:refresh:{sub}") or ""
+    stored_rt = decrypt_secret(enc_rt) or "" if enc_rt else ""
+    return await _user_from_payload(p, token, stored_rt)
+
+
+async def _try_cached_eval_user(sub: str) -> dict[str, Any] | None:
+    """Reuse an access token another worker already refreshed, if still valid."""
+    from deep_agent.aegra.redis import cache_get
+
+    enc_cached = await asyncio.to_thread(cache_get, f"eval:access:{sub}")
+    if not enc_cached:
+        return None
+    try:
+        return await _user_from_encrypted_access(enc_cached, sub)
+    except PermissionError:
+        raise
+    except Exception:
+        return None  # cached token also expired — fall through to lock path
+
+
+async def _refresh_eval_tokens_with_lock(sub: str) -> dict[str, Any]:
+    """Lock holder: refresh via OIDC, cache the new tokens and build the user."""
+    from deep_agent.aegra.mcp_crypto import decrypt_secret, encrypt_secret
+    from deep_agent.aegra.redis import cache_get, cache_set
+
+    enc_rt = await asyncio.to_thread(lambda: cache_get(f"eval:refresh:{sub}") or "")
+    if not enc_rt:
+        raise PermissionError("Token expired — no refresh token stored")
+    stored_rt = decrypt_secret(enc_rt) or ""
+    if not stored_rt:
+        raise PermissionError("Token expired — refresh token could not be decrypted")
+    try:
+        new_access, new_rt = await _oidc_refresh(stored_rt)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 400:
+            raise PermissionError(
+                "Eval refresh token expired or rotated — re-trigger eval"
+            ) from exc
+        raise
+    await asyncio.to_thread(
+        cache_set,
+        f"eval:access:{sub}",
+        encrypt_secret(new_access) or "",
+        _EVAL_ACCESS_TTL,
+    )
+    await asyncio.to_thread(
+        cache_set,
+        f"eval:refresh:{sub}",
+        encrypt_secret(new_rt) or "",
+        _EVAL_REFRESH_TTL,
+    )
+    logger.info("eval_token_refreshed")
+    refreshed_payload = _decode_token(new_access)
+    return await _user_from_payload(refreshed_payload, new_access, new_rt)
+
+
+async def _poll_for_refreshed_eval_user(sub: str) -> dict[str, Any]:
+    """Lock loser: poll until the winner writes the refreshed token to the cache."""
+    from deep_agent.aegra.redis import cache_get
+
+    for _ in range(6):
+        await asyncio.sleep(0.5)
+        enc_polled = await asyncio.to_thread(cache_get, f"eval:access:{sub}")
+        if not enc_polled:
+            continue
+        try:
+            return await _user_from_encrypted_access(enc_polled, sub)
+        except PermissionError:
+            raise
+        except Exception:
+            break
+    raise PermissionError("Token expired — refresh in progress, please retry")
+
+
+async def _refresh_expired_eval_token(access_token: str) -> dict[str, Any]:
+    """Handle an expired token: refresh it only if this user has an active eval run."""
+    if not EVAL_TOKEN_REFRESH_ENABLED:
+        raise PermissionError("Token expired")
+
+    from deep_agent.aegra.redis import cache_get, distributed_lock, get_redis_client
+
+    if get_redis_client() is None:
+        raise PermissionError("Token expired")
+
+    sub = _decode_sub_ignoring_expiry(access_token)
+    if not sub:
+        raise PermissionError("Token expired and sub unreadable")
+
+    if not await asyncio.to_thread(cache_get, f"eval:active:{sub}"):
+        raise PermissionError("Token expired — no active eval for this user")
+
+    # Cache hit: another thread already refreshed — reuse without OIDC call
+    user = await _try_cached_eval_user(sub)
+    if user is not None:
+        return user
+
+    # Lock: only one thread calls OIDC; others poll the cache
+    async with distributed_lock(
+        f"eval:refresh_lock:{sub}", ttl_seconds=30, wait_seconds=12
+    ) as state:
+        if state == "held":
+            return await _refresh_eval_tokens_with_lock(sub)
+        return await _poll_for_refreshed_eval_user(sub)
+
+
+async def _sync_eval_refresh_token(user_id: str, refresh_token: str) -> None:
+    """Keep the Redis refresh token current while an eval is active."""
+    if not (EVAL_TOKEN_REFRESH_ENABLED and refresh_token):
+        return
+    from deep_agent.aegra.mcp_crypto import encrypt_secret
+    from deep_agent.aegra.redis import cache_get, cache_set, get_redis_client
+
+    if get_redis_client() is None:
+        return
+    active = await asyncio.to_thread(cache_get, f"eval:active:{user_id}")
+    if active:
+        await asyncio.to_thread(
+            cache_set,
+            f"eval:refresh:{user_id}",
+            encrypt_secret(refresh_token) or "",
+            _EVAL_REFRESH_TTL,
+        )
+
+
 @auth.authenticate
 async def authenticate(headers: dict) -> dict:
     """Validate the Bearer token from the Authorization header.
@@ -252,136 +400,15 @@ async def authenticate(headers: dict) -> dict:
     try:
         payload = _decode_token(access_token)
     except jwt.ExpiredSignatureError:
-        # ── Expired token: refresh if this is an active eval run ─────────────
-        if not EVAL_TOKEN_REFRESH_ENABLED:
-            raise PermissionError("Token expired")
-
-        from deep_agent.aegra.redis import (
-            cache_get,
-            cache_set,
-            distributed_lock,
-            get_redis_client,
-        )
-
-        if get_redis_client() is None:
-            raise PermissionError("Token expired")
-
-        sub = _decode_sub_unverified(access_token)
-        if not sub:
-            raise PermissionError("Token expired and sub unreadable")
-
-        if not await asyncio.to_thread(cache_get, f"eval:active:{sub}"):
-            raise PermissionError("Token expired — no active eval for this user")
-
-        from deep_agent.aegra.mcp_crypto import decrypt_secret, encrypt_secret
-
-        # Cache hit: another thread already refreshed — reuse without OIDC call
-        enc_cached = await asyncio.to_thread(cache_get, f"eval:access:{sub}")
-        if enc_cached:
-            try:
-                cached = decrypt_secret(enc_cached) or ""
-                p = _decode_token(cached)
-                enc_rt = await asyncio.to_thread(cache_get, f"eval:refresh:{sub}") or ""
-                stored_rt = decrypt_secret(enc_rt) or "" if enc_rt else ""
-                user = _make_user(p, cached, stored_rt)
-                user["ldap_role"] = await _resolve_ldap_role(p)
-                _check_ldap_access(user["ldap_role"])
-                return user
-            except PermissionError:
-                raise
-            except Exception:
-                pass  # cached token also expired — fall through to lock path
-
-        # Lock: only one thread calls OIDC; others poll the cache
-        async with distributed_lock(
-            f"eval:refresh_lock:{sub}", ttl_seconds=30, wait_seconds=12
-        ) as state:
-            if state == "held":
-                enc_rt = await asyncio.to_thread(
-                    lambda: cache_get(f"eval:refresh:{sub}") or ""
-                )
-                if not enc_rt:
-                    raise PermissionError("Token expired — no refresh token stored")
-                stored_rt = decrypt_secret(enc_rt) or ""
-                if not stored_rt:
-                    raise PermissionError(
-                        "Token expired — refresh token could not be decrypted"
-                    )
-                try:
-                    new_access, new_rt = await _oidc_refresh(stored_rt)
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code == 400:
-                        raise PermissionError(
-                            "Eval refresh token expired or rotated — re-trigger eval"
-                        ) from exc
-                    raise
-                await asyncio.to_thread(
-                    cache_set,
-                    f"eval:access:{sub}",
-                    encrypt_secret(new_access) or "",
-                    _EVAL_ACCESS_TTL,
-                )
-                await asyncio.to_thread(
-                    cache_set,
-                    f"eval:refresh:{sub}",
-                    encrypt_secret(new_rt) or "",
-                    _EVAL_REFRESH_TTL,
-                )
-                logger.info("eval_token_refreshed")
-                refreshed_payload = _decode_token(new_access)
-                user = _make_user(refreshed_payload, new_access, new_rt)
-                user["ldap_role"] = await _resolve_ldap_role(refreshed_payload)
-                _check_ldap_access(user["ldap_role"])
-                return user
-            else:
-                # Lock loser: poll until winner writes the cache
-                for _ in range(6):
-                    await asyncio.sleep(0.5)
-                    enc_polled = await asyncio.to_thread(
-                        cache_get, f"eval:access:{sub}"
-                    )
-                    if enc_polled:
-                        try:
-                            polled = decrypt_secret(enc_polled) or ""
-                            p = _decode_token(polled)
-                            enc_rt = await asyncio.to_thread(
-                                lambda: cache_get(f"eval:refresh:{sub}") or ""
-                            )
-                            stored_rt = decrypt_secret(enc_rt) or "" if enc_rt else ""
-                            user = _make_user(p, polled, stored_rt)
-                            user["ldap_role"] = await _resolve_ldap_role(p)
-                            _check_ldap_access(user["ldap_role"])
-                            return user
-                        except PermissionError:
-                            raise
-                        except Exception:
-                            break
-                raise PermissionError(
-                    "Token expired — refresh in progress, please retry"
-                )
+        # Expired token: refresh if this is an active eval run
+        return await _refresh_expired_eval_token(access_token)
 
     user_id = payload["sub"]
 
     # Valid token: keep Redis refresh token current while eval is active
-    if EVAL_TOKEN_REFRESH_ENABLED and refresh_token:
-        from deep_agent.aegra.mcp_crypto import encrypt_secret
-        from deep_agent.aegra.redis import cache_get, cache_set, get_redis_client
+    await _sync_eval_refresh_token(user_id, refresh_token)
 
-        if get_redis_client() is not None:
-            active = await asyncio.to_thread(cache_get, f"eval:active:{user_id}")
-            if active:
-                await asyncio.to_thread(
-                    cache_set,
-                    f"eval:refresh:{user_id}",
-                    encrypt_secret(refresh_token) or "",
-                    _EVAL_REFRESH_TTL,
-                )
-
-    user = _make_user(payload, access_token, refresh_token)
-    ldap_role = await _resolve_ldap_role(payload)
-    user["ldap_role"] = ldap_role
-    _check_ldap_access(ldap_role)
-    return user
+    return await _user_from_payload(payload, access_token, refresh_token)
 
 
 def _make_user(

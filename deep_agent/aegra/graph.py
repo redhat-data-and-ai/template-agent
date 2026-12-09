@@ -247,71 +247,37 @@ def _exclude_resource_read_from_eviction() -> None:
         )
 
 
-async def agent(runtime: ServerRuntime) -> Any:
-    """Async graph factory — invoked per-request by Aegra.
-
-    Extracts the user's SSO token from the runtime and forwards it
-    to MCP servers so external tool calls carry the user's identity.
-
-    When ``runtime.user`` is ``None`` (schema-extraction calls), MCP
-    tools are skipped and the graph is built with built-in tools only.
-
-    Args:
-        runtime: Aegra ``ServerRuntime`` containing the authenticated
-            ``User`` with ``access_token`` / ``refresh_token`` extras.
-
-    Returns:
-        A compiled deep-agent graph (``CompiledStateGraph``).
-    """
-    await _ensure_startup()
-    _exclude_resource_read_from_eviction()
-
-    from deepagents import create_deep_agent
-
-    from deep_agent.aegra.mcp import (
-        get_mcp_tools,
-        refresh_access_token,
-        set_mcp_auth_context,
-    )
-    from deep_agent.aegra.mcp_resource_tools import get_mcp_resource_tools
-    from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
-    from deep_agent.src.agent.config import agent_config
-    from deep_agent.src.infrastructure.async_tasks import build_async_middleware
-    from deep_agent.src.infrastructure.backend import get_configured_backend
-    from deep_agent.src.infrastructure.providers import (
-        register_profiles_from_config,
-    )
-    from deep_agent.src.infrastructure.subagents import load_subagents
-
-    user = getattr(runtime, "user", None)
+def _user_credentials(user: Any) -> tuple[str | None, str | None, str | None]:
+    """Return ``(sso_token, refresh_token, identity)`` from the runtime user."""
     sso_token = getattr(user, "access_token", None) if user else None
     refresh_token = getattr(user, "refresh_token", None) if user else None
     user_identity = getattr(user, "identity", None) if user else None
+    return sso_token, refresh_token, user_identity
 
-    if sso_token:
-        sso_token = await refresh_access_token(
-            sso_token, refresh_token, user_id=user_identity
-        )
-        from deep_agent.aegra.mcp import _user_token_cache
 
-        cached = _user_token_cache.get(user_identity) if user_identity else None
-        if cached:
-            refresh_token = cached[1]
+async def _refresh_user_tokens(
+    sso_token: str | None, refresh_token: str | None, user_identity: str | None
+) -> tuple[str | None, str | None]:
+    """Refresh the SSO token and pick up a rotated refresh token from the cache."""
+    if not sso_token:
+        return sso_token, refresh_token
+    from deep_agent.aegra.mcp import refresh_access_token
 
-    set_mcp_auth_context(sso_token, refresh_token, user_identity)
-    orchestrator_cfg = agent_config.get_orchestrator_config()
-    agent_name = orchestrator_cfg.get("name", "orchestrator")
-    orch_model_raw = orchestrator_cfg.get("model", "gemini-3.1-pro-preview")
-    system_prompt = orchestrator_cfg.get("body", "")
-    skill_paths = orchestrator_cfg.get("skill_paths", [])
-    tool_names = orchestrator_cfg.get("tools")
-    mcp_server_names = orchestrator_cfg.get("mcps", [])
+    sso_token = await refresh_access_token(
+        sso_token, refresh_token, user_id=user_identity
+    )
+    from deep_agent.aegra.mcp import _user_token_cache
 
-    # Resolve the personalization user ID to match what the BFF proxy
-    # sends as X-User-ID (preferred_username from JWT, not sub UUID).
-    # Local has no JWT — use run metadata / request context instead.
-    personalization_uid = _personalization_uid(runtime, user, sso_token)
+    cached = _user_token_cache.get(user_identity) if user_identity else None
+    if cached:
+        refresh_token = cached[1]
+    return sso_token, refresh_token
 
+
+def _set_request_user_info(
+    user: Any, personalization_uid: str | None, user_identity: str | None
+) -> None:
+    """Publish the caller's id / display name / email to the middleware context."""
     from deep_agent.src.infrastructure.middleware import set_user_info
 
     _user_display_name = getattr(user, "display_name", None) if user else None
@@ -322,29 +288,40 @@ async def agent(runtime: ServerRuntime) -> Any:
         email=_user_email,
     )
 
+
+async def _inject_personalization_rules(
+    system_prompt: str, user_identity: str | None, personalization_uid: str | None
+) -> str:
+    """Return *system_prompt* with the user's active personalization rules."""
     if not user_identity and not personalization_uid:
         logger.info("No user identity — skipping personalization rules")
-    else:
-        try:
-            from deep_agent.src.personalization.injector import inject_rules
+        return system_prompt
+    try:
+        from deep_agent.src.personalization.injector import inject_rules
 
-            rule_contents = await _active_rule_contents(
-                _rule_lookup_ids(user_identity, personalization_uid)
+        rule_contents = await _active_rule_contents(
+            _rule_lookup_ids(user_identity, personalization_uid)
+        )
+        system_prompt = inject_rules(system_prompt, rule_contents)
+        if rule_contents:
+            logger.debug(
+                "Personalization: injected %d rule(s) for user",
+                len(rule_contents),
             )
-            system_prompt = inject_rules(system_prompt, rule_contents)
-            if rule_contents:
-                logger.debug(
-                    "Personalization: injected %d rule(s) for user",
-                    len(rule_contents),
-                )
-            else:
-                logger.debug("Personalization: no active rules found")
-        except Exception:
-            logger.warning(
-                "Personalization unavailable, continuing without rules",
-                exc_info=True,
-            )
+        else:
+            logger.debug("Personalization: no active rules found")
+    except Exception:
+        logger.warning(
+            "Personalization unavailable, continuing without rules",
+            exc_info=True,
+        )
+    return system_prompt
 
+
+def _build_orchestrator_model(
+    agent_config: Any, orch_model_raw: Any, agent_name: str, sso_token: str | None
+) -> tuple[str, Any, Any, Any, Any]:
+    """Return ``(model_name, model, temperature, max_tokens, location)``."""
     # Parse orchestrator model to support provider
     from deep_agent.src.agent.config.model import parse_model_config
     from deep_agent.src.cache.model_cache import get_or_create_model_from_spec
@@ -373,23 +350,25 @@ async def agent(runtime: ServerRuntime) -> Any:
         max_output_tokens=int(orch_max_tokens) if orch_max_tokens else None,
         location=orch_location,
     )
+    return model_name, model, orch_temperature, orch_max_tokens, orch_location
 
-    providers_config = agent_config.get_providers_config()
-    register_profiles_from_config(providers_config)
 
-    mcp_tools = await get_mcp_tools(
-        sso_token=sso_token,
-        server_names=mcp_server_names or None,
-        user_id=user_identity,
-    )
-    mcp_tools = wrap_mcp_tools_for_auth(mcp_tools)
-
-    all_available_tools = list(mcp_tools)
-
+def _resolve_agent_tools(
+    tool_names: Any,
+    mcp_tools: list[Any],
+    mcp_server_names: list[str],
+    agent_name: str,
+    orchestrator_cfg: dict[str, Any],
+) -> tuple[list[Any], Any, list[Any]]:
+    """Apply the capability manifest; return ``(tools, manifest, resource_tools)``."""
+    from deep_agent.aegra.mcp_resource_tools import get_mcp_resource_tools
+    from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
     from deep_agent.src.capability import (
         enforce_capability,
         resolve_capability_manifest,
     )
+
+    all_available_tools = list(mcp_tools)
 
     tools, capability_manifest = resolve_capability_manifest(
         tool_names, all_available_tools, mcp_server_names, agent_name=agent_name
@@ -416,6 +395,258 @@ async def agent(runtime: ServerRuntime) -> Any:
         tools.extend(resource_tools)
 
     tools = enforce_capability(tools, capability_manifest)
+    return tools, capability_manifest, resource_tools
+
+
+async def _user_memory_enabled(personalization_uid: str | None) -> bool:
+    """Global MEMORY_ENABLED, overridden by the user's stored preference."""
+    user_memory_enabled = settings.MEMORY_ENABLED
+    if not (settings.MEMORY_ENABLED and personalization_uid):
+        return user_memory_enabled
+    try:
+        from deep_agent.src.personalization.repository import (
+            PersonalizationRepository,
+        )
+        from deep_agent.src.settings import settings as app_settings
+
+        pref_repo = PersonalizationRepository(app_settings.database_uri)
+        user_prefs = await pref_repo.get_preferences(personalization_uid)
+        user_memory_enabled = user_prefs.memory_enabled
+        if not user_memory_enabled:
+            logger.info(
+                "Memory disabled by user preference for %s", personalization_uid
+            )
+    except Exception:
+        logger.debug(
+            "Could not load user preferences, using global setting", exc_info=True
+        )
+    return user_memory_enabled
+
+
+def _hitl_fingerprint_kwargs(hitl: Any) -> dict[str, Any]:
+    """HITL keyword args for :func:`_graph_fingerprint`."""
+    if not hitl:
+        return {"hitl_enabled": False, "hitl_mode": "", "hitl_exclude": []}
+    return {
+        "hitl_enabled": hitl.enabled,
+        "hitl_mode": hitl.mode,
+        "hitl_exclude": hitl.exclude,
+    }
+
+
+def _get_cached_graph(agent_config: Any, cache_key: str) -> Any | None:
+    """Return a fresh cached graph for *cache_key*, else ``None``."""
+    now = time.time()
+    graph_ttl = float(agent_config.get_cache_config().graph.ttl)
+    cached = _graph_cache.get(cache_key)
+    if cached is not None and (now - _graph_cache_ts.get(cache_key, 0)) < graph_ttl:
+        age = now - _graph_cache_ts[cache_key]
+        logger.warning("Graph cache HIT (age=%.1fs) — skipping rebuild", age)
+        return cached
+    return None
+
+
+def _skills_param(skill_paths: list[str], resolved_mw: Any) -> Any:
+    """Virtual skill paths when skills are enabled, else ``None``."""
+    if skill_paths and resolved_mw.skills_enabled:
+        from deep_agent.src.agent.config.resolver import to_virtual_skill_paths
+
+        return to_virtual_skill_paths(skill_paths)
+    return None
+
+
+def _add_permissions(
+    create_kwargs: dict[str, Any], create_sig: Any, agent_config: Any
+) -> None:
+    """Add filesystem ``permissions`` when ``create_deep_agent`` supports them."""
+    if "permissions" not in create_sig.parameters:
+        return
+    try:
+        from deep_agent.src.infrastructure.permissions import build_permissions
+
+        permissions = build_permissions(agent_config.get_filesystem_config())
+        if permissions:
+            create_kwargs["permissions"] = permissions
+    except (ImportError, TypeError):
+        pass
+
+
+def _add_interrupt_on(
+    create_kwargs: dict[str, Any], create_sig: Any, hitl: Any, tools: list[Any]
+) -> None:
+    """Add HITL ``interrupt_on`` when enabled and supported."""
+    if not (hitl and hitl.enabled and "interrupt_on" in create_sig.parameters):
+        return
+    try:
+        from deep_agent.src.agent.config.hitl import build_interrupt_on
+
+        interrupt_on = build_interrupt_on(hitl, tools)
+        if interrupt_on:
+            create_kwargs["interrupt_on"] = interrupt_on
+        else:
+            logger.warning(
+                "HITL is enabled but interrupt_on is empty — "
+                "no tool calls will be interrupted (all tools may be excluded)"
+            )
+    except ImportError:
+        logger.warning(
+            "HITL is enabled but hitl module not available — "
+            "upgrade deepagents to activate human-in-the-loop approval"
+        )
+
+
+def _wrap_compiled_graph(compiled: Any, guardian_active: bool) -> Any:
+    """Wrap the graph with PII and Guardian safety runnables as configured."""
+    from deep_agent.src.pii import get_scrubber
+
+    if get_scrubber() is not None:
+        from deep_agent.src.pii.runnable import PIIAwareRunnable
+
+        compiled = PIIAwareRunnable(compiled)
+        logger.info("graph_pii_enabled: wrapped with PIIAwareRunnable")
+
+    if guardian_active:
+        from deep_agent.aegra.safety import SafetyAwareRunnable
+
+        compiled = SafetyAwareRunnable(compiled, outermost=True)
+        logger.info(
+            "graph_guardian_enabled: wrapped with SafetyAwareRunnable and GuardianToolProxy"
+        )
+    return compiled
+
+
+def _attach_lifecycle(
+    compiled: Any,
+    runtime: Any,
+    *,
+    model_name: str,
+    cache_key: str,
+    user_identity: str | None,
+    refresh_token: str | None,
+    mcp_server_names: list[str],
+    orchestrator_cfg: dict[str, Any],
+) -> None:
+    """Hook lifecycle register/deregister attributes onto *compiled*."""
+    try:
+        from deep_agent.src.settings import settings as app_settings
+
+        if app_settings.LIFECYCLE_PERSISTENCE_ENABLED:
+            from deep_agent.aegra.lifecycle import build_execution_context
+
+            user_id_val = str(user_identity) if user_identity else ""
+            assistant_id_val = getattr(runtime, "assistant_id", None) or ""
+
+            _exec_ctx = build_execution_context(
+                model_name=model_name,
+                config_hash=cache_key,
+                assistant_id=assistant_id_val,
+                user_id=user_id_val,
+                refresh_token=refresh_token,
+                mcp_server_names=mcp_server_names,
+                orchestrator_config=orchestrator_cfg,
+            )
+
+            setattr(compiled, "_lifecycle_enabled", True)
+            setattr(compiled, "_lifecycle_config_hash", cache_key)
+            setattr(compiled, "_lifecycle_user_id", user_id_val)
+            setattr(compiled, "_lifecycle_assistant_id", assistant_id_val)
+            setattr(compiled, "_lifecycle_exec_ctx", _exec_ctx)
+
+            logger.debug("Lifecycle persistence enabled")
+    except ImportError:
+        pass
+
+
+def _store_graph(cache_key: str, compiled: Any) -> None:
+    """Cache *compiled* under *cache_key*, evicting the oldest entry if full."""
+    _graph_cache[cache_key] = compiled
+    _graph_cache_ts[cache_key] = time.time()
+
+    if len(_graph_cache) > _MAX_GRAPH_CACHE_SIZE:
+        oldest_key = min(_graph_cache_ts, key=_graph_cache_ts.get)  # type: ignore[arg-type]
+        _graph_cache.pop(oldest_key, None)
+        _graph_cache_ts.pop(oldest_key, None)
+
+
+async def agent(runtime: ServerRuntime) -> Any:
+    """Async graph factory — invoked per-request by Aegra.
+
+    Extracts the user's SSO token from the runtime and forwards it
+    to MCP servers so external tool calls carry the user's identity.
+
+    When ``runtime.user`` is ``None`` (schema-extraction calls), MCP
+    tools are skipped and the graph is built with built-in tools only.
+
+    Args:
+        runtime: Aegra ``ServerRuntime`` containing the authenticated
+            ``User`` with ``access_token`` / ``refresh_token`` extras.
+
+    Returns:
+        A compiled deep-agent graph (``CompiledStateGraph``).
+    """
+    await _ensure_startup()
+    _exclude_resource_read_from_eviction()
+
+    from deepagents import create_deep_agent
+
+    from deep_agent.aegra.mcp import (
+        get_mcp_tools,
+        set_mcp_auth_context,
+    )
+    from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
+    from deep_agent.src.agent.config import agent_config
+    from deep_agent.src.infrastructure.async_tasks import build_async_middleware
+    from deep_agent.src.infrastructure.backend import get_configured_backend
+    from deep_agent.src.infrastructure.providers import (
+        register_profiles_from_config,
+    )
+    from deep_agent.src.infrastructure.subagents import load_subagents
+
+    user = getattr(runtime, "user", None)
+    sso_token, refresh_token, user_identity = _user_credentials(user)
+    sso_token, refresh_token = await _refresh_user_tokens(
+        sso_token, refresh_token, user_identity
+    )
+
+    set_mcp_auth_context(sso_token, refresh_token, user_identity)
+    orchestrator_cfg = agent_config.get_orchestrator_config()
+    agent_name = orchestrator_cfg.get("name", "orchestrator")
+    orch_model_raw = orchestrator_cfg.get("model", "gemini-3.1-pro-preview")
+    system_prompt = orchestrator_cfg.get("body", "")
+    skill_paths = orchestrator_cfg.get("skill_paths", [])
+    tool_names = orchestrator_cfg.get("tools")
+    mcp_server_names = orchestrator_cfg.get("mcps", [])
+
+    # Resolve the personalization user ID to match what the BFF proxy
+    # sends as X-User-ID (preferred_username from JWT, not sub UUID).
+    # Local has no JWT — use run metadata / request context instead.
+    personalization_uid = _personalization_uid(runtime, user, sso_token)
+
+    _set_request_user_info(user, personalization_uid, user_identity)
+
+    system_prompt = await _inject_personalization_rules(
+        system_prompt, user_identity, personalization_uid
+    )
+
+    model_name, model, orch_temperature, orch_max_tokens, orch_location = (
+        _build_orchestrator_model(agent_config, orch_model_raw, agent_name, sso_token)
+    )
+
+    providers_config = agent_config.get_providers_config()
+    register_profiles_from_config(providers_config)
+
+    mcp_tools = await get_mcp_tools(
+        sso_token=sso_token,
+        server_names=mcp_server_names or None,
+        user_id=user_identity,
+    )
+    mcp_tools = wrap_mcp_tools_for_auth(mcp_tools)
+
+    tools, capability_manifest, resource_tools = _resolve_agent_tools(
+        tool_names, mcp_tools, mcp_server_names, agent_name, orchestrator_cfg
+    )
+
+    from deep_agent.src.capability.manifest import EXPLICIT as _EXPLICIT
 
     # When an explicit tools: list restricts capabilities, inject a system
     # instruction so the LLM knows not to loop through MCP resources as a
@@ -433,25 +664,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         model_name, middleware_overrides
     )
 
-    user_memory_enabled = settings.MEMORY_ENABLED
-    if settings.MEMORY_ENABLED and personalization_uid:
-        try:
-            from deep_agent.src.personalization.repository import (
-                PersonalizationRepository,
-            )
-            from deep_agent.src.settings import settings as app_settings
-
-            pref_repo = PersonalizationRepository(app_settings.database_uri)
-            user_prefs = await pref_repo.get_preferences(personalization_uid)
-            user_memory_enabled = user_prefs.memory_enabled
-            if not user_memory_enabled:
-                logger.info(
-                    "Memory disabled by user preference for %s", personalization_uid
-                )
-        except Exception:
-            logger.debug(
-                "Could not load user preferences, using global setting", exc_info=True
-            )
+    user_memory_enabled = await _user_memory_enabled(personalization_uid)
 
     if user_memory_enabled:
         system_prompt = _append_memory_instructions(system_prompt)
@@ -462,9 +675,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         model_name,
         system_prompt,
         [t.name for t in tools],
-        hitl_enabled=hitl.enabled if hitl else False,
-        hitl_mode=hitl.mode if hitl else "",
-        hitl_exclude=hitl.exclude if hitl else [],
+        **_hitl_fingerprint_kwargs(hitl),
         temperature=float(orch_temperature),
         max_tokens=int(orch_max_tokens) if orch_max_tokens else None,
         mcp_names=mcp_server_names or None,
@@ -472,12 +683,8 @@ async def agent(runtime: ServerRuntime) -> Any:
         location=orch_location,
         compaction_threshold=resolved_mw.compaction_threshold,
     )
-    now = time.time()
-    graph_ttl = float(agent_config.get_cache_config().graph.ttl)
-    cached = _graph_cache.get(cache_key)
-    if cached is not None and (now - _graph_cache_ts.get(cache_key, 0)) < graph_ttl:
-        age = now - _graph_cache_ts[cache_key]
-        logger.warning("Graph cache HIT (age=%.1fs) — skipping rebuild", age)
+    cached = _get_cached_graph(agent_config, cache_key)
+    if cached is not None:
         return cached
 
     logger.warning("Graph cache MISS — full rebuild")
@@ -494,12 +701,7 @@ async def agent(runtime: ServerRuntime) -> Any:
     )
     memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
 
-    if skill_paths and resolved_mw.skills_enabled:
-        from deep_agent.src.agent.config.resolver import to_virtual_skill_paths
-
-        skills_param = to_virtual_skill_paths(skill_paths)
-    else:
-        skills_param = None
+    skills_param = _skills_param(skill_paths, resolved_mw)
 
     async_mw = build_async_middleware(subagents, providers_config.async_tasks)
     if async_mw is not None:
@@ -537,91 +739,26 @@ async def agent(runtime: ServerRuntime) -> Any:
     import inspect
 
     create_sig = inspect.signature(create_deep_agent)
-    if "permissions" in create_sig.parameters:
-        try:
-            from deep_agent.src.infrastructure.permissions import build_permissions
-
-            permissions = build_permissions(agent_config.get_filesystem_config())
-            if permissions:
-                create_kwargs["permissions"] = permissions
-        except (ImportError, TypeError):
-            pass
-
-    if hitl and hitl.enabled and "interrupt_on" in create_sig.parameters:
-        try:
-            from deep_agent.src.agent.config.hitl import build_interrupt_on
-
-            interrupt_on = build_interrupt_on(hitl, tools)
-            if interrupt_on:
-                create_kwargs["interrupt_on"] = interrupt_on
-            else:
-                logger.warning(
-                    "HITL is enabled but interrupt_on is empty — "
-                    "no tool calls will be interrupted (all tools may be excluded)"
-                )
-        except ImportError:
-            logger.warning(
-                "HITL is enabled but hitl module not available — "
-                "upgrade deepagents to activate human-in-the-loop approval"
-            )
+    _add_permissions(create_kwargs, create_sig, agent_config)
+    _add_interrupt_on(create_kwargs, create_sig, hitl, tools)
 
     _inner_graph = create_deep_agent(**create_kwargs)
 
-    compiled = _inner_graph
-
-    from deep_agent.src.pii import get_scrubber
-
-    if get_scrubber() is not None:
-        from deep_agent.src.pii.runnable import PIIAwareRunnable
-
-        compiled = PIIAwareRunnable(compiled)
-        logger.info("graph_pii_enabled: wrapped with PIIAwareRunnable")
-
-    if guardian_active:
-        from deep_agent.aegra.safety import SafetyAwareRunnable
-
-        compiled = SafetyAwareRunnable(compiled, outermost=True)
-        logger.info(
-            "graph_guardian_enabled: wrapped with SafetyAwareRunnable and GuardianToolProxy"
-        )
+    compiled = _wrap_compiled_graph(_inner_graph, guardian_active)
 
     # ── Lifecycle persistence: hook register/deregister around invocation ──
-    try:
-        from deep_agent.src.settings import settings as app_settings
+    _attach_lifecycle(
+        compiled,
+        runtime,
+        model_name=model_name,
+        cache_key=cache_key,
+        user_identity=user_identity,
+        refresh_token=refresh_token,
+        mcp_server_names=mcp_server_names,
+        orchestrator_cfg=orchestrator_cfg,
+    )
 
-        if app_settings.LIFECYCLE_PERSISTENCE_ENABLED:
-            from deep_agent.aegra.lifecycle import build_execution_context
-
-            user_id_val = str(user_identity) if user_identity else ""
-            assistant_id_val = getattr(runtime, "assistant_id", None) or ""
-
-            _exec_ctx = build_execution_context(
-                model_name=model_name,
-                config_hash=cache_key,
-                assistant_id=assistant_id_val,
-                user_id=user_id_val,
-                refresh_token=refresh_token,
-                mcp_server_names=mcp_server_names,
-                orchestrator_config=orchestrator_cfg,
-            )
-
-            setattr(compiled, "_lifecycle_enabled", True)
-            setattr(compiled, "_lifecycle_config_hash", cache_key)
-            setattr(compiled, "_lifecycle_user_id", user_id_val)
-            setattr(compiled, "_lifecycle_assistant_id", assistant_id_val)
-            setattr(compiled, "_lifecycle_exec_ctx", _exec_ctx)
-
-            logger.debug("Lifecycle persistence enabled")
-    except ImportError:
-        pass
-
-    _graph_cache[cache_key] = compiled
-    _graph_cache_ts[cache_key] = time.time()
-
-    if len(_graph_cache) > _MAX_GRAPH_CACHE_SIZE:
-        oldest_key = min(_graph_cache_ts, key=_graph_cache_ts.get)  # type: ignore[arg-type]
-        _graph_cache.pop(oldest_key, None)
-        _graph_cache_ts.pop(oldest_key, None)
+    _store_graph(cache_key, compiled)
 
     tool_count = len(tools)
     sub_count = len(subagents) if subagents else 0

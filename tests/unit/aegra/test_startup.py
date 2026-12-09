@@ -13,15 +13,11 @@ class TestRunStartup:
 
     async def test_runs_all_steps(self):
         with (
-            patch.object(
-                startup, "_validate_config", new_callable=AsyncMock, return_value="ok"
-            ),
+            patch.object(startup, "_validate_config", return_value="ok"),
             patch.object(
                 startup, "_ensure_database", new_callable=AsyncMock, return_value="ok"
             ),
-            patch.object(
-                startup, "_warm_caches", new_callable=AsyncMock, return_value="ok"
-            ),
+            patch.object(startup, "_warm_caches", return_value="ok"),
             patch.object(startup, "_setup_telemetry", return_value="ok"),
         ):
             result = await startup.run_startup()
@@ -38,9 +34,7 @@ class TestRunStartup:
 
     async def test_not_ready_when_database_fails(self):
         with (
-            patch.object(
-                startup, "_validate_config", new_callable=AsyncMock, return_value="ok"
-            ),
+            patch.object(startup, "_validate_config", return_value="ok"),
             patch.object(
                 startup,
                 "_init_aegra_db",
@@ -64,7 +58,7 @@ class TestValidateConfig:
         with patch(
             "deep_agent.src.settings.validate_config",
         ):
-            result = await startup._validate_config()
+            result = startup._validate_config()
         assert result == "ok"
 
     async def test_warning(self):
@@ -73,7 +67,7 @@ class TestValidateConfig:
             side_effect=ValueError("bad port"),
         ):
             with pytest.raises(ValueError, match="bad port"):
-                await startup._validate_config()
+                startup._validate_config()
 
 
 class TestEnsureDatabase:
@@ -173,7 +167,7 @@ class TestWarmCaches:
         mock_cache_settings = MagicMock()
         mock_cache_settings.CACHE_ENABLED = False
         with patch("deep_agent.src.cache.config.cache_settings", mock_cache_settings):
-            result = await startup._warm_caches()
+            result = startup._warm_caches()
         assert "skipped" in result
 
     async def test_enabled(self):
@@ -181,12 +175,9 @@ class TestWarmCaches:
         mock_cache_settings.CACHE_ENABLED = True
         with (
             patch("deep_agent.src.cache.config.cache_settings", mock_cache_settings),
-            patch(
-                "deep_agent.src.cache.warming.warm_caches",
-                new_callable=AsyncMock,
-            ),
+            patch("deep_agent.src.cache.warming.warm_caches"),
         ):
-            result = await startup._warm_caches()
+            result = startup._warm_caches()
         assert result == "ok"
 
 
@@ -300,15 +291,11 @@ class TestWarmupGraphImports:
         """Verify graph_warmup is included in run_startup results."""
         startup._startup_complete = False
         with (
-            patch.object(
-                startup, "_validate_config", new_callable=AsyncMock, return_value="ok"
-            ),
+            patch.object(startup, "_validate_config", return_value="ok"),
             patch.object(
                 startup, "_ensure_database", new_callable=AsyncMock, return_value="ok"
             ),
-            patch.object(
-                startup, "_warm_caches", new_callable=AsyncMock, return_value="ok"
-            ),
+            patch.object(startup, "_warm_caches", return_value="ok"),
             patch.object(startup, "_setup_telemetry", return_value="ok"),
             patch.object(
                 startup, "_warmup_graph_imports", return_value="warmup-sentinel"

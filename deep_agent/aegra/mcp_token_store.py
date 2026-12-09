@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from deep_agent.aegra.mcp_crypto import decrypt_secret, encrypt_secret
 from deep_agent.aegra.redis import cache_delete, cache_get, cache_set_persistent
-from deep_agent.utils.pylogger import get_python_logger
+from deep_agent.utils.pylogger import get_python_logger, log_safe
 
 logger = get_python_logger()
 
@@ -210,8 +210,8 @@ class McpTokenStore:
                 logger.warning(
                     "MCP OAuth client secret decryption failed (key rotation?) for "
                     "agent '%s' MCP '%s'; treating as unregistered",
-                    agent_name,
-                    mcp_name,
+                    log_safe(agent_name),
+                    log_safe(mcp_name),
                 )
                 return None
             return McpOAuthClient(

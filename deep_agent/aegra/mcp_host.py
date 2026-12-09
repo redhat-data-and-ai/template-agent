@@ -29,7 +29,7 @@ from deep_agent.aegra.mcp_apps import (
     get_tool_visibility,
     is_app_callable,
 )
-from deep_agent.utils.pylogger import get_python_logger
+from deep_agent.utils.pylogger import get_python_logger, log_safe
 
 logger = get_python_logger()
 
@@ -117,10 +117,14 @@ async def _resolve_bearer(
         )
         raise _authorization_required(mcp_name) from None
 
-    if not auth_required:
-        return bearer
+    if auth_required and not bearer:
+        _raise_missing_bearer(mcp_name, auth_mode)
+    return bearer
 
-    if auth_mode in ("oauth", "dcr") and not bearer:
+
+def _raise_missing_bearer(mcp_name: str, auth_mode: str) -> None:
+    """Raise the HTTP error for a required MCP credential that is missing."""
+    if auth_mode in ("oauth", "dcr"):
         logger.info(
             "[%s] no %s bearer token in host proxy — authorization required",
             mcp_name,
@@ -128,7 +132,7 @@ async def _resolve_bearer(
         )
         raise _authorization_required(mcp_name)
 
-    if auth_mode == "sso" and not bearer:
+    if auth_mode == "sso":
         logger.info(
             "[%s] missing SSO bearer token in host proxy",
             mcp_name,
@@ -138,7 +142,7 @@ async def _resolve_bearer(
             detail="Missing Authorization bearer token for SSO MCP access",
         )
 
-    if auth_mode in ("api_key", "bearer", "basic") and not bearer:
+    if auth_mode in ("api_key", "bearer", "basic"):
         logger.info(
             "[%s] %s credential not configured on agent — host proxy blocked",
             mcp_name,
@@ -151,8 +155,6 @@ async def _resolve_bearer(
                 "on the agent"
             ),
         )
-
-    return bearer
 
 
 @asynccontextmanager
@@ -190,7 +192,7 @@ async def _open_mcp_session(
         if mapped is not None:
             logger.warning(
                 "[%s] host proxy MCP session returned %d",
-                mcp_name,
+                log_safe(mcp_name),
                 mapped.status_code,
             )
             raise mapped from None

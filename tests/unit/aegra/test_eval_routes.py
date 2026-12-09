@@ -1874,10 +1874,28 @@ class TestExtractSub:
         mock_request = MagicMock()
         mock_request.headers = {"authorization": "Bearer some-jwt"}
         with patch(
-            "deep_agent.aegra.auth._decode_sub_unverified", return_value="user-abc"
-        ):
+            "deep_agent.aegra.auth._decode_token", return_value={"sub": "user-abc"}
+        ) as decode:
             result = er._extract_sub(mock_request)
         assert result == "user-abc"
+        decode.assert_called_once_with("some-jwt", verify_exp=False)
+
+    def test_returns_none_when_signature_invalid(self):
+        mock_request = MagicMock()
+        mock_request.headers = {"authorization": "Bearer forged"}
+        with patch(
+            "deep_agent.aegra.auth._decode_token", side_effect=ValueError("bad sig")
+        ):
+            assert er._extract_sub(mock_request) is None
+
+    def test_auth_disabled_returns_dev_user(self):
+        mock_request = MagicMock()
+        mock_request.headers = {"authorization": "Bearer anything"}
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.auth.DEV_USER_ID", "dev-user"),
+        ):
+            assert er._extract_sub(mock_request) == "dev-user"
 
     def test_returns_none_when_no_auth_header(self):
         mock_request = MagicMock()
@@ -2806,27 +2824,22 @@ class TestRequireEvalFilesProductionNoDataset:
 
 
 class TestExtractUsername:
-    def test_returns_preferred_username(self):
-        import base64
-
-        payload = base64.urlsafe_b64encode(
-            b'{"preferred_username":"alice@corp.com","sub":"uuid-123"}'
-        ).rstrip(b"=")
-        header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=")
-        token = f"{header.decode()}.{payload.decode()}."
+    @staticmethod
+    def _request(token: str = "tok") -> MagicMock:
         request = MagicMock()
         request.headers = {"authorization": f"Bearer {token}"}
-        assert er._extract_username(request) == "alice@corp.com"
+        return request
+
+    def test_returns_preferred_username(self):
+        claims = {"preferred_username": "alice@corp.com", "sub": "uuid-123"}
+        with patch("deep_agent.aegra.auth._decode_token", return_value=claims):
+            assert er._extract_username(self._request()) == "alice@corp.com"
 
     def test_falls_back_to_sub(self):
-        import base64
-
-        payload = base64.urlsafe_b64encode(b'{"sub":"uuid-456"}').rstrip(b"=")
-        header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=")
-        token = f"{header.decode()}.{payload.decode()}."
-        request = MagicMock()
-        request.headers = {"authorization": f"Bearer {token}"}
-        assert er._extract_username(request) == "uuid-456"
+        with patch(
+            "deep_agent.aegra.auth._decode_token", return_value={"sub": "uuid-456"}
+        ):
+            assert er._extract_username(self._request()) == "uuid-456"
 
     def test_returns_none_without_bearer(self):
         request = MagicMock()
@@ -2834,9 +2847,26 @@ class TestExtractUsername:
         assert er._extract_username(request) is None
 
     def test_returns_none_on_invalid_token(self):
-        request = MagicMock()
-        request.headers = {"authorization": "Bearer not-a-jwt"}
-        assert er._extract_username(request) is None
+        with patch(
+            "deep_agent.aegra.auth._decode_token", side_effect=ValueError("bad")
+        ):
+            assert er._extract_username(self._request("not-a-jwt")) is None
+
+    def test_unsigned_token_is_rejected(self):
+        """An alg=none token must not set the username (the old decode allowed it)."""
+        import jwt as pyjwt
+
+        token = pyjwt.encode({"preferred_username": "mallory"}, None, algorithm="none")
+        with patch("deep_agent.aegra.auth._get_jwks_client") as jwks:
+            jwks.return_value.get_signing_key_from_jwt.return_value.key = "k"
+            assert er._extract_username(self._request(token)) is None
+
+    def test_auth_disabled_returns_dev_username(self):
+        with (
+            patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
+            patch("deep_agent.aegra.auth.DEV_USERNAME", "John Doe"),
+        ):
+            assert er._extract_username(self._request()) == "John Doe"
 
 
 # ── export_results endpoint ──────────────────────────────────────────────────

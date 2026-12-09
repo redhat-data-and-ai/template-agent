@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,8 @@ from deep_agent.src.memory.instructions import memory_file_text
 from deep_agent.src.personalization.repository import PersonalizationRepository
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
+
+_BULLET_PREFIX_RE = re.compile(r"^[-*•]\s*")
 
 logger = get_python_logger()
 
@@ -231,7 +235,6 @@ def _parse_store_items_to_memories(items: list) -> list[MemoryItemOut]:
     own ``MemoryItemOut`` with a stable id of ``<store_key>:<line_index>``.
     """
     import hashlib
-    import re
 
     results: list[MemoryItemOut] = []
     for item in items:
@@ -245,7 +248,7 @@ def _parse_store_items_to_memories(items: list) -> list[MemoryItemOut]:
         facts = re.split(r"\n+", raw_text)
 
         for idx, fact in enumerate(facts):
-            cleaned = re.sub(r"^[-*•]\s*", "", fact).strip()
+            cleaned = _BULLET_PREFIX_RE.sub("", fact).strip()
             if not cleaned:
                 continue
             stable_id = hashlib.sha256(f"{key}:{idx}:{cleaned}".encode()).hexdigest()[
@@ -355,6 +358,90 @@ async def list_memories_clustered(request: Request) -> list[MemoryClusterOut]:
     return result
 
 
+def _cleaned_facts(raw_text: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(line_index, fact)`` for each non-empty, de-bulleted memory line."""
+    for idx, fact in enumerate(re.split(r"\n+", raw_text)):
+        cleaned = _BULLET_PREFIX_RE.sub("", fact).strip()
+        if cleaned:
+            yield idx, cleaned
+
+
+async def _save_remaining_facts(
+    store: Any,
+    namespace: Any,
+    key: str,
+    value: dict,
+    remaining: list[str],
+    *,
+    guard_namespace: bool = False,
+) -> None:
+    """Rewrite a memory file with the remaining facts, or delete it if none remain.
+
+    With ``guard_namespace`` the store is left untouched when namespace is None.
+    """
+    if remaining:
+        now = datetime.now(tz=timezone.utc).isoformat()
+        new_value = {
+            "content": remaining,
+            "created_at": value.get("created_at", now),
+            "modified_at": now,
+        }
+        if not guard_namespace or namespace is not None:
+            await store.aput(namespace, key, new_value)
+    elif not guard_namespace or namespace is not None:
+        await store.adelete(namespace, key)
+
+
+def _collect_facts(items: list) -> list[tuple[str, str, int]]:
+    """Return ``(store_key, fact, line_index)`` for every fact in the items."""
+    all_facts: list[tuple[str, str, int]] = []
+    for item in items:
+        key: str = item.key
+        value: dict = item.value
+        raw_text = memory_file_text(value)
+        for idx, cleaned in _cleaned_facts(raw_text):
+            all_facts.append((key, cleaned, idx))
+    return all_facts
+
+
+def _duplicate_facts(
+    all_facts: list[tuple[str, str, int]],
+    contents: list[str],
+    clusters: list,
+) -> set[str]:
+    """Return the facts to drop: all but the longest of each duplicate group."""
+    facts_to_remove: set[str] = set()
+    for group in clusters:
+        longest_idx = max(group, key=lambda i: len(contents[i]))
+        for idx in group:
+            if idx != longest_idx:
+                facts_to_remove.add(all_facts[idx][1])
+    return facts_to_remove
+
+
+async def _remove_facts_from_item(
+    store: Any, namespace: Any, item: Any, facts_to_remove: set[str]
+) -> int:
+    """Drop the given facts from one memory file; return how many were removed."""
+    key = item.key
+    value = item.value
+    raw_text = memory_file_text(value)
+
+    removed = 0
+    original_facts = []
+    remaining_facts = []
+    for _idx, cleaned in _cleaned_facts(raw_text):
+        original_facts.append(cleaned)
+        if cleaned in facts_to_remove:
+            removed += 1
+        else:
+            remaining_facts.append(cleaned)
+
+    if len(remaining_facts) < len(original_facts):
+        await _save_remaining_facts(store, namespace, key, value, remaining_facts)
+    return removed
+
+
 @router.post(
     "/memories/deduplicate",
     response_model=DeduplicateResultOut,
@@ -366,7 +453,6 @@ async def deduplicate_memories(request: Request) -> DeduplicateResultOut:
     (most informative) fact from each group. Modifies the store in-place.
     """
     _require_memory()
-    import re
 
     from deep_agent.src.memory.clustering import near_duplicate_groups
 
@@ -376,15 +462,7 @@ async def deduplicate_memories(request: Request) -> DeduplicateResultOut:
     item, namespace = await _load_user_memory(store, user_id)
     items = [item] if item is not None else []
 
-    all_facts: list[tuple[str, str, int]] = []
-    for item in items:
-        key: str = item.key
-        value: dict = item.value
-        raw_text = memory_file_text(value)
-        for idx, fact in enumerate(re.split(r"\n+", raw_text)):
-            cleaned = re.sub(r"^[-*•]\s*", "", fact).strip()
-            if cleaned:
-                all_facts.append((key, cleaned, idx))
+    all_facts = _collect_facts(items)
 
     if len(all_facts) < 2:
         return DeduplicateResultOut(removed=0, remaining=len(all_facts))
@@ -392,45 +470,16 @@ async def deduplicate_memories(request: Request) -> DeduplicateResultOut:
     contents = [f[1] for f in all_facts]
     clusters = near_duplicate_groups(contents)
 
-    facts_to_remove: set[str] = set()
-    for group in clusters:
-        longest_idx = max(group, key=lambda i: len(contents[i]))
-        for idx in group:
-            if idx != longest_idx:
-                facts_to_remove.add(all_facts[idx][1])
+    facts_to_remove = _duplicate_facts(all_facts, contents, clusters)
 
     if not facts_to_remove:
         return DeduplicateResultOut(removed=0, remaining=len(all_facts))
 
     removed = 0
     for item in items:
-        key = item.key
-        value = item.value
-        raw_text = memory_file_text(value)
-
-        original_facts = []
-        remaining_facts = []
-        for fact in re.split(r"\n+", raw_text):
-            cleaned = re.sub(r"^[-*•]\s*", "", fact).strip()
-            if not cleaned:
-                continue
-            original_facts.append(cleaned)
-            if cleaned in facts_to_remove:
-                removed += 1
-            else:
-                remaining_facts.append(cleaned)
-
-        if len(remaining_facts) < len(original_facts):
-            if remaining_facts:
-                now = datetime.now(tz=timezone.utc).isoformat()
-                new_value = {
-                    "content": remaining_facts,
-                    "created_at": value.get("created_at", now),
-                    "modified_at": now,
-                }
-                await store.aput(namespace, key, new_value)
-            else:
-                await store.adelete(namespace, key)
+        removed += await _remove_facts_from_item(
+            store, namespace, item, facts_to_remove
+        )
 
     remaining = len(all_facts) - removed
     logger.info(
@@ -457,6 +506,21 @@ async def delete_all_memories(request: Request) -> None:
     logger.info("All memories deleted for user %s", user_id)
 
 
+def _drop_fact_by_id(key: str, raw_text: str, memory_id: str) -> tuple[list[str], bool]:
+    """Return ``(remaining_facts, found)`` after removing the fact with this id."""
+    import hashlib
+
+    found = False
+    remaining: list[str] = []
+    for idx, cleaned in _cleaned_facts(raw_text):
+        fact_id = hashlib.sha256(f"{key}:{idx}:{cleaned}".encode()).hexdigest()[:12]
+        if fact_id == memory_id:
+            found = True
+        else:
+            remaining.append(cleaned)
+    return remaining, found
+
+
 @router.delete("/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_memory(request: Request, memory_id: str) -> None:
     """Delete a single memory fact by its id.
@@ -465,8 +529,6 @@ async def delete_memory(request: Request, memory_id: str) -> None:
     the file itself is deleted.
     """
     _require_memory()
-    import hashlib
-    import re
 
     user_id = await memory_user_id(request)
 
@@ -479,31 +541,13 @@ async def delete_memory(request: Request, memory_id: str) -> None:
         key: str = item.key
         value: dict = item.value
         raw_text = memory_file_text(value)
-        facts = re.split(r"\n+", raw_text)
 
-        remaining: list[str] = []
-        for idx, fact in enumerate(facts):
-            cleaned = re.sub(r"^[-*•]\s*", "", fact).strip()
-            if not cleaned:
-                continue
-            fact_id = hashlib.sha256(f"{key}:{idx}:{cleaned}".encode()).hexdigest()[:12]
-            if fact_id == memory_id:
-                found = True
-            else:
-                remaining.append(cleaned)
+        remaining, found = _drop_fact_by_id(key, raw_text, memory_id)
 
         if found:
-            if remaining:
-                now = datetime.now(tz=timezone.utc).isoformat()
-                new_value = {
-                    "content": remaining,
-                    "created_at": value.get("created_at", now),
-                    "modified_at": now,
-                }
-                if namespace is not None:
-                    await store.aput(namespace, key, new_value)
-            elif namespace is not None:
-                await store.adelete(namespace, key)
+            await _save_remaining_facts(
+                store, namespace, key, value, remaining, guard_namespace=True
+            )
             break
 
     if not found:

@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -293,7 +294,9 @@ def _ensure_venv(root_dir: Path, pyproject: Path) -> Path:
         try:
             base_cache = Path.home() / ".cache"
         except (RuntimeError, KeyError):
-            base_cache = Path("/tmp/.cache")  # noqa: S108 — OpenShift arbitrary UID fallback
+            base_cache = (
+                Path(tempfile.gettempdir()) / ".cache"
+            )  # OpenShift arbitrary UID fallback
     cache_dir = base_cache / "template-agent" / "venvs"
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)  # User-only permissions
 
@@ -577,10 +580,12 @@ def _safe_namespace_user(ctx: Any) -> tuple[str, ...]:
     else:
         assistant = _get_assistant_id_from_config(ctx)
 
+    # Variable length by design: no user component when no identity is known.
+    parts = [assistant]
     user_part = meta_user or jwt_username or identity
     if user_part:
-        return (assistant, user_part)
-    return (assistant,)
+        parts.append(user_part)
+    return tuple(parts)
 
 
 def _safe_namespace_assistant(ctx: Any) -> tuple[str, ...]:
@@ -681,14 +686,8 @@ def _resolve_route_root(dir_name: str, fallback_name: str) -> Path:
     return relative
 
 
-def _build_composite_backend(fs_config: Any) -> Any:
-    """Build a CompositeBackend instance with configured routes."""
-    from deepagents.backends.composite import CompositeBackend
-    from deepagents.backends.state import StateBackend
-
-    state_backend = StateBackend()
-    routes: dict[str, Any] = {}
-
+def _add_readonly_routes(fs_config: Any, routes: dict[str, Any]) -> None:
+    """Add a jailed read-only filesystem backend for each filesystem_readonly route."""
     roots = getattr(fs_config.backend, "roots", None) or {}
     for path_prefix, backend_name in fs_config.backend.routes.items():
         if backend_name == "filesystem_readonly":
@@ -697,49 +696,74 @@ def _build_composite_backend(fs_config: Any) -> Any:
                 _resolve_route_root(dir_name, path_prefix.strip("/"))
             )
 
-    if any(v == "local_shell" for v in fs_config.backend.routes.values()):
-        logger.warning(
-            "local_shell in composite routes — not recommended for production"
-        )
-        local_shell_backend = get_backend(
-            timeout=fs_config.backend.local_shell.timeout,
-            max_output_bytes=fs_config.backend.local_shell.max_output_bytes,
-        )
-        for path_prefix, backend_name in fs_config.backend.routes.items():
-            if backend_name == "local_shell":
-                routes[path_prefix] = local_shell_backend
 
+def _add_local_shell_routes(fs_config: Any, routes: dict[str, Any]) -> None:
+    """Add one shared LocalShellBackend for every local_shell route (warns if any)."""
+    if not any(v == "local_shell" for v in fs_config.backend.routes.values()):
+        return
+    logger.warning("local_shell in composite routes — not recommended for production")
+    local_shell_backend = get_backend(
+        timeout=fs_config.backend.local_shell.timeout,
+        max_output_bytes=fs_config.backend.local_shell.max_output_bytes,
+    )
+    for path_prefix, backend_name in fs_config.backend.routes.items():
+        if backend_name == "local_shell":
+            routes[path_prefix] = local_shell_backend
+
+
+def _add_store_routes(
+    fs_config: Any, routes: dict[str, Any], state_backend: Any
+) -> None:
+    """Add StoreBackend routes, falling back to state_backend if unavailable."""
     store_route_prefixes = [
         p for p, v in fs_config.backend.routes.items() if v == "store"
     ]
-    if store_route_prefixes:
-        try:
-            from deepagents.backends.store import StoreBackend
+    if not store_route_prefixes:
+        return
+    try:
+        from deepagents.backends.store import StoreBackend
 
-            scope = getattr(fs_config.backend, "store", None)
-            store_scope = scope.scope if scope else "user"
-            ns = _STORE_NAMESPACE_FACTORIES.get(store_scope, _safe_namespace_user)
-            store_backend = StoreBackend(namespace=ns)
-            for prefix in store_route_prefixes:
-                if prefix.rstrip("/").endswith("memories"):
-                    routes[prefix] = DeduplicatingStoreBackend(
-                        store_backend, memory_prefix=prefix
-                    )
-                else:
-                    routes[prefix] = store_backend
-        except ImportError:
-            logger.warning(
-                "StoreBackend not available — store routes will use StateBackend"
-            )
-            for prefix in store_route_prefixes:
-                routes[prefix] = state_backend
+        scope = getattr(fs_config.backend, "store", None)
+        store_scope = scope.scope if scope else "user"
+        ns = _STORE_NAMESPACE_FACTORIES.get(store_scope, _safe_namespace_user)
+        store_backend = StoreBackend(namespace=ns)
+        for prefix in store_route_prefixes:
+            if prefix.rstrip("/").endswith("memories"):
+                routes[prefix] = DeduplicatingStoreBackend(
+                    store_backend, memory_prefix=prefix
+                )
+            else:
+                routes[prefix] = store_backend
+    except ImportError:
+        logger.warning(
+            "StoreBackend not available — store routes will use StateBackend"
+        )
+        for prefix in store_route_prefixes:
+            routes[prefix] = state_backend
 
+
+def _warn_unknown_routes(fs_config: Any) -> None:
+    """Log a warning for every route naming an unknown backend type."""
     known_types = {"filesystem_readonly", "local_shell", "store", "state"}
     for path_prefix, backend_name in fs_config.backend.routes.items():
         if backend_name not in known_types:
             logger.warning(
                 "Unknown backend '%s' in route for '%s'", backend_name, path_prefix
             )
+
+
+def _build_composite_backend(fs_config: Any) -> Any:
+    """Build a CompositeBackend instance with configured routes."""
+    from deepagents.backends.composite import CompositeBackend
+    from deepagents.backends.state import StateBackend
+
+    state_backend = StateBackend()
+    routes: dict[str, Any] = {}
+
+    _add_readonly_routes(fs_config, routes)
+    _add_local_shell_routes(fs_config, routes)
+    _add_store_routes(fs_config, routes, state_backend)
+    _warn_unknown_routes(fs_config)
 
     logger.info(
         "Built CompositeBackend: %d route(s), default=StateBackend",
