@@ -170,8 +170,9 @@ class TestKvOperations:
     )
     def test_unsafe_names_rejected_before_any_call(self, user, sa, error):
         fake = FakeVault()
+        store = _store(fake)
         with pytest.raises(error):
-            _store(fake).read(user, sa)
+            store.read(user, sa)
         assert fake.requests == []
 
 
@@ -184,8 +185,10 @@ class TestAuth:
         assert sent["X-Vault-Namespace"] == "team-ns"
 
     def test_wrong_token_is_503(self):
+        vault = FakeVault()
+        store = _store(vault, token="wrong")
         with pytest.raises(VaultAccessDenied):
-            _store(FakeVault(), token="wrong").read("alice", "x")
+            store.read("alice", "x")
 
     def test_kubernetes_login(self, tmp_path):
         jwt = tmp_path / "token"
@@ -216,6 +219,8 @@ class TestAuth:
         assert fake.logins == 2
 
     def test_kubernetes_login_failure_is_503(self, tmp_path):
+        vault = FakeVault()
+        store = _store(vault, token="", k8s_role="sales-agent")
         with (
             patch(
                 "deep_agent.temporal.identity.hashicorp_vault.VAULT_K8S_JWT_PATH",
@@ -223,7 +228,7 @@ class TestAuth:
             ),
             pytest.raises(VaultAccessDenied),
         ):
-            _store(FakeVault(), token="", k8s_role="sales-agent").read("alice", "x")
+            store.read("alice", "x")
 
     def test_approle_login_and_token_reuse(self):
         fake = FakeVault()
@@ -291,10 +296,10 @@ class TestAuth:
         assert seen[0].headers["X-Vault-Namespace"] == "team-ns"
 
     def test_approle_bad_secret_is_503(self):
+        vault = FakeVault()
+        store = _store(vault, approle_role_id="role-1", token="wrong")
         with pytest.raises(VaultAccessDenied):
-            _store(FakeVault(), approle_role_id="role-1", token="wrong").read(
-                "alice", "x"
-            )
+            store.read("alice", "x")
 
     def test_unreachable_vault_is_503(self):
         def boom(_request):
@@ -316,8 +321,9 @@ class TestAuth:
             base_url="https://v",
             transport=httpx.MockTransport(lambda _r: httpx.Response(500)),
         )
+        record = ServiceAccountRecord("team-bot", "x")
         with pytest.raises(VaultAccessDenied):
-            store.write("alice", ServiceAccountRecord("team-bot", "x"))
+            store.write("alice", record)
 
     @pytest.mark.parametrize(
         "config",
@@ -460,8 +466,9 @@ class TestSoftDeleted:
             return real_request(method, path, allow=allow, **kwargs)
 
         store._request = bad_metadata
+        record = ServiceAccountRecord("team-bot", "new")
         with pytest.raises(StoredRecordInvalid):
-            store.create("alice", ServiceAccountRecord("team-bot", "new"))
+            store.create("alice", record)
 
 
 class TestBadRequest:
@@ -473,8 +480,9 @@ class TestBadRequest:
                 lambda _r: httpx.Response(400, json={"errors": ["invalid data"]})
             ),
         )
+        record = ServiceAccountRecord("team-bot", "x")
         with pytest.raises(VaultAccessDenied):
-            store.create("alice", ServiceAccountRecord("team-bot", "x"))
+            store.create("alice", record)
 
 
 class TestMissingMount:
@@ -486,12 +494,16 @@ class TestMissingMount:
         return _store(fake)
 
     def test_write_is_503(self):
+        store = self._store()
+        record = ServiceAccountRecord("team-bot", "x")
         with pytest.raises(VaultAccessDenied):
-            self._store().write("alice", ServiceAccountRecord("team-bot", "x"))
+            store.write("alice", record)
 
     def test_create_is_503_not_success(self):
+        store = self._store()
+        record = ServiceAccountRecord("team-bot", "x")
         with pytest.raises(VaultAccessDenied):
-            self._store().create("alice", ServiceAccountRecord("team-bot", "x"))
+            store.create("alice", record)
 
     def test_reads_treat_404_as_absent(self):
         store = self._store()
@@ -542,8 +554,9 @@ class TestReplace:
                 lambda _r: httpx.Response(200, json={"data": {}})
             ),
         )
+        record = ServiceAccountRecord("team-bot", "y")
         with pytest.raises(StoredRecordInvalid):
-            store.replace("alice", ServiceAccountRecord("team-bot", "y"))
+            store.replace("alice", record)
 
 
 class TestOutOfBandKeys:

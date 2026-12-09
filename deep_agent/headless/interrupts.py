@@ -73,7 +73,7 @@ def parse_value(value: Any) -> Any:
     if isinstance(value, str):
         try:
             return json.loads(value)
-        except (json.JSONDecodeError, ValueError):
+        except ValueError:
             return value
     return value
 
@@ -142,6 +142,24 @@ def _stop(reason: StopReason, detail: str, tools: tuple[str, ...] = ()) -> Decis
     return Decision(approve=False, stop_reason=reason, detail=detail, tools=tools)
 
 
+def _unsupported_interrupt(kind: InterruptKind, value: Any) -> Decision | None:
+    if kind is InterruptKind.MCP_AUTH:
+        name = value.get("mcp_name", "") if isinstance(value, dict) else ""
+        return _stop(
+            StopReason.MCP_AUTH_REQUIRED,
+            f"MCP server '{name}' needs a browser login; connect it in the UI first",
+        )
+    if kind is InterruptKind.USER_QUESTION:
+        return _stop(StopReason.USER_QUESTION, "agent asked a question")
+    if kind is InterruptKind.UNKNOWN:
+        label = value.get("type", "") if isinstance(value, dict) else ""
+        return _stop(
+            StopReason.UNKNOWN_INTERRUPT,
+            f"unrecognised interrupt type {label or type(value).__name__!r}",
+        )
+    return None
+
+
 def decide(interrupts: list[dict[str, Any]], policy: ApprovePolicy) -> Decision:
     """Decide whether every pending interrupt can be auto-approved.
 
@@ -154,20 +172,9 @@ def decide(interrupts: list[dict[str, Any]], policy: ApprovePolicy) -> Decision:
     for interrupt in interrupts:
         kind = classify(interrupt)
         value = parse_value(interrupt.get("value"))
-        if kind is InterruptKind.MCP_AUTH:
-            name = value.get("mcp_name", "") if isinstance(value, dict) else ""
-            return _stop(
-                StopReason.MCP_AUTH_REQUIRED,
-                f"MCP server '{name}' needs a browser login; connect it in the UI first",
-            )
-        if kind is InterruptKind.USER_QUESTION:
-            return _stop(StopReason.USER_QUESTION, "agent asked a question")
-        if kind is InterruptKind.UNKNOWN:
-            label = value.get("type", "") if isinstance(value, dict) else ""
-            return _stop(
-                StopReason.UNKNOWN_INTERRUPT,
-                f"unrecognised interrupt type {label or type(value).__name__!r}",
-            )
+        invalid = _unsupported_interrupt(kind, value)
+        if invalid is not None:
+            return invalid
 
         names = _action_names(value)
         blocked = tuple(name for name in names if not policy.allows(name))

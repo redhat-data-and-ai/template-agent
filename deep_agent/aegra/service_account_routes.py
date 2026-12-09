@@ -35,7 +35,7 @@ class RotateServiceAccountRequest(BaseModel):
     ciphertext: str = Field(repr=False)
 
 
-async def identity_error_handler(_: Request, exc: Exception) -> JSONResponse:
+def identity_error_handler(_: Request, exc: Exception) -> JSONResponse:
     """Return each identity error with its HTTP status."""
     assert isinstance(exc, IdentityError)
     return JSONResponse(status_code=int(exc.status_code), content={"detail": str(exc)})

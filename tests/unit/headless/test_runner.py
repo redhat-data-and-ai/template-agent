@@ -279,13 +279,17 @@ class TestRun:
             raise LoopbackError(403, "no")
 
         client.get_run = denied
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError):
-            await _runner(client).run(_req())
+            await runner.run(request)
 
     async def test_existing_thread_must_exist(self):
         client = FakeClient({}, {})
+        runner = _runner(client)
+        request = _req(thread_id="other")
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req(thread_id="other"))
+            await runner.run(request)
         assert exc.value.status_code == 404
 
 
@@ -311,8 +315,10 @@ class TestIdempotency:
         client.resume_error = LoopbackError(409, "active run")
         client.latest = "r9"
         client.run_tags["r9"] = ["headless_resume_of:r0"]
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req())
+            await runner.run(request)
         assert exc.value.status_code == 409
 
     async def test_resume_body_is_tagged_with_paused_run(self):
@@ -327,8 +333,10 @@ class TestIdempotency:
     async def test_409_same_run_raises(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
         client.resume_error = LoopbackError(409, "active run")
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError):
-            await _runner(client).run(_req())
+            await runner.run(request)
 
     async def test_resume_from_follows_own_resume(self):
         client = FakeClient({"r7": ["success"]}, {"r1": DONE_STATE})
@@ -443,8 +451,10 @@ class TestIdempotency:
             return {} if "command" in body else {"run_id": "r1"}
 
         client.start_run = no_id
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req())
+            await runner.run(request)
         assert exc.value.status_code == 502
 
 
@@ -481,8 +491,10 @@ class TestRunnerCoverage:
             return {}
 
         client.create_thread = no_thread
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req())
+            await runner.run(request)
         assert exc.value.status_code == 502
 
     async def test_missing_run_id_on_start_raises(self):
@@ -492,15 +504,19 @@ class TestRunnerCoverage:
             return {}
 
         client.start_run = no_run
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req())
+            await runner.run(request)
         assert exc.value.status_code == 502
 
     async def test_resume_non_409_error_propagates(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
         client.resume_error = LoopbackError(500, "boom")
+        runner = _runner(client)
+        request = _req()
         with pytest.raises(LoopbackError) as exc:
-            await _runner(client).run(_req())
+            await runner.run(request)
         assert exc.value.status_code == 500
 
     async def test_poll_retries_transport_error(self):
@@ -628,26 +644,29 @@ class TestInFlightResume:
         runner = await self._cancel_mid_resume(client)
         assert client.current == "r1"  # not created yet when drive stopped
         client.release.set()  # the agent finishes the resume afterwards
-        assert await runner.in_flight_resume(1) == "r2"
-        assert await runner.in_flight_resume(1) == ""  # reported once
+        assert await runner.in_flight_resume() == "r2"
+        assert await runner.in_flight_resume() == ""  # reported once
 
     async def test_failed_resume_reports_nothing(self):
         client = self._slow_resume_client()
         client.resume_error = LoopbackError(409, "active run exists")
         runner = await self._cancel_mid_resume(client)
         client.release.set()
-        assert await runner.in_flight_resume(1) == ""
+        assert await runner.in_flight_resume() == ""
 
     async def test_slow_resume_times_out(self):
         client = self._slow_resume_client()
         runner = await self._cancel_mid_resume(client)
-        assert await runner.in_flight_resume(0.05) == ""
+        deadline = asyncio.timeout(0.05)
+        with pytest.raises(TimeoutError):
+            async with deadline:
+                await runner.in_flight_resume()
 
     async def test_nothing_in_flight(self):
         client = FakeClient({"r1": ["success"]}, {"r1": DONE_STATE})
         runner = _runner(client)
         await runner.run(_req())
-        assert await runner.in_flight_resume(1) == ""
+        assert await runner.in_flight_resume() == ""
 
 
 def _chain_client(statuses: dict, states: dict) -> FakeClient:

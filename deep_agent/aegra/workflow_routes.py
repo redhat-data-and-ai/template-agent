@@ -29,6 +29,7 @@ from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.entities import Owner
+from deep_agent.temporal.tools.workflow_tools import ScheduleConfig as ScheduleConfig
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     belongs_to_agent,
@@ -71,6 +72,10 @@ logger = get_python_logger()
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
+_WORKFLOW_NOT_FOUND = "Workflow not found"
+_TEMPORAL_UNAVAILABLE = "Temporal unavailable"
+_INVALID_WORKFLOW_REQUEST = "Invalid workflow request"
+
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
@@ -101,10 +106,10 @@ async def _schedule_owner(schedule_id: str) -> Owner:
         desc = await client.get_schedule_handle(schedule_id).describe()
     except Exception as exc:
         if "not found" in str(exc).lower():
-            raise HTTPException(status_code=404, detail="Workflow not found") from None
-        raise HTTPException(status_code=503, detail="Temporal unavailable") from None
+            raise HTTPException(status_code=404, detail=_WORKFLOW_NOT_FOUND) from None
+        raise HTTPException(status_code=503, detail=_TEMPORAL_UNAVAILABLE) from None
     if not belongs_to_agent(await desc.memo()):
-        raise HTTPException(status_code=404, detail="Workflow not found")
+        raise HTTPException(status_code=404, detail=_WORKFLOW_NOT_FOUND)
     owner = _decode_blueprint(desc.schedule.action).get("owner") or {}
     return Owner(**owner) if owner.get("sub") else Owner(sub="")
 
@@ -134,15 +139,6 @@ def _validate_name(name: str) -> None:
 
 
 _VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
-
-
-class ScheduleConfig(BaseModel):
-    """Schedule configuration for a workflow."""
-
-    cron: str
-    timezone: str = "UTC"
-    overlap_policy: str = "skip"
-    paused: bool = False
 
 
 class NotificationConfig(BaseModel):
@@ -216,7 +212,7 @@ class WorkflowRunSummary(BaseModel):
     close_time: str | None = None
 
 
-@router.get("/quota")
+@router.get("/quota", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
 async def get_quota(request: Request) -> dict[str, Any]:
     """Caller's workflow usage and limit (developers only)."""
     _check_temporal()
@@ -231,7 +227,44 @@ async def get_quota(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("", response_model=dict)
+def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
+    cron = req.cron
+    timezone = "UTC"
+    overlap_policy = "skip"
+    paused = False
+    if req.schedule:
+        cron = req.schedule.cron or cron
+        timezone = req.schedule.timezone
+        overlap_policy = req.schedule.overlap_policy
+        paused = req.schedule.paused
+
+    if not cron:
+        raise HTTPException(
+            status_code=400,
+            detail="Cron expression is required (either top-level or in schedule).",
+        )
+    if overlap_policy not in _VALID_OVERLAP_POLICIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
+        )
+    return ScheduleConfig(
+        cron=cron, timezone=timezone, overlap_policy=overlap_policy, paused=paused
+    )
+
+
+@router.post(
+    "",
+    response_model=dict,
+    responses={
+        400: {"description": "Invalid workflow settings or missing consent"},
+        409: {"description": "Workflow already exists"},
+        422: {"description": "Workflow cannot run unattended"},
+        429: {"description": "Workflow quota exceeded"},
+        500: {"description": "Workflow creation failed"},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def create_workflow(
     request: Request, req: CreateWorkflowRequest
 ) -> dict[str, Any]:
@@ -261,26 +294,7 @@ async def create_workflow(
                 detail=f"Workflow limit reached ({used}/{limit}). Delete an existing workflow to create a new one.",
             )
 
-    cron = req.cron
-    timezone = "UTC"
-    overlap_policy = "skip"
-    paused = False
-    if req.schedule:
-        cron = req.schedule.cron or cron
-        timezone = req.schedule.timezone
-        overlap_policy = req.schedule.overlap_policy
-        paused = req.schedule.paused
-
-    if not cron:
-        raise HTTPException(
-            status_code=400,
-            detail="Cron expression is required (either top-level or in schedule).",
-        )
-    if overlap_policy not in _VALID_OVERLAP_POLICIES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
-        )
+    schedule = _creation_schedule(req)
 
     repo = PersonalizationRepository(settings.database_uri)
     await repo.store_consent(owner.ldap_uid, "approved", scope="workflow")
@@ -288,16 +302,14 @@ async def create_workflow(
     result = await _create_wf(
         req.name,
         req.prompt,
-        cron,
+        schedule.cron,
         req.service_account,
         owner,
         req.metadata,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
         description=req.description,
-        timezone=timezone,
-        overlap_policy=overlap_policy,
-        paused=paused,
+        schedule=schedule,
         notification=req.notification.model_dump() if req.notification else None,
         auto_approve=req.auto_approve,
     )
@@ -305,14 +317,19 @@ async def create_workflow(
         status_code = 409 if "already exists" in result.get("message", "") else 500
         raise HTTPException(status_code=status_code, detail=result["message"])
 
+    await _enforce_created_workflow_quota(owner, req.name, limit)
+    return result
+
+
+async def _enforce_created_workflow_quota(owner: Owner, name: str, limit: int) -> None:
     if limit > 0:
         try:
             actual = await count_user_workflows(owner)
         except Exception:
-            logger.warning("workflow_quota_recount_failed", workflow_name=req.name)
-            return result
+            logger.warning("workflow_quota_recount_failed", workflow_name=name)
+            return
         if actual > limit:
-            sid = _schedule_id(owner.ldap_uid, req.name)
+            sid = _schedule_id(owner.ldap_uid, name)
             rollback = await _delete_wf(sid)
             if rollback.get("status") == "error":
                 logger.error("workflow_quota_rollback_failed")
@@ -324,10 +341,14 @@ async def create_workflow(
                 detail=f"Workflow limit reached ({limit}). Delete an existing workflow to create a new one.",
             )
 
-    return result
 
-
-@router.get("", response_model=list[WorkflowSummary])
+@router.get(
+    "",
+    responses={
+        500: {"description": "Workflow listing failed"},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def list_workflows_route(
     request: Request,
 ) -> list[WorkflowSummary]:
@@ -352,7 +373,7 @@ async def list_workflows_route(
     ]
 
 
-@router.post("/pause-all")
+@router.post("/pause-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
 async def pause_all(request: Request) -> dict[str, Any]:
     """Pause all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
@@ -360,7 +381,7 @@ async def pause_all(request: Request) -> dict[str, Any]:
     return await _pause_all_wf(caller.owner)
 
 
-@router.post("/resume-all")
+@router.post("/resume-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
 async def resume_all(request: Request) -> dict[str, Any]:
     """Resume all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
@@ -368,7 +389,7 @@ async def resume_all(request: Request) -> dict[str, Any]:
     return await _resume_all_wf(caller.owner)
 
 
-@router.post("/delete-all")
+@router.post("/delete-all", responses={503: {"description": _TEMPORAL_UNAVAILABLE}})
 async def delete_all(request: Request) -> dict[str, Any]:
     """Delete all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
@@ -376,7 +397,14 @@ async def delete_all(request: Request) -> dict[str, Any]:
     return await _delete_all_wf(caller.owner)
 
 
-@router.get("/{workflow_id}")
+@router.get(
+    "/{workflow_id}",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     """Get workflow details including blueprint prompt and settings."""
     _, sid = await _require_manager(request, workflow_id)
@@ -388,8 +416,8 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         raise
     except Exception as exc:
         if "not found" in str(exc).lower():
-            raise HTTPException(status_code=404, detail="Workflow not found")
-        raise HTTPException(status_code=503, detail="Temporal unavailable")
+            raise HTTPException(status_code=404, detail=_WORKFLOW_NOT_FOUND)
+        raise HTTPException(status_code=503, detail=_TEMPORAL_UNAVAILABLE)
 
     blueprint = _decode_blueprint(desc.schedule.action)
 
@@ -425,7 +453,14 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     }
 
 
-@router.put("/{workflow_id}")
+@router.put(
+    "/{workflow_id}",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def update_workflow(
     request: Request,
     workflow_id: str,
@@ -455,7 +490,14 @@ async def update_workflow(
     return result
 
 
-@router.delete("/{workflow_id}")
+@router.delete(
+    "/{workflow_id}",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Delete a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
@@ -466,7 +508,14 @@ async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     return result
 
 
-@router.post("/{workflow_id}/trigger")
+@router.post(
+    "/{workflow_id}/trigger",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Trigger an immediate workflow run."""
     _, sid = await _require_manager(request, workflow_id)
@@ -477,7 +526,14 @@ async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]
     return result
 
 
-@router.post("/{workflow_id}/pause")
+@router.post(
+    "/{workflow_id}/pause",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Pause a workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
@@ -488,7 +544,14 @@ async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     return result
 
 
-@router.post("/{workflow_id}/resume")
+@router.post(
+    "/{workflow_id}/resume",
+    responses={
+        400: {"description": _INVALID_WORKFLOW_REQUEST},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": _TEMPORAL_UNAVAILABLE},
+    },
+)
 async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Resume a paused workflow schedule."""
     _, sid = await _require_manager(request, workflow_id)
@@ -499,7 +562,14 @@ async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     return result
 
 
-@router.get("/{workflow_id}/runs", response_model=list[WorkflowRunSummary])
+@router.get(
+    "/{workflow_id}/runs",
+    responses={
+        400: {"description": "Invalid workflow ID"},
+        404: {"description": _WORKFLOW_NOT_FOUND},
+        503: {"description": "Temporal or run history unavailable"},
+    },
+)
 async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSummary]:
     """List past runs for a workflow."""
     _, sid = await _require_manager(request, workflow_id)
@@ -507,7 +577,7 @@ async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSumma
     try:
         client = await get_temporal_client()
     except Exception:
-        raise HTTPException(status_code=503, detail="Temporal unavailable")
+        raise HTTPException(status_code=503, detail=_TEMPORAL_UNAVAILABLE)
     runs: list[WorkflowRunSummary] = []
     try:
         async for wf in client.list_workflows(

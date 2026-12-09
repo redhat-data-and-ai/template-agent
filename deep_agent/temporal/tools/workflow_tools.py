@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import structlog
+from pydantic import BaseModel
 
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
@@ -179,6 +180,15 @@ async def _owned_schedule_ids(owner: Owner) -> list[str]:
     return ids
 
 
+class ScheduleConfig(BaseModel):
+    """Schedule configuration for a workflow."""
+
+    cron: str
+    timezone: str = "UTC"
+    overlap_policy: str = "skip"
+    paused: bool = False
+
+
 async def create_workflow(
     name: str,
     prompt: str,
@@ -189,9 +199,7 @@ async def create_workflow(
     timeout_minutes: int = 30,
     retries: int = 3,
     description: str = "",
-    timezone: str = "UTC",
-    overlap_policy: str = "skip",
-    paused: bool = False,
+    schedule: ScheduleConfig | None = None,
     notification: dict[str, Any] | None = None,
     auto_approve: bool = False,
 ) -> dict[str, Any]:
@@ -205,6 +213,8 @@ async def create_workflow(
     blocker = unattended_blockers()
     if blocker:
         return {"status": "error", "message": blocker}
+    config = schedule if schedule is not None else ScheduleConfig(cron=cron)
+    cron, timezone, overlap_policy = config.cron, config.timezone, config.overlap_policy
     created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()
@@ -275,7 +285,7 @@ async def create_workflow(
                     note=f"{name} | {cron} | {created_by}"
                     if created_by
                     else f"{name} | {cron}",
-                    paused=paused,
+                    paused=config.paused,
                 ),
             ),
         )
@@ -300,6 +310,24 @@ async def create_workflow(
         return {"status": "error", "message": str(e)}
 
 
+def _summarize_schedule(sched: Any) -> dict[str, Any]:
+    state = sched.schedule.state
+    note = _parse_note(state.note if state else "")
+    next_runs = sched.info.next_action_times or []
+    recent = sched.info.recent_actions or []
+    spec = sched.schedule.spec
+    cron_exprs = spec.cron_expressions if spec else []
+    return {
+        "name": workflow_name(sched.id),
+        "id": sched.id,
+        "status": "paused" if state and state.paused else "active",
+        "cron": cron_exprs[0] if cron_exprs else note.get("cron"),
+        "next_run": str(next_runs[0]) if next_runs else "not scheduled",
+        "last_run": str(recent[-1].started_at) if recent else "never",
+        "created_by": note.get("created_by"),
+    }
+
+
 async def list_workflows(owner: Owner) -> dict[str, Any]:
     """List the schedules ``owner`` owns on this agent (checked by ``sub``)."""
     try:
@@ -312,28 +340,7 @@ async def list_workflows(owner: Owner) -> dict[str, Any]:
                 continue
             if not _owned_by(await sched.memo(), owner):
                 continue
-            note = sched.schedule.state.note if sched.schedule.state else ""
-            next_runs = sched.info.next_action_times or []
-            recent = sched.info.recent_actions or []
-            paused = sched.schedule.state.paused if sched.schedule.state else False
-            cron = _parse_note(note).get("cron")
-            cron_exprs = (
-                sched.schedule.spec.cron_expressions if sched.schedule.spec else []
-            )
-            if cron_exprs:
-                cron = cron_exprs[0]
-            parsed_note = _parse_note(note)
-            workflows.append(
-                {
-                    "name": workflow_name(sched.id),
-                    "id": sched.id,
-                    "status": "paused" if paused else "active",
-                    "cron": cron,
-                    "next_run": (str(next_runs[0]) if next_runs else "not scheduled"),
-                    "last_run": (str(recent[-1].started_at) if recent else "never"),
-                    "created_by": parsed_note.get("created_by"),
-                }
-            )
+            workflows.append(_summarize_schedule(sched))
         return {
             "status": "success",
             "count": len(workflows),
@@ -376,7 +383,7 @@ async def pause_workflow(schedule_id: str) -> dict[str, Any]:
 
         from temporalio.client import ScheduleUpdate
 
-        async def _pause_updater(input: Any) -> ScheduleUpdate:
+        def _pause_updater(input: Any) -> ScheduleUpdate:
             schedule = input.description.schedule
             if schedule.state:
                 schedule.state.paused = True
@@ -403,7 +410,7 @@ async def resume_workflow(schedule_id: str) -> dict[str, Any]:
 
         from temporalio.client import ScheduleUpdate
 
-        async def _resume_updater(input: Any) -> ScheduleUpdate:
+        def _resume_updater(input: Any) -> ScheduleUpdate:
             schedule = input.description.schedule
             if schedule.state:
                 schedule.state.paused = False
@@ -419,6 +426,24 @@ async def resume_workflow(schedule_id: str) -> dict[str, Any]:
             "status": "error",
             "message": f"Could not resume '{name}': {e}",
         }
+
+
+def _update_schedule_cron(schedule: Any, name: str, cron: str) -> None:
+    from temporalio.client import ScheduleSpec
+
+    tz_name = None
+    if schedule.spec and hasattr(schedule.spec, "time_zone_name"):
+        tz_name = schedule.spec.time_zone_name
+    schedule.spec = ScheduleSpec(
+        cron_expressions=[cron],
+        time_zone_name=tz_name,
+    )
+    if schedule.state:
+        existing = _parse_note(schedule.state.note or "")
+        owner = existing.get("created_by", "")
+        schedule.state.note = (
+            f"{name} | {cron} | {owner}" if owner else f"{name} | {cron}"
+        )
 
 
 async def update_workflow(
@@ -444,55 +469,35 @@ async def update_workflow(
 
         from temporalio.client import (
             ScheduleActionStartWorkflow,
-            ScheduleSpec,
             ScheduleUpdate,
         )
 
-        async def updater(
+        def updater(
             input: Any,
         ) -> ScheduleUpdate:
             schedule = input.description.schedule
             action = schedule.action
 
-            blueprint = _decode_blueprint(action)
-            changed = False
-            if prompt is not None:
-                blueprint["prompt"] = prompt
-                changed = True
-            if service_account is not None:
-                blueprint["service_account"] = service_account
-                changed = True
-            if timeout_minutes is not None:
-                blueprint["timeout_minutes"] = timeout_minutes
-                changed = True
-            if retries is not None:
-                blueprint["retries"] = retries
-                changed = True
-            if description is not None:
-                blueprint["description"] = description
-                changed = True
-            if notification is not None:
-                blueprint["notification"] = notification
-                changed = True
-
-            if isinstance(action, ScheduleActionStartWorkflow) and changed:
+            changes = {
+                key: value
+                for key, value in {
+                    "prompt": prompt,
+                    "service_account": service_account,
+                    "timeout_minutes": timeout_minutes,
+                    "retries": retries,
+                    "description": description,
+                    "notification": notification,
+                }.items()
+                if value is not None
+            }
+            if isinstance(action, ScheduleActionStartWorkflow) and changes:
+                blueprint = _decode_blueprint(action)
+                blueprint.update(changes)
                 action.args = [blueprint]
                 action.task_queue = agent_task_queue()
 
             if cron is not None:
-                tz_name = None
-                if schedule.spec and hasattr(schedule.spec, "time_zone_name"):
-                    tz_name = schedule.spec.time_zone_name
-                schedule.spec = ScheduleSpec(
-                    cron_expressions=[cron],
-                    time_zone_name=tz_name,
-                )
-                if schedule.state:
-                    existing = _parse_note(schedule.state.note or "")
-                    owner = existing.get("created_by", "")
-                    schedule.state.note = (
-                        f"{name} | {cron} | {owner}" if owner else f"{name} | {cron}"
-                    )
+                _update_schedule_cron(schedule, name, cron)
 
             return ScheduleUpdate(schedule=schedule)
 
