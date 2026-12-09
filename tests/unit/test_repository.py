@@ -559,3 +559,22 @@ class TestConsent:
         ):
             record = await repo.get_consent_status("u1")
         assert record is None
+
+
+class TestPoolCheckoutValidation:
+    @pytest.mark.asyncio
+    async def test_pool_checks_connections_on_checkout(self):
+        """Pool validates a connection before handing it out (RHITAIF-1926)."""
+        from psycopg_pool import AsyncConnectionPool
+
+        import deep_agent.src.personalization.repository as repo_mod
+
+        with patch.object(repo_mod, "AsyncConnectionPool") as pool_cls:
+            pool_cls.check_connection = AsyncConnectionPool.check_connection
+            pool_cls.return_value = AsyncMock()
+            await repo_mod._get_pool("postgresql://test:test@localhost/testdb")
+
+        assert (
+            pool_cls.call_args.kwargs.get("check")
+            is AsyncConnectionPool.check_connection
+        )
