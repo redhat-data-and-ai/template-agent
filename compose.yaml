@@ -130,7 +130,7 @@ services:
       # `make container TEMPORAL=on` exports temporal:7233 unless you set it;
       # a value in .env or your shell reaches the container as-is. `-` not
       # `:-`, same convention as above.
-      - TEMPORAL_HOST=${TEMPORAL_HOST-}
+      - TEMPORAL_HOST=${TEMPORAL_HOST-${TEMPORAL_ADDRESS-}}
       - FEATURE_ENABLE_TEMPORAL_SUPPORT=${FEATURE_ENABLE_TEMPORAL_SUPPORT-}
       - POSTGRES_HOST=pgvector
       - POSTGRES_PORT=5432

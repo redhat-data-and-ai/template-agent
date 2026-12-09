@@ -223,10 +223,19 @@ class TestSendNotification:
         monkeypatch.setenv("SMTP_PASSWORD", "smtppass")
         monkeypatch.setenv("SMTP_USE_TLS", "false")
 
-        result = send_workflow_notification(
-            workflow_name="test-wf", status="completed", smtp_to="user@test.com"
-        )
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
+        ):
+            result = send_workflow_notification(
+                workflow_name="test-wf", status="completed", smtp_to="user@test.com"
+            )
         assert result is False
+        mock_smtp.login.assert_not_called()
+        mock_smtp.sendmail.assert_not_called()
 
     def test_invalid_port_returns_false(self, monkeypatch):
         monkeypatch.setenv("SMTP_PORT", "not-a-number")

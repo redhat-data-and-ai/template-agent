@@ -30,7 +30,7 @@ class ApprovePolicy(BaseModel):
 
     @model_validator(mode="after")
     def _tools_require_allowlist(self) -> ApprovePolicy:
-        if self.tools and self.mode != "allowlist":
+        if self.tools and self.mode not in ("allowlist", "none"):
             self.mode = "allowlist"
         return self
 
