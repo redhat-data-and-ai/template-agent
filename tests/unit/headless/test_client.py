@@ -113,6 +113,39 @@ class TestTokens:
         assert token._access == old
         assert token._refresh == "rt"
 
+    @pytest.mark.parametrize("original_expiry", [10, -10])
+    async def test_rotated_refresh_survives_jwks_outage(self, original_expiry):
+        from deep_agent.aegra.auth import _decode_token
+        from deep_agent.aegra.mcp import _user_token_cache
+
+        old = _token(original_expiry, sub="alice")
+        new = _token(3600, sub="alice")
+        source = CallerToken(old, "rt1")
+        refresh = AsyncMock(return_value=(new, "rt2"))
+
+        def decode(token, *, verify_expiry=True):
+            if token == new:
+                raise jwt.PyJWKClientConnectionError("JWKS unavailable")
+            return _decode_token(token, verify_expiry=verify_expiry)
+
+        with patch("deep_agent.aegra.auth._oidc_refresh", refresh):
+            with patch("deep_agent.aegra.auth._decode_token", side_effect=decode):
+                if original_expiry > 0:
+                    assert await source.headers() == {"Authorization": f"Bearer {old}"}
+                else:
+                    with pytest.raises(LoopbackError) as exc:
+                        await source.headers()
+                    assert exc.value.status_code == 503
+                assert "alice" not in _user_token_cache
+
+            assert await source.headers() == {
+                "Authorization": f"Bearer {new}",
+                "X-User-Refresh-Token": "rt2",
+            }
+
+        refresh.assert_awaited_once_with("rt1")
+        assert _user_token_cache["alice"] == (new, "rt2")
+
     async def test_caller_token_refresh_failure_keeps_old(self):
         old = _token(10)
         with patch(

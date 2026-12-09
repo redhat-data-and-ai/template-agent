@@ -1,5 +1,6 @@
 """Unit tests for BlueprintWorkflow — tested via direct method calls (no Temporal sandbox)."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -112,7 +113,7 @@ class TestBlueprintWorkflowRun:
             mock_wf.execute_activity = AsyncMock(side_effect=side_effect)
             self._run_activity = run_agent_headless
             self._status_activity = update_thread_status
-            yield
+            yield mock_wf
 
     async def test_success_uses_single_activity_and_marks_success(self):
         wf = BlueprintWorkflow()
@@ -228,6 +229,60 @@ class TestBlueprintWorkflowRun:
         assert result.steps_completed == ["step1", "step2"]
         calls = [c[1] for c in self.calls if c[0] is self._run_activity]
         assert [c.message for c in calls] == ["hello", "AI response!"]
+
+    @pytest.mark.parametrize("approved", [True, False])
+    async def test_approval_controls_next_step(self, approved, _patch_workflow):
+        wf = BlueprintWorkflow()
+        decision = ApprovalDecision(approved=approved, reviewer="bob")
+
+        async def receive_approval(condition, *, timeout):
+            assert timeout == timedelta(hours=3)
+            assert wf.status().waiting_for_approval
+            assert not condition()
+            await wf.approve(decision)
+            assert condition()
+
+        _patch_workflow.wait_condition = AsyncMock(side_effect=receive_approval)
+        result = await wf.run(
+            {
+                **AUTH,
+                "steps": [
+                    {"id": "gate", "type": "approval", "timeout_hours": 3},
+                    {"id": "send", "type": "agent", "prompt": "send the update"},
+                ],
+            }
+        )
+
+        assert not result.waiting_for_approval
+        assert result.approval == decision.model_dump()
+        if approved:
+            assert result.current_step == "completed"
+            assert result.steps_completed == ["gate", "send"]
+            assert result.step_outputs["send"] == "AI response"
+        else:
+            assert result.current_step == "rejected"
+            assert result.steps_completed == ["gate"]
+            assert result.error == "Rejected by bob"
+            assert not self.calls
+
+    async def test_approval_timeout_stops_workflow(self, _patch_workflow):
+        wf = BlueprintWorkflow()
+        _patch_workflow.wait_condition = AsyncMock(side_effect=TimeoutError)
+        result = await wf.run(
+            {
+                **AUTH,
+                "steps": [
+                    {"id": "gate", "type": "approval"},
+                    {"id": "send", "type": "agent", "prompt": "send the update"},
+                ],
+            }
+        )
+
+        assert result.current_step == "timed_out"
+        assert result.error == "Approval timed out"
+        assert not result.waiting_for_approval
+        assert not result.steps_completed
+        assert not self.calls
 
     async def test_multi_step_error_stops(self):
         self.step_response = StepResponse(

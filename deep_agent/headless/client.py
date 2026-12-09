@@ -26,6 +26,7 @@ logger = get_python_logger()
 
 _REFRESH_BEFORE_EXPIRY_S = 60
 _DEFAULT_TIMEOUT_S = 30.0
+_KEY_LOOKUP_ERRORS = (jwt.PyJWKClientConnectionError, RuntimeError)
 
 
 class TokenSource(Protocol):
@@ -62,6 +63,7 @@ class CallerToken:
         self._refresh = refresh_token
         self._subject: str | None = None
         self._expires_at = 0.0
+        self._pending_refresh: tuple[str, str] | None = None
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -72,29 +74,42 @@ class CallerToken:
             return await asyncio.to_thread(
                 _decode_token, token, verify_expiry=verify_expiry
             )
-        except (jwt.PyJWTError, RuntimeError):
+        except _KEY_LOOKUP_ERRORS:
+            raise
+        except jwt.PyJWTError:
             return {}
 
     async def headers(self) -> dict[str, str]:
         """Return the caller's token, refreshing it when close to expiry.
 
         Raises:
-            LoopbackError: 401 when the refreshed token is for another user.
+            LoopbackError: 401 for a rejected refresh or 503 when signing keys
+                are unavailable and there is no usable access token.
         """
         async with self._lock:
             if self._refresh:
-                if self._subject is None:
-                    # A signed original token can expire while the run is starting.
-                    # Its subject is only used to match a newly verified token.
-                    claims = await self._claims(self._access, verify_expiry=False)
-                    self._subject = str(claims.get("sub") or "")
-                    self._expires_at = float(claims.get("exp") or 0)
-                if self._expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
-                    await self._refresh_tokens()
+                try:
+                    await self._refresh_if_needed()
+                except _KEY_LOOKUP_ERRORS:
+                    logger.warning("headless_caller_token_key_lookup_failed")
+                    if self._expires_at <= time.time():
+                        raise LoopbackError(
+                            503, "token signing keys unavailable"
+                        ) from None
         headers = {"Authorization": f"Bearer {self._access}"}
-        if self._refresh:
+        if self._refresh and self._pending_refresh is None:
             headers["X-User-Refresh-Token"] = self._refresh
         return headers
+
+    async def _refresh_if_needed(self) -> None:
+        if self._subject is None:
+            # A signed original token can expire while the run is starting.
+            # Its subject is only used to match a newly verified token.
+            claims = await self._claims(self._access, verify_expiry=False)
+            self._subject = str(claims.get("sub") or "")
+            self._expires_at = float(claims.get("exp") or 0)
+        if self._expires_at - time.time() < _REFRESH_BEFORE_EXPIRY_S:
+            await self._refresh_tokens()
 
     async def _refresh_tokens(self) -> None:
         """Refresh under the same per-user lock and cache as the MCP SSO refresh.
@@ -137,6 +152,7 @@ class CallerToken:
             return False
         self._access, self._refresh = cached
         self._expires_at = float(claims["exp"])
+        self._pending_refresh = None
         logger.info("headless_caller_token_adopted")
         return True
 
@@ -146,17 +162,20 @@ class CallerToken:
 
         if await self._adopt_cached(subject):
             return
-        cached = _user_token_cache.get(subject)
-        # The cache holds the newest refresh token if MCP rotated it.
-        refresh_token = (cached[1] if cached else "") or self._refresh
-        try:
-            access, refresh = await _oidc_refresh(refresh_token)
-        except (httpx.HTTPError, ValueError, KeyError):
-            # ValueError/KeyError: a 2xx body that isn't JSON or has no
-            # access_token. Keep the current token; a 401 surfaces later.
-            logger.warning("headless_caller_token_refresh_failed")
-            return
+        if self._pending_refresh is None:
+            cached = _user_token_cache.get(subject)
+            # The cache holds the newest refresh token if MCP rotated it.
+            refresh_token = (cached[1] if cached else "") or self._refresh
+            try:
+                self._pending_refresh = await _oidc_refresh(refresh_token)
+            except (httpx.HTTPError, ValueError, KeyError):
+                logger.warning("headless_caller_token_refresh_failed")
+                return
+        # The exchange may already have spent the old refresh token. Keep the
+        # response private until verification succeeds or definitively fails.
+        access, refresh = self._pending_refresh
         claims = await self._claims(access)
+        self._pending_refresh = None
         if claims.get("sub") != subject:
             logger.warning("headless_caller_token_subject_mismatch")
             raise LoopbackError(401, "refreshed token belongs to a different user")

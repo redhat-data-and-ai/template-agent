@@ -913,6 +913,19 @@ class TestSyncAbandon:
             }
         ]
 
+    async def test_abandon_looks_up_resumed_run_after_timeout(self, monkeypatch):
+        monkeypatch.setattr(invoke_routes, "_RESUME_SETTLE_TIMEOUT_S", 0)
+        resume_pending = asyncio.Event()
+        runner = MagicMock(in_flight_resume=AsyncMock(side_effect=resume_pending.wait))
+        client = FakeClient()
+        client.latest = {"run_id": "r2", "config": {"tags": ["headless_resume_of:r1"]}}
+        driver, _, _, thread_id, state, reason = _abandon_args(client, "r1")
+        await invoke_routes._abandon(driver, runner, client, thread_id, state, reason)
+
+        runner.in_flight_resume.assert_awaited_once()
+        assert client.cancelled == ["r2"]
+        assert client.closed
+
     async def test_disconnect_mid_resume_cancels_run_created_later(self):
         """Real runner: the caller leaves while the approval's resume POST is
         in flight, and the agent creates the resumed run only afterwards."""
