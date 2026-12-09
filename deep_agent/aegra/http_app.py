@@ -96,7 +96,24 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     setup_otel_metrics(settings, logger)
     setup_otel_traces(_app, settings, logger)
     _verify_custom_thread_delete(_app)
+
+    from deep_agent.temporal.config import temporal_config
+    from deep_agent.temporal.identity import identity
+
+    if temporal_config.enabled:
+        await identity.reencrypt_on_startup()
+
+    if temporal_config.enabled:
+        from deep_agent.temporal.worker import start_worker
+
+        start_worker()
+
     yield
+
+    if temporal_config.enabled:
+        from deep_agent.temporal.worker import stop_worker as _stop_worker
+
+        await _stop_worker()
 
 
 def _verify_custom_thread_delete(application: FastAPI) -> None:
@@ -244,6 +261,30 @@ app.include_router(feedback_router)
 app.include_router(eval_router)
 app.include_router(eval_mgmt_router)
 app.include_router(upload_router)
+
+from deep_agent.temporal.config import temporal_config as _temporal_cfg  # noqa: E402
+
+if _temporal_cfg.enabled:
+    from deep_agent.aegra.service_account_routes import (  # noqa: E402
+        identity_error_handler,
+    )
+    from deep_agent.aegra.service_account_routes import (  # noqa: E402
+        router as service_account_router,
+    )
+    from deep_agent.aegra.workflow_routes import (  # noqa: E402
+        router as workflow_router,
+    )
+    from deep_agent.temporal.identity.errors import IdentityError  # noqa: E402
+
+    app.include_router(service_account_router)
+    app.include_router(workflow_router)
+    app.add_exception_handler(IdentityError, identity_error_handler)
+
+if settings.HEADLESS_INVOKE_ENABLED:
+    # Off: no route at all (absent from the API docs), not just a 404.
+    from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
+
+    app.include_router(invoke_router)
 
 
 @app.get("/version")

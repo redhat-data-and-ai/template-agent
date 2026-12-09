@@ -256,6 +256,18 @@ class Settings(BaseSettings):
     # ── CLI ───────────────────────────────────────────────────────────
     ENABLE_CLI: bool = Field(default=True)
 
+    # ── Headless invoke / auto-approve ────────────────────────────────
+    # POST /invoke is off by default: it lets callers auto-approve HITL
+    # tool calls without a human, so agents must opt in.
+    HEADLESS_INVOKE_ENABLED: bool = Field(default=False)
+    # Agent-level auto-approve policy; callers can only narrow it.
+    HEADLESS_APPROVE_MODE: Literal["all", "allowlist", "none"] = Field(default="all")
+    # Comma-separated tool names used when HEADLESS_APPROVE_MODE=allowlist.
+    HEADLESS_APPROVE_TOOLS: str = Field(default="")
+    HEADLESS_MAX_APPROVALS: int = Field(default=100, ge=1, le=1000)
+    HEADLESS_TIMEOUT_SECONDS: int = Field(default=300, ge=10, le=3600)
+    HEADLESS_POLL_INTERVAL_SECONDS: float = Field(default=5.0, gt=0, le=30)
+
     # ── Lifecycle Persistence ─────────────────────────────────────────
     LIFECYCLE_PERSISTENCE_ENABLED: bool = Field(default=True)
     LIFECYCLE_LEASE_SECONDS: int = Field(default=300)
@@ -290,6 +302,47 @@ class Settings(BaseSettings):
         description="Origin of the frontend UI (e.g. http://localhost:5173). "
         "Used as postMessage target in OAuth callback. "
         "Falls back to AGENT_PUBLIC_BASE_URL if not set.",
+    )
+
+    # ── Scheduled runs (service accounts) ─────────────────────────────
+    SCHEDULE_VAULT_PATH: str = Field(
+        default="",
+        description="local: folder (default .vault). hashicorp: path prefix "
+        "inside the KV mount (default <org>/<agent>/sa).",
+    )
+    SCHEDULE_DEVELOPER_ROLES: str = Field(
+        default="owners,admins,builders",
+        description="LDAP roles that may add service accounts and schedule workflows.",
+    )
+    SCHEDULE_VAULT_TOKEN: Optional[str] = Field(
+        default=None,
+        repr=False,
+        description="local: folder token. hashicorp: AppRole secret_id when "
+        "SCHEDULE_VAULT_ROLE_ID is set, else a static Vault token.",
+    )
+    SCHEDULE_VAULT_BACKEND: str = Field(
+        default="local",
+        description="Where SA ciphertext is stored: 'local' (folder) or 'hashicorp' (Vault KV v2).",
+    )
+    SCHEDULE_VAULT_ADDR: str = Field(default="")
+    SCHEDULE_VAULT_KV_MOUNT: str = Field(default="secret")
+    SCHEDULE_VAULT_K8S_ROLE: str = Field(default="")
+    SCHEDULE_VAULT_K8S_AUTH_MOUNT: str = Field(default="kubernetes")
+    SCHEDULE_VAULT_ROLE_ID: str = Field(
+        default="",
+        description="Vault AppRole role_id; its secret_id goes in "
+        "SCHEDULE_VAULT_TOKEN. Takes precedence over Kubernetes auth.",
+    )
+    SCHEDULE_VAULT_APPROLE_MOUNT: str = Field(default="approle")
+    SCHEDULE_VAULT_NAMESPACE: str = Field(default="")
+    SCHEDULE_VAULT_TLS_VERIFY: bool = Field(default=True)
+    SA_CREDENTIAL_ENCRYPTION_KEY: Optional[str] = Field(
+        default=None,
+        description="Fernet key for SA credentials. Keep separate from MCP keys.",
+        repr=False,
+    )
+    SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS: Optional[str] = Field(
+        default=None, repr=False
     )
 
     # ── Derived ───────────────────────────────────────────────────────

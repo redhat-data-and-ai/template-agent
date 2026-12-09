@@ -25,6 +25,10 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    base_branches:
+      - main
+      - deep-agent
+      - rc-.*
     auto_incremental_review: true
     auto_pause_after_reviewed_commits: 0
     ignore_usernames:

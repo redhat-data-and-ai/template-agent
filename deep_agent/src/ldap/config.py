@@ -11,6 +11,14 @@ Optional (have sensible defaults):
                             If set, takes precedence over the DN derived from LDAP_BASE_UID.
     LDAP_GROUP_SEARCH_BASE: Override group search subtree.
                             Default: ou=adhoc,ou=managedGroups,<derived base DN>.
+    LDAP_USER_SEARCH_BASE:  Override user search subtree (service account checks).
+                            Default: cn=users,cn=accounts,<derived base DN>.
+    LDAP_SA_OBJECT_CLASS:   objectClass that marks a service account
+                            (e.g. exampleServiceAccount). Empty = not used.
+    LDAP_SA_ATTRIBUTE:      Attribute that marks a service account
+                            (e.g. employeeType). Empty = not used.
+    LDAP_SA_ATTRIBUTE_VALUE: Value of LDAP_SA_ATTRIBUTE for a service account
+                            (e.g. service).
     LDAP_CACHE_TTL_SECONDS: Redis cache TTL for membership lookups (default: 300).
 """
 
@@ -28,6 +36,10 @@ class LdapSettings(BaseSettings):
     LDAP_BIND_DN: str = Field(default="", repr=False)
     LDAP_PASSWORD: str = Field(default="", repr=False)
     LDAP_GROUP_SEARCH_BASE: str = Field(default="")
+    LDAP_USER_SEARCH_BASE: str = Field(default="")
+    LDAP_SA_OBJECT_CLASS: str = Field(default="")
+    LDAP_SA_ATTRIBUTE: str = Field(default="")
+    LDAP_SA_ATTRIBUTE_VALUE: str = Field(default="")
     LDAP_TLS_VERIFY: bool = Field(default=True)
     LDAP_CACHE_TTL_SECONDS: int = Field(default=300, ge=10, le=86400)
 
@@ -61,6 +73,15 @@ class LdapSettings(BaseSettings):
         if not base_dn:
             return ""
         return f"ou=adhoc,ou=managedGroups,{base_dn}"
+
+    def get_user_search_base(self) -> str:
+        """Return the user search base, defaulting to cn=users,cn=accounts,<baseDn>."""
+        if self.LDAP_USER_SEARCH_BASE:
+            return self.LDAP_USER_SEARCH_BASE
+        base_dn = self.derive_base_dn()
+        if not base_dn:
+            return ""
+        return f"cn=users,cn=accounts,{base_dn}"
 
 
 ldap_settings = LdapSettings()

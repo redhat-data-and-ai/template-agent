@@ -402,7 +402,7 @@ Test prompt.
 
 
 class TestValidateMcpServerApiKey:
-    """_validate_mcp_server api_key branches (RHITAIF-894).
+    """_validate_mcp_server api_key branches.
 
     Validation logs errors rather than raising, so a misconfigured MCP is
     visible at config load without failing the whole agent.

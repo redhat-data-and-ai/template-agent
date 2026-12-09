@@ -1535,7 +1535,7 @@ class TestListToolsAndFindTool:
 
 
 # ---------------------------------------------------------------------------
-# Flexible API-key placement — RHITAIF-894
+# Flexible API-key placement
 # ---------------------------------------------------------------------------
 
 

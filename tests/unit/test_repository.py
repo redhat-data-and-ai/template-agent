@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from deep_agent.src.personalization.models import ConsentRecord, Rule
 from deep_agent.src.personalization.repository import PersonalizationRepository
 
 
@@ -74,9 +73,23 @@ class TestEnsureTables:
         ):
             await repo.ensure_tables()
             assert (
-                mock_conn.execute.call_count == 5
-            )  # rules + memories + migration + preferences + consent
+                mock_conn.execute.call_count == 7
+            )  # rules + memories + migration + preferences + consent + consent_scope_migration + consent_scope_idx
             mock_conn.commit.assert_awaited_once()
+
+            from deep_agent.src.personalization.repository import (
+                CREATE_CONSENT_SCOPE_IDX,
+                CREATE_CONSENT_TABLE,
+                MIGRATE_CONSENT_SCOPE,
+            )
+
+            calls = [c.args[0] for c in mock_conn.execute.call_args_list]
+            consent_idx = calls.index(CREATE_CONSENT_TABLE)
+            migrate_idx = calls.index(MIGRATE_CONSENT_SCOPE)
+            scope_idx_idx = calls.index(CREATE_CONSENT_SCOPE_IDX)
+            assert consent_idx < migrate_idx < scope_idx_idx, (
+                "Must run: CREATE table → MIGRATE scope → CREATE scope index"
+            )
 
     @pytest.mark.asyncio
     async def test_skips_if_already_ensured(self, repo, mock_conn):
