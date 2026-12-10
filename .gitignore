@@ -52,6 +52,7 @@ coverage.xml
 cover/
 tests/workspaces/
 .benchmarks/
+.scannerwork/
 
 # Translations
 *.mo
