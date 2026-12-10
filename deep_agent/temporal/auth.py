@@ -55,10 +55,17 @@ class TemporalAuthProvider:
         self._temporal_grant_type = os.environ.get(
             "TEMPORAL_AUTH_GRANT_TYPE", "client_credentials"
         )
-        self._temporal_client_id = os.environ.get("SSO_CLIENT_ID", "")
-        self._temporal_client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
         self._temporal_username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
         self._temporal_password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
+        if (
+            self._temporal_username
+            and self._temporal_grant_type == "client_credentials"
+        ):
+            self._temporal_client_id = self._temporal_username
+            self._temporal_client_secret = self._temporal_password
+        else:
+            self._temporal_client_id = os.environ.get("SSO_CLIENT_ID", "")
+            self._temporal_client_secret = os.environ.get("SSO_CLIENT_SECRET", "")
 
         self._agent_token: str = ""
         self._agent_refresh: str = ""
