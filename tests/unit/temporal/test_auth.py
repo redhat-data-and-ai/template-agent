@@ -230,7 +230,9 @@ class TestPasswordGrant:
 
 
 class TestClientCredentialsGrant:
-    async def test_client_credentials_when_temporal_username_set(self, _auth_env, monkeypatch):
+    async def test_client_credentials_when_temporal_username_set(
+        self, _auth_env, monkeypatch
+    ):
         monkeypatch.setenv("TEMPORAL_AUTH_USERNAME", "aif-keystone-sa")
         monkeypatch.setenv("TEMPORAL_AUTH_PASSWORD", "keystone-secret")
         auth = TemporalAuthProvider()
