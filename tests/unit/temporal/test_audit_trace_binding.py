@@ -230,12 +230,13 @@ class TestRejectionCarriesTheCallersTrace:
             url = type("U", (), {"path": "/api/workflows/bad name!!/trigger"})()
             headers = {"x-trace-id": "caller-supplied-id"}
 
+        req = Req()
         with (
             patch.object(wr, "_check_temporal", lambda: None),
             patch.object(wr, "emit_audit_event") as emit,
             pytest.raises(fastapi.HTTPException),
         ):
-            await wr._require_manager(Req(), "bad name!!")
+            await wr._require_manager(req, "bad name!!")
 
         # emitted through the real emitter path, so the context must already
         # hold the caller's id by the time the event is built
