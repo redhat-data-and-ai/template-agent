@@ -71,6 +71,9 @@ class NotificationInput(BaseModel):
     agent_org: str = ""
     agent_name: str = ""
     notification_config: dict = Field(default_factory=dict)
+    # Optional with a default on purpose: an in-flight workflow replaying
+    # from a history written before this field must still deserialise.
+    auth: RunAuth | None = None
 
 
 class WorkflowState(BaseModel):

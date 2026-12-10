@@ -395,6 +395,39 @@ class TestGetToken:
         await broker.get_token(ALICE, "team-bot")
         sso.refresh.assert_awaited_once_with("rt")
 
+    async def test_cache_hit_emits_no_audit_event(self, broker, cipher, sso):
+        """RHITAIF-2076 volume guard.
+
+        get_token runs on every activity, and a 30-minute workflow polls
+        every five seconds. Auditing cache hits would be hundreds of events
+        per run against a cluster-wide index, so only a real SSO round trip
+        may emit.
+        """
+        await self._registered(broker, cipher, sso)
+
+        with patch("deep_agent.temporal.identity.broker.emit_audit_event") as emit:
+            await broker.get_token(ALICE, "team-bot")  # cold: hits SSO
+            acquired = [c.args[0] for c in emit.call_args_list]
+
+            emit.reset_mock()
+            await broker.get_token(ALICE, "team-bot")  # cached
+            await broker.get_token(ALICE, "team-bot")  # cached
+            cached_calls = emit.call_args_list
+
+        assert acquired == ["temporal_sa_token_acquired"]
+        assert cached_calls == []
+
+    async def test_unregistered_sa_is_audited_as_failure(self, broker):
+        with (
+            patch("deep_agent.temporal.identity.broker.emit_audit_event") as emit,
+            pytest.raises(SALoginFailed),
+        ):
+            await broker.get_token(ALICE, "never-registered")
+
+        assert emit.call_args.args[0] == "temporal_sa_token_failed"
+        assert emit.call_args.kwargs["reason"] == "not_registered"
+        assert emit.call_args.kwargs["outcome"] == "failure"
+
     async def test_refresh_failure_falls_back_to_fresh_login(self, broker, cipher, sso):
         await self._registered(broker, cipher, sso)
         sso.login.return_value = _bundle(ttl=10)

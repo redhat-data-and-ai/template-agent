@@ -16,10 +16,20 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.errors import IdentityError
 
 router = APIRouter(prefix="/api/schedules/service-accounts", tags=["service-accounts"])
+
+# Audit event types for service-account lifecycle (RHITAIF-2076). The caller
+# is filled in by the emitter from the context the Temporal authorizer binds.
+#
+# `ciphertext` is never passed: it is the encrypted {username, password} and
+# the key name is not on the emitter's redaction list.
+_SA_REGISTERED = "temporal_sa_registered"
+_SA_ROTATED = "temporal_sa_rotated"
+_SA_REMOVED = "temporal_sa_removed"
 
 
 class RegisterServiceAccountRequest(BaseModel):
@@ -48,6 +58,7 @@ async def register_service_account(
     """Login test, SA check, then store."""
     caller = await identity.authorizer.developer(request)
     record = await identity.broker.register(body.sa_name, body.ciphertext, caller.owner)
+    emit_audit_event(_SA_REGISTERED, sa_name=record.sa_name, outcome="success")
     return {"sa_name": record.sa_name}
 
 
@@ -66,6 +77,7 @@ async def rotate_service_account(
     """Same checks as register."""
     caller = await identity.authorizer.developer(request)
     await identity.broker.update(sa_name, body.ciphertext, caller.owner)
+    emit_audit_event(_SA_ROTATED, sa_name=sa_name, outcome="success")
     return {"sa_name": sa_name}
 
 
@@ -74,4 +86,5 @@ async def delete_service_account(request: Request, sa_name: str) -> dict[str, st
     """Delete one of the caller's SAs."""
     caller = await identity.authorizer.developer(request)
     await identity.broker.remove(sa_name, caller.owner)
+    emit_audit_event(_SA_REMOVED, sa_name=sa_name, outcome="success")
     return {"sa_name": sa_name, "status": "deleted"}

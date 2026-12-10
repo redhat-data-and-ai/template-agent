@@ -33,6 +33,7 @@ from deep_agent.headless.interrupts import (
     extract_interrupts,
 )
 from deep_agent.headless.policy import ApprovePolicy
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
@@ -173,6 +174,55 @@ def extract_output(state: dict[str, Any]) -> str:
         if text := _message_text(content):
             return text
     return ""
+
+
+# Audit event for an unattended approval decision. A headless run approves
+# tool calls with nobody at the keyboard, so "who approved what tool" has no
+# other record -- the decision is not a tool call and so never reaches
+# AuditMiddleware.
+_HITL_DECISION = "temporal_headless_approval_decision"
+
+# Tool names on the deny path come straight from the interrupt payload, so
+# they are model-generated, not drawn from a fixed set. The emitter redacts
+# by key name and never truncates a value, so the cap has to happen here.
+_MAX_TOOL_NAME_LEN = 64
+_MAX_TOOLS_LOGGED = 20
+
+
+def _safe_tool_names(tools: tuple[str, ...]) -> list[str]:
+    """Bounded, sorted tool names fit to leave the process."""
+    capped = [str(t)[:_MAX_TOOL_NAME_LEN] for t in sorted(tools)[:_MAX_TOOLS_LOGGED]]
+    if len(tools) > _MAX_TOOLS_LOGGED:
+        capped.append(f"...{len(tools) - _MAX_TOOLS_LOGGED} more")
+    return capped
+
+
+def _audit_decision(
+    decision: Decision, thread_id: str, run_id: str, approvals: int
+) -> None:
+    """Record one auto-approve outcome: approved, or stopped and why.
+
+    Tool names only, capped. The interrupt payload carries the tool's
+    arguments, which are model-generated free text, so they never go near
+    the emitter.
+
+    ``run_id`` is here so a retried Temporal activity re-deciding the same
+    interrupt can be told apart from a genuinely new decision.
+    """
+    details: dict[str, object] = {
+        "thread_id": thread_id,
+        "run_id": run_id,
+        "approved": decision.approve,
+        "tools": _safe_tool_names(decision.tools),
+        "stop_reason": (decision.stop_reason.value if decision.stop_reason else None),
+        "approvals_so_far": approvals,
+        "outcome": "success" if decision.approve else "denied",
+    }
+    # _stop() never sets action_count, so on a denial it is structurally 0
+    # rather than measured; reporting it there would be noise.
+    if decision.approve:
+        details["action_count"] = decision.action_count
+    emit_audit_event(_HITL_DECISION, **details)
 
 
 class HeadlessRunner:
@@ -390,7 +440,7 @@ class HeadlessRunner:
                 )
                 break
 
-            decision = await self._decide(req, thread_id, approvals)
+            decision = await self._decide(req, thread_id, current, approvals)
             if not decision.approve:
                 result = RunResult(
                     thread_id,
@@ -438,6 +488,13 @@ class HeadlessRunner:
         yield RunEvent("finished", result.run_id, result=result)
 
     async def _decide(
+        self, req: HeadlessRequest, thread_id: str, run_id: str, approvals: int
+    ) -> Decision:
+        decision = await self._decide_inner(req, thread_id, approvals)
+        _audit_decision(decision, thread_id, run_id, approvals)
+        return decision
+
+    async def _decide_inner(
         self, req: HeadlessRequest, thread_id: str, approvals: int
     ) -> Decision:
         if not req.auto_approve:

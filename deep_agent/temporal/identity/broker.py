@@ -18,6 +18,7 @@ from typing import Any
 
 import structlog
 
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.identity.cipher import CredentialCipher
 from deep_agent.temporal.identity.entities import (
     Owner,
@@ -39,6 +40,16 @@ from deep_agent.temporal.identity.vault import SecretStore
 from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 
 logger = structlog.get_logger()
+
+# Audit event types for service-account token acquisition (RHITAIF-2076).
+#
+# get_token() runs on every activity, so only the paths that actually reach
+# SSO emit. A cache hit emits nothing: a 30-minute workflow polls every five
+# seconds, and auditing those would be hundreds of events per run against a
+# cluster-wide Sumo index. One event per token lifetime, not per call.
+_SA_TOKEN_ACQUIRED = "temporal_sa_token_acquired"
+_SA_TOKEN_REFRESHED = "temporal_sa_token_refreshed"
+_SA_TOKEN_FAILED = "temporal_sa_token_failed"
 
 ClaimsDecoder = Callable[[str], dict[str, Any]]
 CacheKey = tuple[str, str]  # (owner sub, sa_name)
@@ -174,6 +185,12 @@ class CredentialBroker:
                 logger.warning(
                     "sa_not_registered", sa_name=sa_name, user=owner.vault_user
                 )
+                emit_audit_event(
+                    _SA_TOKEN_FAILED,
+                    sa_name=sa_name,
+                    reason="not_registered",
+                    outcome="failure",
+                )
                 raise SALoginFailed("Service account is not registered")
             fingerprint = _fingerprint(record.ciphertext)
             if self._fingerprints.get(key) != fingerprint:
@@ -183,6 +200,15 @@ class CredentialBroker:
                 return cached
             generation = self._generation[key]
             bundle = await self._refresh(cached) if cached else None
+            if bundle is not None:
+                # Emitted here rather than inside _refresh so the method
+                # keeps its signature: the owner and SA name are only in
+                # scope at this level.
+                emit_audit_event(
+                    _SA_TOKEN_REFRESHED,
+                    sa_name=sa_name,
+                    outcome="success",
+                )
             if bundle is None:
                 bundle, fingerprint = await self._fresh_login(owner, sa_name, record)
             # Removed or rotated locally while we awaited? Don't cache a stale
@@ -215,9 +241,21 @@ class CredentialBroker:
         done at registration and when a schedule is created or its SA changed,
         not on every run.
         """
-        decrypted = self._cipher.decrypt(record.ciphertext)
-        bundle = await self._sso.login(decrypted.credentials)
-        await self._claims(bundle)  # token must be for this agent's realm
+        try:
+            decrypted = self._cipher.decrypt(record.ciphertext)
+            bundle = await self._sso.login(decrypted.credentials)
+            await self._claims(bundle)  # token must be for this agent's realm
+        except Exception as exc:
+            # Never the exception message: an SSO error body can echo the
+            # submitted credentials back. Type only.
+            emit_audit_event(
+                _SA_TOKEN_FAILED,
+                sa_name=sa_name,
+                reason="login_rejected",
+                error_type=type(exc).__name__,
+                outcome="failure",
+            )
+            raise
         ciphertext = record.ciphertext
         if decrypted.used_previous_key:
             rewritten = await asyncio.to_thread(
@@ -229,6 +267,11 @@ class CredentialBroker:
             )
             ciphertext = rewritten or ciphertext  # our own rewrite isn't a rotation
         logger.info("sa_login_succeeded", sa_name=sa_name, user=owner.vault_user)
+        emit_audit_event(
+            _SA_TOKEN_ACQUIRED,
+            sa_name=sa_name,
+            outcome="success",
+        )
         return bundle, _fingerprint(ciphertext)
 
     # ── Key rotation ─────────────────────────────────────────────────────────
@@ -301,6 +344,7 @@ class CredentialBroker:
             logger.warning(
                 "sa_test_connection_failed", sa_name=sa_name, caller=caller.sub
             )
+            _audit_sa_verification_failed(sa_name, caller, "credentials_rejected")
             raise TestConnectionFailed() from None
         try:
             await self._verifier.verify(await self._claims(bundle))
@@ -308,6 +352,7 @@ class CredentialBroker:
             logger.warning(
                 "sa_token_realm_mismatch", sa_name=sa_name, caller=caller.sub
             )
+            _audit_sa_verification_failed(sa_name, caller, "realm_mismatch")
             raise TestConnectionFailed() from None
         except Exception as exc:
             logger.warning(
@@ -315,6 +360,9 @@ class CredentialBroker:
                 sa_name=sa_name,
                 caller=caller.sub,
                 reason=type(exc).__name__,
+            )
+            _audit_sa_verification_failed(
+                sa_name, caller, "not_a_service_account", type(exc).__name__
             )
             raise
 
@@ -324,6 +372,25 @@ class CredentialBroker:
             return await asyncio.to_thread(self._decode_claims, bundle.access_token)
         except Exception as exc:
             raise SALoginFailed("SA token is not valid for this agent's realm") from exc
+
+
+def _audit_sa_verification_failed(
+    sa_name: str, caller: Owner, reason: str, error_type: str | None = None
+) -> None:
+    """Record a rejected credential at registration or rotation.
+
+    Registration and rotation test the credentials by logging in to SSO, so
+    a rejection here is a failed token acquisition. Without this, a refused
+    credential left only a structlog warning while every success produced an
+    audit record -- an asymmetry an auditor reads as "nobody ever failed".
+    """
+    emit_audit_event(
+        _SA_TOKEN_FAILED,
+        sa_name=sa_name,
+        reason=reason,
+        error_type=error_type,
+        outcome="failure",
+    )
 
 
 def _key(owner: Owner, sa_name: str) -> CacheKey:
