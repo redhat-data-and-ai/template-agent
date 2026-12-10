@@ -80,6 +80,21 @@ jobs:
           # Use this branch's scanner settings for both analyses
           cp sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
 
+      # Tests run before any SonarQube credential exists, so dependency
+      # installation and test code never have access to it.
+      - name: Setup Python with uv
+        uses: ./.github/actions/setup-python-uv
+        with:
+          python-version: "3.14"
+
+      - name: Run unit tests with coverage
+        run: |
+          source .venv/bin/activate
+          pytest tests/unit -m "not e2e and not slow" --cov=deep_agent --cov-report=xml
+
+      - name: Stash coverage report
+        run: mv coverage.xml "$RUNNER_TEMP/coverage.xml"
+
       - name: Wait for SonarQube server to be ready
         run: |
           for i in $(seq 1 60); do
@@ -91,59 +106,74 @@ jobs:
           echo "::error::SonarQube did not become ready within 5 minutes"
           exit 1
 
-      - name: Provision analysis token
+      - name: Configure SonarQube
+        env:
+          PROFILE_FILE: .github/sonarqube/python-quality-profile.xml
+          PROFILE_NAME: Sonar way (pinned)
+          SCANNER_LOGIN: ci-scanner
         run: |
-          # Rotate the default admin password (required before API use on fresh installs)
-          NEW_PASS="$(openssl rand -hex 16)Aa1!"
-          echo "::add-mask::$NEW_PASS"
+          # Admin credentials are only used inside this step. Later steps get a
+          # token for a separate non-admin user that can only run analyses.
           # Auth is passed via an Authorization header (built from variables)
           # rather than `curl -u`, so secret scanners don't flag it.
           DEFAULT_AUTH="Authorization: Basic $(printf '%s:%s' admin admin | base64 -w0)"
+          ADMIN_PASS="$(openssl rand -hex 16)Aa1!"
+          echo "::add-mask::$ADMIN_PASS"
+          # Rotate the default admin password (required before API use on fresh installs)
           curl -fsS -H "$DEFAULT_AUTH" -X POST "$SONAR_HOST_URL/api/users/change_password" \
             --data-urlencode "login=admin" \
             --data-urlencode "previousPassword=admin" \
-            --data-urlencode "password=$NEW_PASS"
-
-          ADMIN_B64=$(printf '%s:%s' admin "$NEW_PASS" | base64 -w0)
+            --data-urlencode "password=$ADMIN_PASS"
+          ADMIN_B64=$(printf '%s:%s' admin "$ADMIN_PASS" | base64 -w0)
           echo "::add-mask::$ADMIN_B64"
-          TOKEN=$(curl -fsS -H "Authorization: Basic $ADMIN_B64" -X POST "$SONAR_HOST_URL/api/user_tokens/generate" \
-            --data-urlencode "name=ci-${GITHUB_RUN_ID}" | jq -r '.token')
-          [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] || { echo "::error::Failed to generate token"; exit 1; }
-          echo "::add-mask::$TOKEN"
-          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          ADMIN_AUTH="Authorization: Basic $ADMIN_B64"
 
           # By default Sonar way skips the coverage and duplication conditions
           # when fewer than 20 lines changed. Disable that so every PR must meet
           # the 80% new-code coverage and 3% duplication thresholds.
-          curl -fsS -H "Authorization: Basic $ADMIN_B64" -X POST "$SONAR_HOST_URL/api/settings/set" \
+          curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/settings/set" \
             --data-urlencode "key=sonar.qualitygate.ignoreSmallChanges" \
             --data-urlencode "value=false"
-          SMALL=$(curl -fsS -H "Authorization: Basic $ADMIN_B64" -G "$SONAR_HOST_URL/api/settings/values" \
+          SMALL=$(curl -fsS -H "$ADMIN_AUTH" -G "$SONAR_HOST_URL/api/settings/values" \
             --data-urlencode "keys=sonar.qualitygate.ignoreSmallChanges" | jq -r '.settings[0].value')
           [ "$SMALL" = "false" ] || { echo "::error::Failed to disable small-change exemption"; exit 1; }
           echo "Small-change exemption disabled"
 
-      - name: Load Python quality profile
-        env:
-          PROFILE_FILE: .github/sonarqube/python-quality-profile.xml
-          PROFILE_NAME: Sonar way (pinned)
-        run: |
           # SonarQube 26.x defaults Python to the smaller "Sonar way core" profile.
           # Load the full classic "Sonar way" Python rule set from the repo and
           # make it the default. Rules from commercial-only analyzers in the file
           # are skipped automatically by the Community Build.
-          AUTH="Authorization: Bearer $SONAR_TOKEN"
-          curl -fsS -H "$AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/restore" \
+          curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/restore" \
             -F "backup=@$PROFILE_FILE" | jq -c '{profile: .profile.name, ruleSuccesses, ruleFailures}'
-          curl -fsS -H "$AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/set_default" \
+          curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/set_default" \
             --data-urlencode "language=py" \
             --data-urlencode "qualityProfile=$PROFILE_NAME"
-          DEFAULT=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/qualityprofiles/search" \
+          DEFAULT=$(curl -fsS -H "$ADMIN_AUTH" -G "$SONAR_HOST_URL/api/qualityprofiles/search" \
             --data-urlencode "language=py" --data-urlencode "defaults=true" | jq -c '.profiles[0] | {name, activeRuleCount}')
           echo "Default Python profile: $DEFAULT"
           [ "$(echo "$DEFAULT" | jq -r '.name')" = "$PROFILE_NAME" ] \
             && [ "$(echo "$DEFAULT" | jq -r '.activeRuleCount')" -gt 0 ] \
             || { echo "::error::Failed to load Python quality profile"; exit 1; }
+
+          # Non-admin analysis user: may only run analyses and create the project
+          SCANNER_PASS="$(openssl rand -hex 16)Aa1!"
+          echo "::add-mask::$SCANNER_PASS"
+          curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/users/create" \
+            --data-urlencode "login=$SCANNER_LOGIN" \
+            --data-urlencode "name=CI Scanner" \
+            --data-urlencode "password=$SCANNER_PASS" > /dev/null
+          for PERM in scan provisioning; do
+            curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/permissions/add_user" \
+              --data-urlencode "login=$SCANNER_LOGIN" \
+              --data-urlencode "permission=$PERM"
+          done
+          TOKEN=$(curl -fsS -H "$ADMIN_AUTH" -X POST "$SONAR_HOST_URL/api/user_tokens/generate" \
+            --data-urlencode "login=$SCANNER_LOGIN" \
+            --data-urlencode "name=ci-${GITHUB_RUN_ID}" | jq -r '.token')
+          [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] || { echo "::error::Failed to generate analysis token"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "Analysis token issued for non-admin user '$SCANNER_LOGIN'"
 
       - name: Check out baseline commit
         run: git checkout --quiet --detach "${{ steps.baseline.outputs.base_sha }}"
@@ -156,6 +186,7 @@ jobs:
             -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
             -Dsonar.projectName=${{ env.SONAR_PROJECT_KEY }}
             -Dsonar.projectVersion=baseline
+            -Dsonar.working.directory=${{ runner.temp }}/scannerwork-baseline
             -Dsonar.qualitygate.wait=false
 
       - name: Create squashed head commit
@@ -172,16 +203,11 @@ jobs:
           git diff --quiet "${{ steps.baseline.outputs.head_sha }}" HEAD \
             || { echo "::error::Squashed tree does not match head"; exit 1; }
           git --no-pager diff --stat "${{ steps.baseline.outputs.base_sha }}" HEAD | tail -1
-
-      - name: Setup Python with uv
-        uses: ./.github/actions/setup-python-uv
-        with:
-          python-version: "3.14"
-
-      - name: Run unit tests with coverage
-        run: |
-          source .venv/bin/activate
-          pytest tests/unit -m "not e2e and not slow" --cov=deep_agent --cov-report=xml
+          # Restore the coverage report produced from the head code
+          mv "$RUNNER_TEMP/coverage.xml" coverage.xml
+          # The head scan writes its task report to its own working directory;
+          # make sure nothing stale is there so the summary only sees this run
+          rm -rf "$RUNNER_TEMP/scannerwork-head"
 
       - name: SonarQube analysis and quality gate
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
@@ -191,6 +217,7 @@ jobs:
             -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
             -Dsonar.projectName=${{ env.SONAR_PROJECT_KEY }}
             -Dsonar.projectVersion=head-${{ steps.baseline.outputs.head_sha }}
+            -Dsonar.working.directory=${{ runner.temp }}/scannerwork-head
             -Dsonar.qualitygate.wait=true
 
       - name: Quality gate summary
@@ -198,51 +225,85 @@ jobs:
         continue-on-error: true  # reporting only; the gate is enforced by the scan step
         run: |
           AUTH="Authorization: Bearer $SONAR_TOKEN"
-          GATE=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/qualitygates/project_status" \
-            --data-urlencode "projectKey=$SONAR_PROJECT_KEY") || exit 0
-          ISSUES=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/issues/search" \
-            --data-urlencode "components=$SONAR_PROJECT_KEY" \
-            --data-urlencode "inNewCodePeriod=true" \
-            --data-urlencode "resolved=false" \
-            --data-urlencode "ps=500")
-          HOTSPOTS=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/hotspots/search" \
-            --data-urlencode "project=$SONAR_PROJECT_KEY" \
-            --data-urlencode "inNewCodePeriod=true" \
-            --data-urlencode "status=TO_REVIEW" \
-            --data-urlencode "ps=500")
+          api() { curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/$1" "${@:2}"; }
+          out() { echo "$@" >> "$GITHUB_STEP_SUMMARY"; }
+          ROW='"| `\(.rule // .ruleKey)` | `\(.component | ltrimstr($key)):\(.line // "-")` | \(.message | gsub("\\|"; "\\|")) |"'
 
-          {
-            echo "### SonarQube Quality Gate (Sonar way): $(echo "$GATE" | jq -r '.projectStatus.status')"
-            echo ""
-            echo "| Condition | Actual | Threshold | Status |"
-            echo "|-----------|--------|-----------|--------|"
+          # Only report the head analysis: its task id is written by the head scan
+          # into its own working directory (the baseline uses a separate one)
+          REPORT="$RUNNER_TEMP/scannerwork-head/report-task.txt"
+          if [ ! -f "$REPORT" ]; then
+            out "### SonarQube Quality Gate (Sonar way): NOT EVALUATED"
+            out ""
+            out "No head analysis ran: the job stopped before the head scan was submitted. See the failed step above."
+            echo "::warning::No SonarQube head analysis ran"
+            exit 0
+          fi
+          CE_TASK=$(sed -n 's/^ceTaskId=//p' "$REPORT")
+          TASK=$(api ce/task --data-urlencode "id=$CE_TASK") || TASK='{}'
+          ANALYSIS_ID=$(echo "$TASK" | jq -r '.task.analysisId // empty')
+          if [ -z "$ANALYSIS_ID" ]; then
+            out "### SonarQube Quality Gate (Sonar way): NOT EVALUATED"
+            out ""
+            out "The head analysis was submitted but not processed (task status: $(echo "$TASK" | jq -r '.task.status // "unknown"'))."
+            exit 0
+          fi
+
+          # 1. Gate result first, so it is published even if later requests fail
+          if GATE=$(api qualitygates/project_status --data-urlencode "analysisId=$ANALYSIS_ID"); then
+            out "### SonarQube Quality Gate (Sonar way): $(echo "$GATE" | jq -r '.projectStatus.status')"
+            out ""
+            out "| Condition | Actual | Threshold | Status |"
+            out "|-----------|--------|-----------|--------|"
             echo "$GATE" | jq -r '.projectStatus.conditions[] |
-              "| `\(.metricKey)` | \(.actualValue // "-") | \(.comparator) \(.errorThreshold) | \(.status) |"'
+              "| `\(.metricKey)` | \(.actualValue // "-") | \(.comparator) \(.errorThreshold) | \(.status) |"' >> "$GITHUB_STEP_SUMMARY"
+          else
+            out "### SonarQube Quality Gate (Sonar way): status unavailable"
+            out ""
+            out "_Could not retrieve the gate status for analysis $ANALYSIS_ID; see the scan step log._"
+          fi
 
-            if [ "$(echo "$ISSUES" | jq '.paging.total')" -gt 0 ]; then
-              echo ""
-              echo "#### New issues"
-              echo "| Rule | Location | Message |"
-              echo "|------|----------|---------|"
-              echo "$ISSUES" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.issues[] |
-                "| `\(.rule)` | `\(.component | ltrimstr($key)):\(.line // "-")` | \(.message | gsub("\\|"; "\\|")) |"'
-            fi
+          # 2. Findings, each section reported independently
+          report_section() {  # $1=title  $2=json  $3=array field
+            local total shown
+            total=$(echo "$2" | jq '.paging.total')
+            shown=$(echo "$2" | jq ".$3 | length")
+            [ "$total" -gt 0 ] || return 0
+            out ""
+            out "#### $1 ($total)"
+            [ "$shown" -lt "$total" ] && out "_Showing the first $shown of $total._"
+            out "| Rule | Location | Message |"
+            out "|------|----------|---------|"
+            echo "$2" | jq -r --arg key "$SONAR_PROJECT_KEY:" ".$3[] | $ROW" >> "$GITHUB_STEP_SUMMARY"
+          }
 
-            if [ "$(echo "$HOTSPOTS" | jq '.paging.total')" -gt 0 ]; then
-              echo ""
-              echo "#### New security hotspots (unreviewed)"
-              echo "| Rule | Location | Message |"
-              echo "|------|----------|---------|"
-              echo "$HOTSPOTS" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.hotspots[] |
-                "| `\(.ruleKey)` | `\(.component | ltrimstr($key)):\(.line // "-")` | \(.message | gsub("\\|"; "\\|")) |"'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          if ISSUES=$(api issues/search \
+                --data-urlencode "components=$SONAR_PROJECT_KEY" \
+                --data-urlencode "inNewCodePeriod=true" \
+                --data-urlencode "resolved=false" \
+                --data-urlencode "ps=500"); then
+            report_section "New issues" "$ISSUES" issues
+            echo "$ISSUES" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.issues[] |
+              "::error file=\(.component | ltrimstr($key)),line=\(.line // 1)::[\(.rule)] \(.message)"'
+          else
+            out ""
+            out "#### New issues"
+            out "_Unavailable: could not retrieve new issues._"
+          fi
 
-          # Inline annotations on the PR diff
-          echo "$ISSUES" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.issues[] |
-            "::error file=\(.component | ltrimstr($key)),line=\(.line // 1)::[\(.rule)] \(.message)"'
-          echo "$HOTSPOTS" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.hotspots[] |
-            "::warning file=\(.component | ltrimstr($key)),line=\(.line // 1)::[Security hotspot \(.ruleKey)] \(.message)"'
+          if HOTSPOTS=$(api hotspots/search \
+                --data-urlencode "project=$SONAR_PROJECT_KEY" \
+                --data-urlencode "inNewCodePeriod=true" \
+                --data-urlencode "status=TO_REVIEW" \
+                --data-urlencode "ps=500"); then
+            report_section "New security hotspots (unreviewed)" "$HOTSPOTS" hotspots
+            echo "$HOTSPOTS" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.hotspots[] |
+              "::warning file=\(.component | ltrimstr($key)),line=\(.line // 1)::[Security hotspot \(.ruleKey)] \(.message)"'
+          else
+            out ""
+            out "#### New security hotspots"
+            out "_Unavailable: could not retrieve new security hotspots._"
+          fi
 
   build-and-push:
     needs: sonarqube
