@@ -363,7 +363,7 @@ class Settings(BaseSettings):
         return agent_config.get_name()
 
     @property
-    def agent_public_base_url(self) -> str:
+    def resolved_public_base_url(self) -> str:
         """Public base URL for MCP OAuth connect/callback endpoints."""
         if self.AGENT_PUBLIC_BASE_URL:
             return self.AGENT_PUBLIC_BASE_URL.rstrip("/")
@@ -372,14 +372,14 @@ class Settings(BaseSettings):
     @property
     def is_dev_public_url(self) -> bool:
         """True when the public base URL is an allowed local HTTP dev endpoint."""
-        parsed = urlparse(self.agent_public_base_url)
+        parsed = urlparse(self.resolved_public_base_url)
         hostname = parsed.hostname or ""
         return parsed.scheme == "http" and (
             hostname in _DEV_PUBLIC_HOSTS or hostname.endswith(".localhost")
         )
 
     @property
-    def ui_origin(self) -> str | None:
+    def resolved_ui_origin(self) -> str | None:
         """Origin for postMessage in OAuth callback HTML.
 
         Returns the configured UI_ORIGIN, or falls back to
@@ -396,7 +396,7 @@ class Settings(BaseSettings):
     @property
     def oauth_callback_url(self) -> str:
         """Canonical OAuth redirect URI derived from AGENT_PUBLIC_BASE_URL."""
-        return f"{self.agent_public_base_url}/mcp/oauth/callback"
+        return f"{self.resolved_public_base_url}/mcp/oauth/callback"
 
     @property
     def database_uri(self) -> str:

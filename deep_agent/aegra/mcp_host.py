@@ -95,6 +95,41 @@ def _get_enabled_server(mcp_name: str) -> dict[str, Any]:
     return entry
 
 
+def _raise_missing_bearer(mcp_name: str, auth_mode: str) -> None:
+    """Raise the HTTP error for a required MCP credential that is missing."""
+    if auth_mode in ("oauth", "dcr"):
+        logger.info(
+            "[%s] no %s bearer token in host proxy — authorization required",
+            mcp_name,
+            auth_mode,
+        )
+        raise _authorization_required(mcp_name)
+
+    if auth_mode == "sso":
+        logger.info(
+            "[%s] missing SSO bearer token in host proxy",
+            mcp_name,
+        )
+        raise HTTPException(
+            status_code=401,
+            detail="Missing Authorization bearer token for SSO MCP access",
+        )
+
+    if auth_mode in ("api_key", "bearer", "basic"):
+        logger.info(
+            "[%s] %s credential not configured on agent — host proxy blocked",
+            mcp_name,
+            auth_mode,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"MCP '{mcp_name}' {auth_mode} credential is not configured "
+                "on the agent"
+            ),
+        )
+
+
 async def _resolve_bearer(
     mcp_name: str,
     entry: dict[str, Any],
@@ -117,41 +152,8 @@ async def _resolve_bearer(
         )
         raise _authorization_required(mcp_name) from None
 
-    if not auth_required:
-        return bearer
-
-    if auth_mode in ("oauth", "dcr") and not bearer:
-        logger.info(
-            "[%s] no %s bearer token in host proxy — authorization required",
-            mcp_name,
-            auth_mode,
-        )
-        raise _authorization_required(mcp_name)
-
-    if auth_mode == "sso" and not bearer:
-        logger.info(
-            "[%s] missing SSO bearer token in host proxy",
-            mcp_name,
-        )
-        raise HTTPException(
-            status_code=401,
-            detail="Missing Authorization bearer token for SSO MCP access",
-        )
-
-    if auth_mode in ("api_key", "bearer", "basic") and not bearer:
-        logger.info(
-            "[%s] %s credential not configured on agent — host proxy blocked",
-            mcp_name,
-            auth_mode,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"MCP '{mcp_name}' {auth_mode} credential is not configured "
-                "on the agent"
-            ),
-        )
-
+    if auth_required and not bearer:
+        _raise_missing_bearer(mcp_name, auth_mode)
     return bearer
 
 
