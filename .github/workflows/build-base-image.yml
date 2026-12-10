@@ -112,6 +112,39 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
+          # By default Sonar way skips the coverage and duplication conditions
+          # when fewer than 20 lines changed. Disable that so every PR must meet
+          # the 80% new-code coverage and 3% duplication thresholds.
+          curl -fsS -H "Authorization: Basic $ADMIN_B64" -X POST "$SONAR_HOST_URL/api/settings/set" \
+            --data-urlencode "key=sonar.qualitygate.ignoreSmallChanges" \
+            --data-urlencode "value=false"
+          SMALL=$(curl -fsS -H "Authorization: Basic $ADMIN_B64" -G "$SONAR_HOST_URL/api/settings/values" \
+            --data-urlencode "keys=sonar.qualitygate.ignoreSmallChanges" | jq -r '.settings[0].value')
+          [ "$SMALL" = "false" ] || { echo "::error::Failed to disable small-change exemption"; exit 1; }
+          echo "Small-change exemption disabled"
+
+      - name: Load Python quality profile
+        env:
+          PROFILE_FILE: .github/sonarqube/python-quality-profile.xml
+          PROFILE_NAME: Sonar way (pinned)
+        run: |
+          # SonarQube 26.x defaults Python to the smaller "Sonar way core" profile.
+          # Load the full classic "Sonar way" Python rule set from the repo and
+          # make it the default. Rules from commercial-only analyzers in the file
+          # are skipped automatically by the Community Build.
+          AUTH="Authorization: Bearer $SONAR_TOKEN"
+          curl -fsS -H "$AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/restore" \
+            -F "backup=@$PROFILE_FILE" | jq -c '{profile: .profile.name, ruleSuccesses, ruleFailures}'
+          curl -fsS -H "$AUTH" -X POST "$SONAR_HOST_URL/api/qualityprofiles/set_default" \
+            --data-urlencode "language=py" \
+            --data-urlencode "qualityProfile=$PROFILE_NAME"
+          DEFAULT=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/qualityprofiles/search" \
+            --data-urlencode "language=py" --data-urlencode "defaults=true" | jq -c '.profiles[0] | {name, activeRuleCount}')
+          echo "Default Python profile: $DEFAULT"
+          [ "$(echo "$DEFAULT" | jq -r '.name')" = "$PROFILE_NAME" ] \
+            && [ "$(echo "$DEFAULT" | jq -r '.activeRuleCount')" -gt 0 ] \
+            || { echo "::error::Failed to load Python quality profile"; exit 1; }
+
       - name: Check out baseline commit
         run: git checkout --quiet --detach "${{ steps.baseline.outputs.base_sha }}"
 
