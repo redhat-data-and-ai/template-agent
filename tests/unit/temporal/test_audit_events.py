@@ -406,6 +406,7 @@ class TestScheduleRouteEvents:
 
         from deep_agent.aegra import workflow_routes as wr
 
+        handler = getattr(wr, route)
         with (
             patch.object(
                 wr,
@@ -418,7 +419,7 @@ class TestScheduleRouteEvents:
             patch.object(wr, "emit_audit_event") as emit,
             pytest.raises(fastapi.HTTPException) as exc,
         ):
-            await getattr(wr, route)(None, "daily")
+            await handler(None, "daily")
 
         assert exc.value.status_code == 503
         assert emit.call_args.args[0] == event
@@ -988,6 +989,7 @@ class TestOneActorFieldEverywhere:
         clear_audit_context()
         req = MagicMock(headers={"authorization": "Bearer ok"})
         claims = {"sub": "sub-abc", "preferred_username": "   "}
+        resolver = CallerResolver()
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
             patch("deep_agent.aegra.auth._decode_token", return_value=claims),
@@ -998,7 +1000,7 @@ class TestOneActorFieldEverywhere:
             patch("deep_agent.temporal.identity.authorizer.emit_audit_event") as emit,
             pytest.raises(AccessDenied),
         ):
-            await CallerResolver().resolve(req)
+            await resolver.resolve(req)
 
         assert emit.call_args.kwargs["reason"] == "ldap_role_denied"
         assert get_audit_context()["user"] == "sub-abc"
@@ -1276,14 +1278,15 @@ class TestNotificationEvents:
                 return_value=sent,
             ),
         ):
+            inp = self._inp()
             if sent:
-                await activities.send_notification(self._inp())
+                await activities.send_notification(inp)
             else:
                 # A failed send raises non-retryably. Asserted rather than
                 # merely tolerated: the audit event has to be emitted before
                 # that raise, and dropping the raise should fail a test too.
                 with pytest.raises(ApplicationError):
-                    await activities.send_notification(self._inp())
+                    await activities.send_notification(inp)
         return emit
 
     async def test_a_sent_notification_is_audited(self):
@@ -1402,6 +1405,13 @@ class TestNotificationEvents:
         from deep_agent.temporal import activities
 
         info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        inp = self._inp(
+            notification_config={
+                "channels": ["email"],
+                "on_failure": True,
+                "email_recipients": "",
+            }
+        )
         with (
             patch.object(activities.activity, "info", return_value=info),
             patch.object(activities, "emit_audit_event") as emit,
@@ -1412,15 +1422,7 @@ class TestNotificationEvents:
             ) as send,
             pytest.raises(ApplicationError),
         ):
-            await activities.send_notification(
-                self._inp(
-                    notification_config={
-                        "channels": ["email"],
-                        "on_failure": True,
-                        "email_recipients": "",
-                    }
-                )
-            )
+            await activities.send_notification(inp)
         assert emit.call_args.args[0] == "temporal_notification_failed"
         assert emit.call_args.kwargs["recipient_count"] == 0
         send.assert_called_once()  # behaviour unchanged: the notifier still runs
@@ -1553,6 +1555,7 @@ class TestExecutionLifecycleEvents:
             pass
 
         info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
+        call = self._call()
         with (
             patch.object(activities.activity, "info", return_value=info),
             patch.object(
@@ -1561,7 +1564,7 @@ class TestExecutionLifecycleEvents:
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
-            await activities.run_agent_headless(self._call())
+            await activities.run_agent_headless(call)
 
         starts = [
             c for c in emit.call_args_list if c.args[0].endswith("execution_started")
@@ -1594,6 +1597,7 @@ class TestExecutionLifecycleEvents:
             pass
 
         info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=attempt)
+        call = self._call()
         with (
             patch.object(activities.activity, "info", return_value=info),
             patch.object(
@@ -1602,7 +1606,7 @@ class TestExecutionLifecycleEvents:
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
-            await activities.run_agent_headless(self._call())
+            await activities.run_agent_headless(call)
 
         starts = [
             c for c in emit.call_args_list if c.args[0].endswith("execution_started")
@@ -1664,6 +1668,7 @@ class TestExecutionLifecycleEvents:
 
         info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
         secret = "SECRET-PROMPT-BODY"
+        call = self._call(message=secret)
         with (
             patch.object(activities.activity, "info", return_value=info),
             patch.object(
@@ -1672,7 +1677,7 @@ class TestExecutionLifecycleEvents:
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
-            await activities.run_agent_headless(self._call(message=secret))
+            await activities.run_agent_headless(call)
 
         assert secret not in str(emit.call_args_list)
 
@@ -1808,8 +1813,9 @@ class TestWorkerStopSurvivesTheTimeout:
             patch.object(w, "_worker_task", task),
             patch.object(w, "emit_audit_event") as emit,
         ):
+            stopping = w.stop_worker()
             with pytest.raises((TimeoutError, asyncio.TimeoutError)):
-                await asyncio.wait_for(w.stop_worker(), timeout=0.05)
+                await asyncio.wait_for(stopping, timeout=0.05)
         stops = [c for c in emit.call_args_list if c.args[0].endswith("worker_stopped")]
         assert len(stops) == 1, f"expected one stop event, got {len(stops)}"
         assert stops[0].kwargs["reason"] == "shutdown_timeout"

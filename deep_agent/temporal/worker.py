@@ -98,18 +98,7 @@ async def _run_worker() -> None:
                 _started_reported = True
                 attempt = 0
                 backoff = _INITIAL_BACKOFF_S
-                delay = _TOKEN_REFRESH_INTERVAL_S
-                while True:
-                    await asyncio.sleep(delay)
-                    # A brief Keycloak/network failure must not stop the
-                    # running Worker. Retry soon: the current token may
-                    # expire before the next regular tick.
-                    try:
-                        await get_temporal_client()
-                        delay = _TOKEN_REFRESH_INTERVAL_S
-                    except Exception:
-                        logger.warning("temporal_token_refresh_failed", exc_info=True)
-                        delay = _TOKEN_REFRESH_RETRY_S
+                await _refresh_token_until_stopped()
         except asyncio.CancelledError:
             logger.info("temporal_worker_shutting_down")
             raise
@@ -145,6 +134,27 @@ async def _run_worker() -> None:
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
+
+
+async def _refresh_token_until_stopped() -> None:
+    """Re-acquire the Temporal token on a timer for as long as the Worker runs.
+
+    Only ever called from inside the live `async with worker` block, so it
+    returns by being cancelled or by the refresh raising something that is
+    not an `Exception` -- either way the caller's handlers see it unchanged.
+    """
+    delay = _TOKEN_REFRESH_INTERVAL_S
+    while True:
+        await asyncio.sleep(delay)
+        # A brief Keycloak/network failure must not stop the running
+        # Worker. Retry soon: the current token may expire before the
+        # next regular tick.
+        try:
+            await get_temporal_client()
+            delay = _TOKEN_REFRESH_INTERVAL_S
+        except Exception:
+            logger.warning("temporal_token_refresh_failed", exc_info=True)
+            delay = _TOKEN_REFRESH_RETRY_S
 
 
 def _warn_if_local_vault() -> None:

@@ -344,7 +344,7 @@ class CredentialBroker:
             logger.warning(
                 "sa_test_connection_failed", sa_name=sa_name, caller=caller.sub
             )
-            _audit_sa_verification_failed(sa_name, caller, "credentials_rejected")
+            _audit_sa_verification_failed(sa_name, "credentials_rejected")
             raise TestConnectionFailed() from None
         try:
             await self._verifier.verify(await self._claims(bundle))
@@ -352,7 +352,7 @@ class CredentialBroker:
             logger.warning(
                 "sa_token_realm_mismatch", sa_name=sa_name, caller=caller.sub
             )
-            _audit_sa_verification_failed(sa_name, caller, "realm_mismatch")
+            _audit_sa_verification_failed(sa_name, "realm_mismatch")
             raise TestConnectionFailed() from None
         except Exception as exc:
             logger.warning(
@@ -362,7 +362,7 @@ class CredentialBroker:
                 reason=type(exc).__name__,
             )
             _audit_sa_verification_failed(
-                sa_name, caller, "not_a_service_account", type(exc).__name__
+                sa_name, "not_a_service_account", type(exc).__name__
             )
             raise
 
@@ -375,7 +375,7 @@ class CredentialBroker:
 
 
 def _audit_sa_verification_failed(
-    sa_name: str, caller: Owner, reason: str, error_type: str | None = None
+    sa_name: str, reason: str, error_type: str | None = None
 ) -> None:
     """Record a rejected credential at registration or rotation.
 
@@ -383,6 +383,11 @@ def _audit_sa_verification_failed(
     a rejection here is a failed token acquisition. Without this, a refused
     credential left only a structlog warning while every success produced an
     audit record -- an asymmetry an auditor reads as "nobody ever failed".
+
+    No caller argument: every route that reaches here resolves its caller
+    through the authorizer first, which binds the actor onto the audit
+    context, and the emitter reads it from there. Same as the other
+    ``_SA_TOKEN_FAILED`` emit in ``get_token``.
     """
     emit_audit_event(
         _SA_TOKEN_FAILED,
