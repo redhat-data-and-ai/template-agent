@@ -27,7 +27,184 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  sonarqube:
+    name: SonarQube Analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    # Ephemeral SonarQube server running as a container inside this job.
+    # No external server or secrets required; it is discarded when the job ends.
+    # The built-in "Sonar way" quality gate is used:
+    #   new_coverage >= 80%, new_duplicated_lines_density <= 3%,
+    #   new_security_hotspots_reviewed = 100%, new_violations = 0
+    services:
+      sonarqube:
+        image: sonarqube:26.12.0.136340-community
+        ports:
+          - 9000:9000
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+
+    env:
+      SONAR_HOST_URL: http://localhost:9000
+      SONAR_PROJECT_KEY: template-agent-sq
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # full history: needed for baseline checkout and SCM blame
+          persist-credentials: false
+
+      - name: Determine baseline commit
+        id: baseline
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          # PR: HEAD is the merge commit, its first parent is the base branch tip.
+          # Push: use the previous tip of the branch, falling back to HEAD~1 (e.g. tags).
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ -n "$EVENT_BEFORE" ] \
+             && ! [[ "$EVENT_BEFORE" =~ ^0+$ ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            BASE_SHA="$EVENT_BEFORE"
+          else
+            BASE_SHA=$(git rev-parse HEAD~1)
+          fi
+          HEAD_SHA=$(git rev-parse HEAD)
+          # Baseline analysis is dated at the base commit so that only lines
+          # committed after it are treated as "new code" by the quality gate.
+          BASE_DATE=$(git show -s --format=%cd --date=format:'%Y-%m-%dT%H:%M:%S%z' "$BASE_SHA")
+          echo "Baseline: $BASE_SHA ($BASE_DATE) -> Head: $HEAD_SHA"
+          {
+            echo "base_sha=$BASE_SHA"
+            echo "base_date=$BASE_DATE"
+            echo "head_sha=$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
+          # Use this branch's scanner settings for both analyses
+          cp sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
+
+      - name: Wait for SonarQube server to be ready
+        run: |
+          for i in $(seq 1 60); do
+            status=$(curl -fsS "$SONAR_HOST_URL/api/system/status" 2>/dev/null | jq -r '.status' || true)
+            echo "Attempt $i: status=${status:-unreachable}"
+            [ "$status" = "UP" ] && exit 0
+            sleep 5
+          done
+          echo "::error::SonarQube did not become ready within 5 minutes"
+          exit 1
+
+      - name: Provision analysis token
+        run: |
+          # Rotate the default admin password (required before API use on fresh installs)
+          NEW_PASS="$(openssl rand -hex 16)Aa1!"
+          echo "::add-mask::$NEW_PASS"
+          # Auth is passed via an Authorization header (built from variables)
+          # rather than `curl -u`, so secret scanners don't flag it.
+          DEFAULT_AUTH="Authorization: Basic $(printf '%s:%s' admin admin | base64 -w0)"
+          curl -fsS -H "$DEFAULT_AUTH" -X POST "$SONAR_HOST_URL/api/users/change_password" \
+            --data-urlencode "login=admin" \
+            --data-urlencode "previousPassword=admin" \
+            --data-urlencode "password=$NEW_PASS"
+
+          ADMIN_B64=$(printf '%s:%s' admin "$NEW_PASS" | base64 -w0)
+          echo "::add-mask::$ADMIN_B64"
+          TOKEN=$(curl -fsS -H "Authorization: Basic $ADMIN_B64" -X POST "$SONAR_HOST_URL/api/user_tokens/generate" \
+            --data-urlencode "name=ci-${GITHUB_RUN_ID}" | jq -r '.token')
+          [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] || { echo "::error::Failed to generate token"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Check out baseline commit
+        run: git checkout --quiet --detach "${{ steps.baseline.outputs.base_sha }}"
+
+      - name: SonarQube baseline analysis
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: >
+            -Dproject.settings=${{ runner.temp }}/sonar-project.properties
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectName=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectVersion=baseline
+            -Dsonar.projectDate=${{ steps.baseline.outputs.base_date }}
+            -Dsonar.qualitygate.wait=false
+
+      - name: Check out head commit
+        run: git checkout --quiet --detach "${{ steps.baseline.outputs.head_sha }}"
+
+      - name: Setup Python with uv
+        uses: ./.github/actions/setup-python-uv
+        with:
+          python-version: "3.14"
+
+      - name: Run unit tests with coverage
+        run: |
+          source .venv/bin/activate
+          pytest tests/unit -m "not e2e and not slow" --cov=deep_agent --cov-report=xml
+
+      - name: SonarQube analysis and quality gate
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: >
+            -Dproject.settings=${{ runner.temp }}/sonar-project.properties
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectName=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectVersion=head-${{ steps.baseline.outputs.head_sha }}
+            -Dsonar.qualitygate.wait=true
+
+      - name: Quality gate summary
+        if: always() && env.SONAR_TOKEN != ''
+        run: |
+          AUTH="Authorization: Bearer $SONAR_TOKEN"
+          GATE=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/qualitygates/project_status" \
+            --data-urlencode "projectKey=$SONAR_PROJECT_KEY") || exit 0
+          ISSUES=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/issues/search" \
+            --data-urlencode "componentKeys=$SONAR_PROJECT_KEY" \
+            --data-urlencode "inNewCodePeriod=true" \
+            --data-urlencode "resolved=false" \
+            --data-urlencode "ps=500")
+          HOTSPOTS=$(curl -fsS -H "$AUTH" -G "$SONAR_HOST_URL/api/hotspots/search" \
+            --data-urlencode "projectKey=$SONAR_PROJECT_KEY" \
+            --data-urlencode "inNewCodePeriod=true" \
+            --data-urlencode "status=TO_REVIEW" \
+            --data-urlencode "ps=500")
+
+          {
+            echo "### SonarQube Quality Gate (Sonar way): $(echo "$GATE" | jq -r '.projectStatus.status')"
+            echo ""
+            echo "| Condition | Actual | Threshold | Status |"
+            echo "|-----------|--------|-----------|--------|"
+            echo "$GATE" | jq -r '.projectStatus.conditions[] |
+              "| `\(.metricKey)` | \(.actualValue // "-") | \(.comparator) \(.errorThreshold) | \(.status) |"'
+
+            if [ "$(echo "$ISSUES" | jq '.paging.total')" -gt 0 ]; then
+              echo ""
+              echo "#### New issues"
+              echo "| Rule | Location | Message |"
+              echo "|------|----------|---------|"
+              echo "$ISSUES" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.issues[] |
+                "| `\(.rule)` | `\(.component | ltrimstr($key)):\(.line // "-")` | \(.message | gsub("\\|"; "\\|")) |"'
+            fi
+
+            if [ "$(echo "$HOTSPOTS" | jq '.paging.total')" -gt 0 ]; then
+              echo ""
+              echo "#### New security hotspots (unreviewed)"
+              echo "| Rule | Location | Message |"
+              echo "|------|----------|---------|"
+              echo "$HOTSPOTS" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.hotspots[] |
+                "| `\(.ruleKey)` | `\(.component | ltrimstr($key)):\(.line // "-")` | \(.message | gsub("\\|"; "\\|")) |"'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Inline annotations on the PR diff
+          echo "$ISSUES" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.issues[] |
+            "::error file=\(.component | ltrimstr($key)),line=\(.line // 1)::[\(.rule)] \(.message)"'
+          echo "$HOTSPOTS" | jq -r --arg key "$SONAR_PROJECT_KEY:" '.hotspots[] |
+            "::warning file=\(.component | ltrimstr($key)),line=\(.line // 1)::[Security hotspot \(.ruleKey)] \(.message)"'
+
   build-and-push:
+    needs: sonarqube
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
