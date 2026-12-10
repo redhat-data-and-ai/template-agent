@@ -17,6 +17,9 @@ def _auth_env(monkeypatch):
     monkeypatch.setenv("AGENT_AUTH_USERNAME", "sa-user")
     monkeypatch.setenv("AGENT_AUTH_PASSWORD", "sa-pass")
     monkeypatch.setenv("TEMPORAL_AUTH_ENABLED", "true")
+    monkeypatch.delenv("TEMPORAL_AUTH_USERNAME", raising=False)
+    monkeypatch.delenv("TEMPORAL_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("TEMPORAL_AUTH_GRANT_TYPE", raising=False)
 
 
 @pytest.fixture()
@@ -25,8 +28,9 @@ def _no_auth_env(monkeypatch):
         "SSO_TOKEN_URL",
         "SSO_CLIENT_ID",
         "SSO_CLIENT_SECRET",
-        "SSO_CLIENT_ID",
-        "SSO_CLIENT_SECRET",
+        "TEMPORAL_AUTH_USERNAME",
+        "TEMPORAL_AUTH_PASSWORD",
+        "TEMPORAL_AUTH_GRANT_TYPE",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -70,6 +74,8 @@ class TestTemporalAuthEnabled:
         assert auth.temporal_auth_enabled is False
 
     def test_reads_temporal_creds_from_env(self, monkeypatch):
+        monkeypatch.delenv("TEMPORAL_AUTH_USERNAME", raising=False)
+        monkeypatch.delenv("TEMPORAL_AUTH_PASSWORD", raising=False)
         monkeypatch.setenv("SSO_CLIENT_ID", "test-client")
         monkeypatch.setenv("SSO_CLIENT_SECRET", "test-secret")
         auth = TemporalAuthProvider()
@@ -224,7 +230,9 @@ class TestPasswordGrant:
 
 
 class TestClientCredentialsGrant:
-    async def test_posts_correct_data(self, _auth_env):
+    async def test_client_credentials_when_temporal_username_set(self, _auth_env, monkeypatch):
+        monkeypatch.setenv("TEMPORAL_AUTH_USERNAME", "aif-keystone-sa")
+        monkeypatch.setenv("TEMPORAL_AUTH_PASSWORD", "keystone-secret")
         auth = TemporalAuthProvider()
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"access_token": "jwt", "expires_in": 300}
@@ -242,14 +250,12 @@ class TestClientCredentialsGrant:
         call_args = mock_client.post.call_args
         data = call_args[1]["data"]
         assert data["grant_type"] == "client_credentials"
-        assert data["client_id"] == "test-client"
+        assert data["client_id"] == "aif-keystone-sa"
+        assert data["client_secret"] == "keystone-secret"
         assert "username" not in data
         assert auth._temporal_token == "jwt"
 
-    async def test_password_grant_includes_credentials(self, _auth_env, monkeypatch):
-        monkeypatch.setenv("TEMPORAL_AUTH_GRANT_TYPE", "password")
-        monkeypatch.setenv("TEMPORAL_AUTH_USERNAME", "sa-user")
-        monkeypatch.setenv("TEMPORAL_AUTH_PASSWORD", "sa-pass")
+    async def test_falls_back_to_sso_client_for_client_credentials(self, _auth_env):
         auth = TemporalAuthProvider()
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"access_token": "jwt", "expires_in": 300}
@@ -265,7 +271,7 @@ class TestClientCredentialsGrant:
             await auth._temporal_token_grant()
 
         data = mock_client.post.call_args[1]["data"]
-        assert data["grant_type"] == "password"
-        assert data["username"] == "sa-user"
-        assert data["password"] == "sa-pass"
-        assert "scope" in data
+        assert data["grant_type"] == "client_credentials"
+        assert data["client_id"] == "test-client"
+        assert data["client_secret"] == "test-secret"
+        assert "username" not in data
