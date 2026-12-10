@@ -234,7 +234,7 @@ class TestHandleMcpOauthCallback:
             )
             mock_settings.agent_deployment_id = "test-agent"
             mock_settings.database_uri = "sqlite:///test.db"
-            mock_settings.ui_origin = "https://ui.example.com"
+            mock_settings.resolved_ui_origin = "https://ui.example.com"
 
             mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
             mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -379,7 +379,7 @@ class TestHandleMcpOauthCallback:
             )
             mock_settings.agent_deployment_id = "test-agent"
             mock_settings.database_uri = "sqlite:///test.db"
-            mock_settings.ui_origin = "https://ui.example.com"
+            mock_settings.resolved_ui_origin = "https://ui.example.com"
 
             mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
             mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -529,7 +529,7 @@ class TestHandleMcpOauthCallback:
             )
             mock_settings.agent_deployment_id = "test-agent"
             mock_settings.database_uri = "sqlite:///test.db"
-            mock_settings.ui_origin = "https://ui.example.com"
+            mock_settings.resolved_ui_origin = "https://ui.example.com"
 
             mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
             mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)

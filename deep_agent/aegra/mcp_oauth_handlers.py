@@ -172,7 +172,7 @@ async def handle_mcp_connect(
         "mcp_name": mcp_name,
         "code_verifier": code_verifier,
     }
-    if caller_origin and caller_origin == settings.ui_origin:
+    if caller_origin and caller_origin == settings.resolved_ui_origin:
         state_data_dict["caller_origin"] = caller_origin
     state_payload = json.dumps(state_data_dict)
     if not cache_set(
@@ -355,7 +355,7 @@ async def handle_mcp_oauth_callback(
             "Graph cache invalidation failed in OAuth callback", exc_info=True
         )
 
-    opener_origin = caller_origin or settings.ui_origin
+    opener_origin = caller_origin or settings.resolved_ui_origin
     return HTMLResponse(_callback_html(mcp_name=mcp_name, opener_origin=opener_origin))
 
 

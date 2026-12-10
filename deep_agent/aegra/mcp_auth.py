@@ -85,7 +85,7 @@ class McpCredentialResolver:
     @staticmethod
     def connect_url(mcp_name: str) -> str:
         """Build the agent connect endpoint URL for *mcp_name*."""
-        base = settings.agent_public_base_url.rstrip("/")
+        base = settings.resolved_public_base_url.rstrip("/")
         return f"{base}/mcp/{mcp_name}/connect"
 
     async def resolve(
