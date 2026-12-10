@@ -296,6 +296,7 @@ class BlueprintWorkflow:
                     agent_org=self._blueprint.get("org", ""),
                     agent_name=self._blueprint.get("agent", ""),
                     notification_config=self._notification_config,
+                    auth=self._auth,
                 ),
                 start_to_close_timeout=timedelta(seconds=60),
                 retry_policy=RetryPolicy(maximum_attempts=1),

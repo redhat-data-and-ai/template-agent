@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.src.personalization.models import (
     ConsentAction,
     ConsentRecord,
@@ -24,6 +25,11 @@ from deep_agent.src.personalization.models import (
 from deep_agent.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
+
+# Consent is a compliance record: a person agreeing to, or withdrawing,
+# something. Storing the row is not the same as recording the event -- the
+# table is queryable, but nothing in the log trail showed it happened.
+_CONSENT_RECORDED = "consent_recorded"
 
 _TABLES_ENSURED = False
 _tables_lock = asyncio.Lock()
@@ -471,6 +477,17 @@ class PersonalizationRepository:
                 ),
             )
             await conn.commit()
+        # The row is the record; this is the event. The actor rides on the
+        # envelope, bound by the caller, rather than being repeated here --
+        # one identifier, one place. Emitted after the commit
+        # so the trail never claims a consent that was not stored. All four
+        # callers go through here, so one emit covers them.
+        emit_audit_event(
+            _CONSENT_RECORDED,
+            consent_action=record.action,
+            scope=record.scope,
+            outcome="success",
+        )
         return record
 
     async def get_consent_status(

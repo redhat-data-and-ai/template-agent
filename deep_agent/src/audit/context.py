@@ -9,6 +9,34 @@ _user_var: ContextVar[str | None] = ContextVar("audit_user", default=None)
 _org_var: ContextVar[str | None] = ContextVar("audit_org", default=None)
 
 
+MAX_LEN = 512  # Prevent memory exhaustion from extremely long strings
+
+
+def audit_actor(*candidates: str | None) -> str | None:
+    """First usable candidate, normalised, or None if there is no usable one.
+
+    ``bind_audit_context`` raises on a blank or over-long value, so passing a
+    caller-supplied id straight in lets an audit-only line decide whether the
+    request succeeds. That is backwards: identity here is telemetry.
+
+    Two traps this exists to close, both of which shipped as real bugs:
+
+    * A whitespace-only string is truthy, so ``a or b`` treats a blank ``a``
+      as present and never looks at a perfectly good ``b``.
+    * A value can be well past 512 characters and nothing upstream caps it.
+
+    Pass the candidates in priority order, e.g.
+    ``audit_actor(owner.preferred_username, owner.sub)``.
+    """
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        cleaned = candidate.strip()[:MAX_LEN]
+        if cleaned:
+            return cleaned
+    return None
+
+
 def bind_audit_context(
     *,
     trace_id: str | None = None,
@@ -16,8 +44,6 @@ def bind_audit_context(
     org: str | None = None,
 ) -> None:
     """Bind audit identifiers for the current async context."""
-    MAX_LEN = 512  # Prevent memory exhaustion from extremely long strings
-
     if trace_id is not None:
         if not isinstance(trace_id, str):
             raise TypeError("trace_id must be a string")

@@ -218,9 +218,13 @@ class TestUpdateThreadStatus:
     @pytest.mark.parametrize("status", [400, 403, 404])
     async def test_client_error_is_logged_and_dropped(self, agent, status):
         agent.patch = AsyncMock(return_value=_resp(status))
-        with patch.object(activities.activity, "logger") as log:
+        # structlog, not activity.logger: the correlation fields are passed
+        # as keywords so they survive into the JSON line.
+        with patch.object(activities, "logger") as log:
             await activities.update_thread_status(_STATUS)
         log.warning.assert_called_once()
+        assert log.warning.call_args.args[0] == "workflow_status_update_failed"
+        assert log.warning.call_args.kwargs["status_code"] == status
 
 
 class _Sessions:

@@ -15,6 +15,7 @@ without retry.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -25,6 +26,8 @@ import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from deep_agent.src.audit.context import audit_actor, bind_audit_context
+from deep_agent.src.audit.emitter import emit_audit_event
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.constants import (
     DELEGATION_TICKET_TTL_SECONDS,
@@ -45,6 +48,60 @@ if TYPE_CHECKING:
     from deep_agent.headless.runner import ResumePoint
 
 logger = structlog.get_logger()
+
+
+# The schedule owner rides on NotificationInput so these events carry an
+# actor of their own. Joining to the run for one does not work: the SA
+# token events that would supply it are skipped whenever the broker serves
+# a cached token, and a workflow can notify without running an agent step
+# at all.
+#
+# Recipient count, never the addresses, and never the message body.
+_NOTIFICATION_SENT = "temporal_notification_sent"
+_NOTIFICATION_FAILED = "temporal_notification_failed"
+
+# The run itself. Without these the trail shows a schedule being created,
+# paused and deleted but never shows it running, so a nightly workflow that
+# fires successfully for a month leaves no audit record at all.
+#
+# Started and finished are a pair per run, joined by workflow_run_id, so
+# duration is the gap between their timestamps and neither carries a count
+# or a stopwatch. A multi-step blueprint emits one pair per step and the
+# finish has no step_id, so per-step pairing needs StatusUpdateInput to
+# carry one -- not done here.
+#
+# Never `detail` or `error`: those embed model-generated free text. The
+# enum'd stop reason says why without quoting anything.
+_EXEC_STARTED = "temporal_workflow_execution_started"
+_EXEC_FINISHED = "temporal_workflow_execution_finished"
+_EXEC_FAILED = "temporal_workflow_execution_failed"
+
+
+def _correlation() -> dict[str, Any]:
+    """Temporal IDs for the running activity; empty outside an activity.
+
+    A scheduled run has no inbound HTTP request, so there is no upstream
+    trace to inherit. Temporal's own ``workflow_run_id`` is the correlation
+    root for the whole run, and is what gets forwarded to the agent.
+
+    The isinstance guard matters: unit tests replace the ``activity`` module
+    with a MagicMock, whose attributes are MagicMocks. Without it those would
+    end up in HTTP header values, which httpx rejects.
+    """
+    try:
+        info = activity.info()
+        workflow_id = info.workflow_id
+        workflow_run_id = info.workflow_run_id
+        attempt = info.attempt
+    except Exception:
+        return {}
+    if not isinstance(workflow_id, str) or not isinstance(workflow_run_id, str):
+        return {}
+    return {
+        "workflow_id": workflow_id,
+        "workflow_run_id": workflow_run_id,
+        "attempt": attempt if isinstance(attempt, int) else 0,
+    }
 
 
 def _loopback_url() -> str:
@@ -99,10 +156,28 @@ async def _identity_failure(
 @asynccontextmanager
 async def _agent(auth: RunAuth) -> AsyncIterator[httpx.AsyncClient]:
     """Client for this pod's Aegra, authenticated as owner + SA."""
+    # Bind before entering the identity context, not inside it:
+    # run_identity.headers() calls broker.get_token() in its __aenter__, and
+    # that is where the service-account token audit events fire. Binding
+    # after the yield would leave those events with no correlation id.
+    run_id = _correlation().get("workflow_run_id")
+    if run_id:
+        # The owner too, not just the trace: a scheduled run has no request
+        # and nothing else binds an actor, so without this every token event
+        # the broker emits below would have no one attached to it.
+        bind_audit_context(
+            trace_id=run_id,
+            user=audit_actor(auth.owner.preferred_username, auth.owner.sub),
+        )
     try:
         async with identity.run_identity.headers(
             auth.owner, auth.service_account
         ) as headers:
+            # Forward the same id so the agent's own request logs join this
+            # workflow's. Copied, not mutated: the headers belong to the
+            # identity context.
+            if run_id:
+                headers = {**headers, "X-Trace-ID": run_id}
             async with httpx.AsyncClient(
                 base_url=_loopback_url(),
                 headers=headers,
@@ -130,26 +205,51 @@ async def update_thread_status(update: StatusUpdateInput) -> None:
                 json={"metadata": {"workflow_status": update.workflow_status}},
             )
     except httpx.HTTPError as exc:
-        activity.logger.warning(
-            "Thread status update error",
-            extra={"thread_id": update.thread_id, "error": str(exc)},
+        logger.warning(
+            "workflow_status_update_error",
+            thread_id=update.thread_id,
+            error=str(exc),
+            **_correlation(),
         )
         raise ApplicationError(
             f"Thread status update error: {type(exc).__name__}: {exc}"
         ) from exc
 
     if 200 <= resp.status_code < 300:
-        activity.logger.info(
-            "Thread status updated",
-            extra={
-                "thread_id": update.thread_id,
-                "workflow_status": update.workflow_status,
-            },
+        # Every terminal path routes through this activity, so this is the
+        # run's finish line. Paired with workflow_execution_started that is
+        # two events per run -- duration is the gap between their
+        # timestamps, so nothing is counted or carried across the run.
+        logger.info(
+            "workflow_execution_finished",
+            thread_id=update.thread_id,
+            workflow_status=update.workflow_status,
+            **_correlation(),
+        )
+        # outcome tracks the run, not the PATCH. workflow.py sends
+        # "failed" here on every failure path, so a hardcoded success
+        # recorded a failed run as a successful one.
+        #
+        # Deliberately NOT gated on attempt, unlike the start event. This
+        # emit sits inside the 2xx branch, so the first attempt reaches it
+        # only if the PATCH succeeded; a 503 then a successful retry would
+        # have been silenced by an attempt gate and the run would finish
+        # with no terminal event at all. A duplicate finish carries its own
+        # `attempt` and is easy to collapse; a missing one is the hole this
+        # event exists to close.
+        emit_audit_event(
+            _EXEC_FINISHED,
+            thread_id=update.thread_id,
+            workflow_status=update.workflow_status,
+            outcome="success" if update.workflow_status == "success" else "failure",
+            **_correlation(),
         )
         return
-    activity.logger.warning(
-        "Thread status update failed",
-        extra={"thread_id": update.thread_id, "status": resp.status_code},
+    logger.warning(
+        "workflow_status_update_failed",
+        thread_id=update.thread_id,
+        status_code=resp.status_code,
+        **_correlation(),
     )
     if resp.status_code == 429 or resp.status_code >= 500:
         raise ApplicationError(
@@ -311,12 +411,45 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
     from deep_agent.src.settings import settings
 
     info = activity.info()
+    # Bind first, before anything emits. This activity acquires its token
+    # through _RunTokens, not _agent(), so the bind in _agent() does not
+    # cover it -- without this every token event from a scheduled run has
+    # no actor at all.
+    bind_audit_context(
+        trace_id=info.workflow_run_id or None,
+        user=audit_actor(call.auth.owner.preferred_username, call.auth.owner.sub),
+    )
     run_ref = RunReference(
         schedule_id=call.auth.schedule_id,
         workflow_id=info.workflow_id,
         workflow_run_id=info.workflow_run_id,
         step_id=call.step_id,
     )
+    # First attempt only. Temporal retries this activity on a transport
+    # failure and the retry resumes the same agent run, so logging here
+    # unconditionally gave one run several starts against a single finish
+    # and broke the pairing the finish line below relies on.
+    #
+    # prompt_len, never the prompt: call.message is user-supplied free text
+    # and stdout is collected verbatim into the log index.
+    if info.attempt <= 1:
+        logger.info(
+            "workflow_execution_started",
+            schedule_id=call.auth.schedule_id,
+            step_id=call.step_id,
+            workflow_name=call.workflow_name,
+            prompt_len=len(call.message),
+            **_correlation(),
+        )
+        emit_audit_event(
+            _EXEC_STARTED,
+            schedule_id=call.auth.schedule_id,
+            step_id=call.step_id,
+            workflow_name=call.workflow_name,
+            prompt_len=len(call.message),
+            outcome="success",
+            **_correlation(),
+        )
     # Same labels as any scheduled run; the thread belongs to the owner (the
     # identity in the delegation ticket), not to the service account.
     metadata = ScheduledRunIdentity.thread_metadata(
@@ -385,9 +518,22 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         error = f"Stopped ({result.stop_reason.value}): {result.detail}"
     else:
         error = f"Agent run {result.status}: {result.detail}"
-    activity.logger.warning(
-        "Headless run did not succeed",
-        extra={"thread_id": result.thread_id, "status": result.status, "error": error},
+    logger.warning(
+        "workflow_execution_failed",
+        thread_id=result.thread_id,
+        status=result.status,
+        error=error,
+        **_correlation(),
+    )
+    # `error` above embeds result.detail, which is model-generated free
+    # text. The event carries the enum'd stop reason instead.
+    emit_audit_event(
+        _EXEC_FAILED,
+        thread_id=result.thread_id,
+        status=result.status,
+        stop_reason=result.stop_reason.value if result.stop_reason else None,
+        outcome="failure",
+        **_correlation(),
     )
     return StepResponse(step_id=call.agent, output="", error=error, raw=raw)
 
@@ -396,9 +542,22 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
 async def send_notification(inp: NotificationInput) -> None:
     """Send email notification for workflow status change.
 
-    Non-critical: failures are logged but never retried or raised.
+    Raises ``ApplicationError`` non-retryably if the mail does not go out.
+    The caller in ``workflow.py`` swallows it, so the run continues; do not
+    remove that guard or add retries on the strength of this being
+    "non-critical" -- an unconfigured SMTP would then fail every run.
     """
     from deep_agent.temporal.notifications import send_workflow_notification
+
+    # The schedule owner, carried from the workflow. Relying on a join to
+    # the run's other events does not work: the token events that would
+    # supply a user are skipped whenever the broker serves a cached token,
+    # and a workflow can notify without running an agent step at all.
+    owner = inp.auth.owner if inp.auth else None
+    bind_audit_context(
+        trace_id=_correlation().get("workflow_run_id") or None,
+        user=audit_actor(owner.preferred_username, owner.sub) if owner else None,
+    )
 
     config = inp.notification_config
 
@@ -435,6 +594,12 @@ async def send_notification(inp: NotificationInput) -> None:
         },
     )
 
+    # Mirror the notifier: it falls back to SMTP_TO when the blueprint
+    # carries no recipients, so counting the config alone reported 0 for a
+    # mail that went to three people.
+    raw_to = str(config.get("email_recipients", "")) or os.environ.get("SMTP_TO", "")
+    recipients = [r for r in raw_to.split(",") if r.strip()]
+
     sent = await asyncio.to_thread(
         send_workflow_notification,
         workflow_name=inp.workflow_name,
@@ -444,6 +609,23 @@ async def send_notification(inp: NotificationInput) -> None:
         smtp_to=config.get("email_recipients", ""),
         agent_org=inp.agent_org,
         agent_name=inp.agent_name,
+    )
+    # Everything past the gates above asked for an email. Anything that
+    # then fails to send is a failure worth seeing -- no recipients and no
+    # SMTP host included. A workflow configured to notify and silently not
+    # notifying is the case an operator most needs told about.
+    #
+    # Emitted before the raise below, not after: ApplicationError leaves the
+    # activity immediately, so auditing afterwards would drop exactly the
+    # failure this event exists to record.
+    emit_audit_event(
+        _NOTIFICATION_SENT if sent else _NOTIFICATION_FAILED,
+        workflow_name=inp.workflow_name,
+        status=inp.status,
+        channel="email",
+        recipient_count=len(recipients),
+        thread_id=inp.thread_id,
+        outcome="success" if sent else "failure",
     )
     if not sent:
         raise ApplicationError("Email notification failed", non_retryable=True)
