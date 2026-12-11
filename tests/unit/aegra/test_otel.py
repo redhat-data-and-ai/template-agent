@@ -136,8 +136,6 @@ class TestResolveConfig:
 
     def test_env_var_enables_otel(self):
         """ENABLE_OTEL=true env var should override config."""
-        from deep_agent.src.agent.config.otel import OtelFileConfig
-
         with patch.dict("os.environ", {"ENABLE_OTEL": "true"}, clear=True):
             with patch(
                 "deep_agent.src.agent.config.agent_config.get_otel_config",
@@ -205,7 +203,9 @@ class TestMetricsContainer:
         assert container.threads_deleted_total is not None
         assert container.thread_messages_count is not None
 
-        assert mock_meter.create_counter.call_count == 6
+        assert container.mcp_tool_calls_total is not None
+
+        assert mock_meter.create_counter.call_count == 7
         assert mock_meter.create_histogram.call_count == 5
         assert mock_meter.create_up_down_counter.call_count == 2
 
@@ -321,3 +321,71 @@ class TestMetricRecording:
 
         snapshot_after = get_metrics_snapshot()
         assert snapshot_after is not None
+
+
+class TestMcpToolCallMetric:
+    """MCP tool calls are alertable by tool and status."""
+
+    def _init(self):
+        with patch.object(
+            otel_mod,
+            "_resolve_config",
+            return_value=(False, "http://localhost:4317", True, 5000, True),
+        ):
+            initialize_telemetry()
+
+    def test_counter_exists_on_the_container(self):
+        container = MetricsContainer(MagicMock())
+        assert container.mcp_tool_calls_total is not None
+
+    def test_increments_the_counter(self):
+        self._init()
+        from deep_agent.aegra.otel import get_metrics_snapshot, record_mcp_tool_call
+
+        record_mcp_tool_call(
+            tool="search_google_grounded",
+            mcp_server="google-workspace-mcp",
+            status="error",
+        )
+
+        snapshot = get_metrics_snapshot()
+        key = next(k for k in snapshot if k.endswith("mcp_tool_calls_total"))
+        assert snapshot[key] == 1
+
+    def test_labels_carry_tool_server_and_status(self):
+        """The snapshot aggregates away attributes, so assert on the instrument."""
+        container = MagicMock()
+        from deep_agent.aegra.otel import record_mcp_tool_call
+
+        with patch.object(otel_mod, "get_metrics", return_value=container):
+            record_mcp_tool_call(
+                tool="search_google_grounded",
+                mcp_server="google-workspace-mcp",
+                status="error",
+            )
+
+        container.mcp_tool_calls_total.add.assert_called_once_with(
+            1,
+            {
+                "tool": "search_google_grounded",
+                "status": "error",
+                "mcp_server": "google-workspace-mcp",
+            },
+        )
+
+    def test_omits_server_label_when_unknown(self):
+        container = MagicMock()
+        from deep_agent.aegra.otel import record_mcp_tool_call
+
+        with patch.object(otel_mod, "get_metrics", return_value=container):
+            record_mcp_tool_call(tool="some_tool", mcp_server=None, status="success")
+
+        attrs = container.mcp_tool_calls_total.add.call_args.args[1]
+        assert "mcp_server" not in attrs
+        assert attrs == {"tool": "some_tool", "status": "success"}
+
+    def test_no_crash_when_telemetry_is_not_initialized(self):
+        from deep_agent.aegra.otel import record_mcp_tool_call
+
+        assert get_metrics() is None
+        record_mcp_tool_call(tool="some_tool", mcp_server=None, status="success")

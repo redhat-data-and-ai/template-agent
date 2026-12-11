@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
 from deep_agent.src.guardrails import InputContentSafetyError, ToolContentSafetyError
@@ -117,42 +117,17 @@ class TestGraniteGuardianCallbackHandler:
         handler._already_scanned("hello")
         assert handler._already_scanned("world") is False
 
-    @pytest.mark.asyncio
-    async def test_on_tool_start_logs_and_returns(self):
-        handler = GraniteGuardianCallbackHandler()
-        await handler.on_tool_start(
-            serialized={"name": "my_tool"},
-            input_str="input",
-            run_id=uuid4(),
-        )
+    def test_declares_no_tool_hooks(self):
+        """Tool-call logging moved to ToolCallLoggingCallbackHandler.
 
-    @pytest.mark.asyncio
-    async def test_on_tool_end_logs_and_returns(self):
-        handler = GraniteGuardianCallbackHandler()
-        await handler.on_tool_end(output="result", run_id=uuid4())
-
-    @pytest.mark.asyncio
-    async def test_on_tool_error_logs_warning(self):
-        handler = GraniteGuardianCallbackHandler()
-        await handler.on_tool_error(error=RuntimeError("boom"), run_id=uuid4())
-
-    @pytest.mark.asyncio
-    async def test_on_tool_start_never_raises_preserving_parallel_batch(self):
-        """Tool-start callback must never raise — parallel tool isolation requires it.
-
-        If one tool in a batch were blocked by raising here, all other in-flight
-        tools would be cancelled. Instead, unsafe tool args are handled by
-        GuardianToolProxy which returns a ToolMessage so the batch continues.
+        Guardian must not re-declare these: a second copy of every
+        ``tool_call_*`` line would be emitted whenever guardrails are on, and
+        raising from ``on_tool_start`` would cancel every other in-flight tool
+        in a parallel batch. Argument and result safety stay with
+        GuardianToolProxy, which returns a ToolMessage instead of raising.
         """
-        handler = GraniteGuardianCallbackHandler()
-        run1, run2 = uuid4(), uuid4()
-        # Both calls must complete without raising, even for "harmful" input
-        await handler.on_tool_start(
-            serialized={"name": "tool_a"}, input_str="harmful content", run_id=run1
-        )
-        await handler.on_tool_start(
-            serialized={"name": "tool_b"}, input_str="safe content", run_id=run2
-        )
+        for hook in ("on_tool_start", "on_tool_end", "on_tool_error"):
+            assert hook not in vars(GraniteGuardianCallbackHandler)
 
     @pytest.mark.asyncio
     async def test_on_chat_model_start_skips_when_runtime_disabled(self):
