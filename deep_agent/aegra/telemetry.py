@@ -600,7 +600,7 @@ def setup_tool_call_logging() -> None:
 
     Deliberately unconditional: ``tool_call_*`` lines used to be emitted by the
     Granite Guardian callback, so an agent with ``guardrail.enabled: false``
-    logged none of them at all (RHITAIF-1933). Set ``TOOL_CALL_LOGGING=false``
+    logged none of them at all. Set ``TOOL_CALL_LOGGING=false``
     to opt out.
     """
     global _tool_call_logging_initialized  # noqa: PLW0603

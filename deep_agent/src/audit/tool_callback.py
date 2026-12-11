@@ -3,7 +3,7 @@
 Registered unconditionally at startup. Tool-call observability is an audit
 concern, not a safety one, so it does not depend on ``guardrail.enabled`` —
 previously these lines lived on the Granite Guardian callback and vanished
-entirely whenever guardrails were off (RHITAIF-1933).
+entirely whenever guardrails were off.
 
 ``on_tool_end`` receives the tool name as the ``name`` kwarg and the
 ``ToolMessage`` itself, so it logs both the name and the outcome rather than a

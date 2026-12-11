@@ -1,4 +1,5 @@
-"""
+"""A failed MCP tool call must be audited as ``status: "error"``.
+
 ``langchain_mcp_adapters`` defaults ``handle_tool_errors`` to ``True``
 (``client.py:62``), so an MCP ``CallToolResult(isError=True)`` reaches the agent
 as a ``ToolMessage`` with ``status="error"`` instead of a raised exception

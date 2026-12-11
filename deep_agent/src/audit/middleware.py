@@ -42,7 +42,7 @@ def _tool_result_status(result: Any) -> str:
     an MCP ``CallToolResult(isError=True)`` is caught by langchain_core's tool
     runner, turned into a ``ToolMessage`` with ``status="error"`` and **not**
     re-raised. Deriving the audit status only from whether the handler threw
-    therefore records every failed MCP tool call as a success — RHITAIF-1933.
+    therefore records every failed MCP tool call as a success.
 
     The failure *text* is deliberately not audited. It is written by the remote
     MCP server, and ``_scrub_details`` redacts by key name, not by value, so an

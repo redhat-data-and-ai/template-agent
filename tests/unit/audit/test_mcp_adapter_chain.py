@@ -1,4 +1,4 @@
-"""RHITAIF-1933 — end-to-end proof over the real adapter, no mock of the fix.
+"""End-to-end proof over the real adapter, no mock of the fix.
 
 The only thing faked here is the MCP transport: a session whose ``call_tool``
 returns ``CallToolResult(isError=True)``. Everything between that and the audit
@@ -172,7 +172,7 @@ class TestAuditOverTheRealAdapter:
 
 
 class TestServerNameSurvivesTheProxyChain:
-    """RHITAIF-1933 AC2 — ``request.tool`` is never the tool the loader stamped.
+    """``request.tool`` is never the tool the loader stamped.
 
     ``enforce_capability`` wraps every tool in a ``CapabilityToolProxy`` before
     the graph is built (``aegra/graph.py:418`` for the orchestrator,

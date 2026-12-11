@@ -674,7 +674,7 @@ def record_mcp_tool_call(
 ) -> None:
     """Count one MCP tool call, labelled by tool, server and outcome.
 
-    Makes a failing MCP tool alertable instead of anecdotal (RHITAIF-1933).
+    Makes a failing MCP tool alertable instead of anecdotal.
     ``status`` is ``"success"`` or ``"error"``, matching the ``mcp_tool_call``
     audit event emitted for the same call.
     """

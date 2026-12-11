@@ -47,7 +47,7 @@ def _forwarded_metadata(inner_tool: Any) -> Optional[dict[str, Any]]:
     wraps *outside* the capability proxy (``aegra/graph.py:418`` then ``:516``),
     so it is the outermost tool ``ToolNode`` dispatches whenever guardrails are
     enabled — fixing only the capability proxy would silently drop
-    ``mcp_server`` again the day someone turns guardrails on (RHITAIF-1933).
+    ``mcp_server`` again the day someone turns guardrails on.
 
     Only the one key crosses, because only that one has a consumer — not as a
     privacy boundary. The inner run already hands its full metadata to every

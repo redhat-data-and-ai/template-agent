@@ -103,7 +103,7 @@ class TestSetupGuardianGuardrails:
 
 
 class TestSetupToolCallLogging:
-    """RHITAIF-1933 AC5 — tool-call logging does not depend on guardrails."""
+    """Tool-call logging does not depend on guardrails."""
 
     def setup_method(self):
         telemetry._tool_call_logging_initialized = False
@@ -147,8 +147,42 @@ class TestSetupToolCallLogging:
         mock_lc_context.register_configure_hook.assert_not_called()
 
     def test_import_error_logs_warning_no_crash(self):
-        with patch.dict(sys.modules, {"langchain_core.tracers.context": None}):
+        with (
+            patch.dict(sys.modules, {"langchain_core.tracers.context": None}),
+            patch.object(telemetry, "logger") as mock_logger,
+        ):
             setup_tool_call_logging()
+
+        mock_logger.warning.assert_called_once()
+        assert "tool-call logging disabled" in mock_logger.warning.call_args.args[0]
+
+    def test_registration_failure_is_logged_not_raised(self):
+        """A failing hook must not take the whole telemetry setup down.
+
+        ``_setup_telemetry`` swallows everything, so without this branch a
+        broken registration would silently remove tool-call audit logging with
+        nothing in the logs to say so.
+        """
+        mock_ac = MagicMock()
+        mock_ac.get_guardrails_config.return_value = MagicMock(enabled=False)
+        mock_lc_context = MagicMock()
+        mock_lc_context.register_configure_hook.side_effect = RuntimeError("boom")
+
+        with (
+            patch("deep_agent.src.agent.config.agent_config", mock_ac),
+            patch.dict(
+                sys.modules, {"langchain_core.tracers.context": mock_lc_context}
+            ),
+            patch.object(telemetry, "logger") as mock_logger,
+        ):
+            setup_tool_call_logging()
+
+        mock_logger.warning.assert_called_once()
+        assert (
+            "Failed to register tool-call logging"
+            in (mock_logger.warning.call_args.args[0])
+        )
+        assert mock_logger.warning.call_args.kwargs["exc_info"] is True
 
 
 class TestSetupTokenBudgetTracking:

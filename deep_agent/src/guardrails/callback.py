@@ -74,7 +74,7 @@ class GraniteGuardianCallbackHandler(AsyncCallbackHandler):
     Tool-call logging lives on ``ToolCallLoggingCallbackHandler``
     (``deep_agent.src.audit.tool_callback``), which is registered
     unconditionally. It used to live here, which meant no ``tool_call_*``
-    lines at all whenever guardrails were disabled (RHITAIF-1933).
+    lines at all whenever guardrails were disabled.
 
     No tool hooks are implemented here on purpose:
 

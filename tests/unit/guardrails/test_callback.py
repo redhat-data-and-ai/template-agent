@@ -118,7 +118,7 @@ class TestGraniteGuardianCallbackHandler:
         assert handler._already_scanned("world") is False
 
     def test_declares_no_tool_hooks(self):
-        """Tool-call logging moved to ToolCallLoggingCallbackHandler (RHITAIF-1933).
+        """Tool-call logging moved to ToolCallLoggingCallbackHandler.
 
         Guardian must not re-declare these: a second copy of every
         ``tool_call_*`` line would be emitted whenever guardrails are on, and

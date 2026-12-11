@@ -1,4 +1,4 @@
-"""RHITAIF-1933 — ``tool_call_*`` logs carry the tool name and the outcome.
+"""``tool_call_*`` logs carry the tool name and the outcome.
 
 Before this, ``on_tool_end`` logged a bare ``run_id``, so a reader could not
 tell which tool ended or whether it worked, and the handler was only registered

@@ -29,7 +29,7 @@ def _forwarded_metadata(inner_tool: Any) -> Optional[dict[str, Any]]:
 
     A proxy replaces the tool that ``ToolNode`` dispatches, so anything not
     copied here is lost to everything downstream — the audit event's
-    ``mcp_server`` field among them (RHITAIF-1933).
+    ``mcp_server`` field among them.
 
     Only the one key is forwarded, because only that one has a consumer. This
     is **not** a privacy boundary: ``ainvoke`` delegates to the inner tool, so

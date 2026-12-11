@@ -324,7 +324,7 @@ class TestMetricRecording:
 
 
 class TestMcpToolCallMetric:
-    """RHITAIF-1933 AC3 — MCP tool calls are alertable by tool and status."""
+    """MCP tool calls are alertable by tool and status."""
 
     def _init(self):
         with patch.object(
