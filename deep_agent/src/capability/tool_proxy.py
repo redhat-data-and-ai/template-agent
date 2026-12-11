@@ -24,6 +24,27 @@ CAPABILITY_DENIED_RESULT = (
 )
 
 
+def _forwarded_metadata(inner_tool: Any) -> Optional[dict[str, Any]]:
+    """Carry the ``mcp_server`` key across the proxy, and nothing else.
+
+    A proxy replaces the tool that ``ToolNode`` dispatches, so anything not
+    copied here is lost to everything downstream — the audit event's
+    ``mcp_server`` field among them (RHITAIF-1933).
+
+    Only the one key is forwarded, because only that one has a consumer. This
+    is **not** a privacy boundary: ``ainvoke`` delegates to the inner tool, so
+    the inner run already hands its full metadata — ``_meta``, annotations and
+    all — to every callback and to Langfuse. Copying the whole dict here would
+    merely duplicate that onto the proxy's own run, which the sync path starts
+    as a second run. Keep it to the key the audit event reads.
+    """
+    metadata = getattr(inner_tool, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    server = metadata.get("mcp_server")
+    return {"mcp_server": server} if isinstance(server, str) and server else None
+
+
 def _get_tool_call_id(input: Any) -> str:
     """Extract tool_call_id from a LangGraph ToolCall dict."""
     if isinstance(input, dict):
@@ -80,6 +101,7 @@ class CapabilityToolProxy(BaseTool):
             name=getattr(inner_tool, "name", ""),
             description=getattr(inner_tool, "description", ""),
             args_schema=schema,
+            metadata=_forwarded_metadata(inner_tool),
         )
         self._inner = inner_tool
         self._manifest = manifest

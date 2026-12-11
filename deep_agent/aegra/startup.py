@@ -426,18 +426,20 @@ def _setup_otel() -> str:
 
 
 def _setup_telemetry() -> str:
-    """Register PII middleware, Langfuse tracing, token budget, and Guardian."""
+    """Register PII middleware, Langfuse, token budget, tool-call logging, Guardian."""
     try:
         from deep_agent.aegra.telemetry import (
             setup_guardian_guardrails,
             setup_langfuse_tracing,
             setup_pii_middleware,
             setup_token_budget_tracking,
+            setup_tool_call_logging,
         )
 
         setup_pii_middleware()  # must be first — Langfuse handler depends on the scrubber
         setup_langfuse_tracing()
         setup_token_budget_tracking()
+        setup_tool_call_logging()
         setup_guardian_guardrails()
         return "ok"
     except Exception as exc:

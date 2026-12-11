@@ -67,12 +67,24 @@ def _extract_output_text(response: LLMResult) -> str:
 class GraniteGuardianCallbackHandler(AsyncCallbackHandler):
     """Check user input and model output through Granite Guardian.
 
-    Also emits structured audit logs for every tool invocation so that
-    MCP tool abuse paths are visible even when Guardian cannot classify them.
-
     Guardian is called at most once per unique content string per handler
     instance to avoid rescanning the same human message on every LLM round
     in an agentic loop.
+
+    Tool-call logging lives on ``ToolCallLoggingCallbackHandler``
+    (``deep_agent.src.audit.tool_callback``), which is registered
+    unconditionally. It used to live here, which meant no ``tool_call_*``
+    lines at all whenever guardrails were disabled (RHITAIF-1933).
+
+    No tool hooks are implemented here on purpose:
+
+    - ``on_tool_start`` must not scan arguments. ``GuardianToolProxy`` Phase 1
+      already does, returning a ``BLOCKED_INPUT`` ToolMessage instead of
+      raising, which preserves parallel batch isolation. Raising from this
+      handler would cancel every other in-flight tool in the same batch.
+    - ``on_tool_end`` must not scan results. ``GuardianToolProxy`` replaces
+      unsafe content with a safe placeholder before it becomes a
+      ``ToolMessage``.
     """
 
     raise_error = True  # propagate ContentSafetyError so the LLM call is aborted
@@ -88,65 +100,6 @@ class GraniteGuardianCallbackHandler(AsyncCallbackHandler):
             return True
         self._scanned.add(key)
         return False
-
-    async def on_tool_start(
-        self,
-        serialized: dict[str, Any],
-        input_str: str,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        inputs: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Audit-log the tool invocation and pre-screen inputs through Granite Guardian."""
-        tool_name = serialized.get("name", "unknown")
-        logger.info(
-            "tool_call_start",
-            tool=tool_name,
-            run_id=str(run_id),
-            input_keys=sorted((inputs or {}).keys()),
-        )
-        # Arg safety is handled by GuardianToolProxy Phase 1, which returns a
-        # BLOCKED_INPUT ToolMessage instead of raising — preserving parallel batch
-        # isolation. Scanning here would duplicate that call and raise an exception
-        # that cancels other in-flight tools in the same batch.
-
-    async def on_tool_end(
-        self,
-        output: Any,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Audit-log the tool result; result safety is handled by GuardianToolProxy."""
-        logger.info("tool_call_end", run_id=str(run_id))
-        # Result safety is handled by GuardianToolProxy, which replaces unsafe
-        # content with a safe placeholder before it becomes a ToolMessage.
-        # This callback is kept for audit logging only.
-
-    async def on_tool_error(
-        self,
-        error: BaseException,
-        *,
-        run_id: UUID,
-        parent_run_id: UUID | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Audit-log tool errors for observability."""
-        logger.warning(
-            "tool_call_error",
-            run_id=str(run_id),
-            error=str(error),
-            error_type=type(error).__name__,
-        )
 
     async def on_chat_model_start(
         self,

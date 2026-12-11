@@ -30,6 +30,7 @@ logger = get_python_logger()
 _langfuse_tracing_initialized = False
 _token_budget_tracing_initialized = False
 _guardian_initialized = False
+_tool_call_logging_initialized = False
 _pii_initialized = False
 
 # Cap abandoned HITL open roots (never resumed / never replaced by a new message).
@@ -592,6 +593,41 @@ def setup_token_budget_tracking() -> None:
         logger.warning(
             "Failed to register token budget observability provider", exc_info=True
         )
+
+
+def setup_tool_call_logging() -> None:
+    """Register the tool-call audit logger for every LangChain run.
+
+    Deliberately unconditional: ``tool_call_*`` lines used to be emitted by the
+    Granite Guardian callback, so an agent with ``guardrail.enabled: false``
+    logged none of them at all (RHITAIF-1933). Set ``TOOL_CALL_LOGGING=false``
+    to opt out.
+    """
+    global _tool_call_logging_initialized  # noqa: PLW0603
+    if _tool_call_logging_initialized:
+        return
+    _tool_call_logging_initialized = True
+
+    try:
+        from langchain_core.tracers.context import register_configure_hook
+
+        from deep_agent.src.audit.tool_callback import ToolCallLoggingCallbackHandler
+
+        _tool_call_ctx_var: contextvars.ContextVar = contextvars.ContextVar(
+            "tool_call_logging_handler", default=None
+        )
+        os.environ.setdefault("TOOL_CALL_LOGGING", "1")
+        register_configure_hook(
+            _tool_call_ctx_var,
+            True,
+            ToolCallLoggingCallbackHandler,
+            env_var="TOOL_CALL_LOGGING",
+        )
+        logger.info("Tool-call audit logging registered for all LangChain runs")
+    except ImportError:
+        logger.warning("langchain_core not available — tool-call logging disabled")
+    except Exception:
+        logger.warning("Failed to register tool-call logging", exc_info=True)
 
 
 def setup_guardian_guardrails() -> None:

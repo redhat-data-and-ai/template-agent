@@ -35,6 +35,41 @@ _SUBAGENT_TOOL = "task"
 _ORCHESTRATOR_AGENT = "orchestrator"
 
 
+def _tool_result_status(result: Any) -> str:
+    """Return the audit status for a tool handler that returned normally.
+
+    ``langchain_mcp_adapters`` defaults ``handle_tool_errors`` to ``True``, so
+    an MCP ``CallToolResult(isError=True)`` is caught by langchain_core's tool
+    runner, turned into a ``ToolMessage`` with ``status="error"`` and **not**
+    re-raised. Deriving the audit status only from whether the handler threw
+    therefore records every failed MCP tool call as a success — RHITAIF-1933.
+
+    The failure *text* is deliberately not audited. It is written by the remote
+    MCP server, and ``_scrub_details`` redacts by key name, not by value, so an
+    upstream URL, token or user record echoed in a tool error would reach the
+    audit stream verbatim. The text still reaches the model on the
+    ``ToolMessage`` and the operator on the ``tool_call_error`` log line.
+    """
+    if isinstance(result, ToolMessage) and result.status == "error":
+        return "error"
+    return "success"
+
+
+def _mcp_server_name(request: ToolCallRequest) -> str | None:
+    """Return the ``mcp.json`` server key stamped on the tool, if any.
+
+    ``prepare_tools_for_model`` writes it to ``tool.metadata["mcp_server"]``
+    when the server's tools are loaded, and ``CapabilityToolProxy`` /
+    ``GuardianToolProxy`` forward that one key — ``request.tool`` is always a
+    proxy on a deployed agent, never the tool the loader stamped.
+    """
+    metadata = getattr(getattr(request, "tool", None), "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    server = metadata.get("mcp_server")
+    return server if isinstance(server, str) and server else None
+
+
 def _tool_path(args: dict[str, Any]) -> str:
     for key in ("path", "file_path", "filename", "file"):
         value = args.get(key)
@@ -216,6 +251,7 @@ class AuditMiddleware(AgentMiddleware):
         status: str,
         latency_ms: float,
         error: str | None = None,
+        mcp_server: str | None = None,
     ) -> None:
         if not audit_type:
             return
@@ -237,8 +273,15 @@ class AuditMiddleware(AgentMiddleware):
             details["path"] = _tool_path(tool_args)
         elif audit_type == AuditEventType.MCP_TOOL_CALL:
             details["args_keys"] = sorted(tool_args.keys())
+            if mcp_server:
+                details["mcp_server"] = mcp_server
 
         emit_audit_event(audit_type, **details)
+
+        if audit_type == AuditEventType.MCP_TOOL_CALL:
+            from deep_agent.aegra.otel import record_mcp_tool_call
+
+            record_mcp_tool_call(tool=tool_name, mcp_server=mcp_server, status=status)
 
     def _audit_tool_call(
         self,
@@ -254,12 +297,11 @@ class AuditMiddleware(AgentMiddleware):
         if not isinstance(tool_args, dict):
             tool_args = {}
         audit_type = self._classify_tool(tool_name, tool_args)
+        mcp_server = _mcp_server_name(request)
 
         started = time.monotonic()
         try:
             result = handler(request)
-            status = "success"
-            error: str | None = None
         except Exception as exc:
             elapsed_ms = round((time.monotonic() - started) * 1000, 2)
             self._emit_tool_event(
@@ -269,6 +311,7 @@ class AuditMiddleware(AgentMiddleware):
                 status="error",
                 latency_ms=elapsed_ms,
                 error=str(exc) or type(exc).__name__,
+                mcp_server=mcp_server,
             )
             raise
 
@@ -277,9 +320,9 @@ class AuditMiddleware(AgentMiddleware):
             audit_type,
             tool_name=tool_name,
             tool_args=tool_args,
-            status=status,
+            status=_tool_result_status(result),
             latency_ms=elapsed_ms,
-            error=error,
+            mcp_server=mcp_server,
         )
         return result
 
@@ -306,12 +349,11 @@ class AuditMiddleware(AgentMiddleware):
         if not isinstance(tool_args, dict):
             tool_args = {}
         audit_type = self._classify_tool(tool_name, tool_args)
+        mcp_server = _mcp_server_name(request)
 
         started = time.monotonic()
         try:
             result = await handler(request)
-            status = "success"
-            error: str | None = None
         except Exception as exc:
             elapsed_ms = round((time.monotonic() - started) * 1000, 2)
             self._emit_tool_event(
@@ -321,6 +363,7 @@ class AuditMiddleware(AgentMiddleware):
                 status="error",
                 latency_ms=elapsed_ms,
                 error=str(exc) or type(exc).__name__,
+                mcp_server=mcp_server,
             )
             raise
 
@@ -329,8 +372,8 @@ class AuditMiddleware(AgentMiddleware):
             audit_type,
             tool_name=tool_name,
             tool_args=tool_args,
-            status=status,
+            status=_tool_result_status(result),
             latency_ms=elapsed_ms,
-            error=error,
+            mcp_server=mcp_server,
         )
         return result

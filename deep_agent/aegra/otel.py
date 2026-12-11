@@ -198,6 +198,12 @@ class MetricsContainer:
             unit="1",
         )
 
+        self.mcp_tool_calls_total = meter.create_counter(
+            name=f"{self._prefix}_mcp_tool_calls_total",
+            description="MCP tool calls by tool, server and outcome",
+            unit="1",
+        )
+
         # ponytail: seed all instruments so /api/metrics shows them from startup.
         # OTEL SDK only reports instruments after first measurement.
         self.conversations_total.add(0)
@@ -212,6 +218,7 @@ class MetricsContainer:
         self.threads_active.add(0)
         self.threads_deleted_total.add(0)
         self.thread_messages_count.record(0)
+        self.mcp_tool_calls_total.add(0)
 
         # Graph build metric
         self.graph_build_duration_seconds = meter.create_histogram(
@@ -657,6 +664,26 @@ def reset_thread_active_tracking() -> None:
     """Clear in-process thread tracking (for tests and shutdown)."""
     with _threads_active_lock:
         _threads_active_tracked.clear()
+
+
+def record_mcp_tool_call(
+    *,
+    tool: str,
+    status: str,
+    mcp_server: Optional[str] = None,
+) -> None:
+    """Count one MCP tool call, labelled by tool, server and outcome.
+
+    Makes a failing MCP tool alertable instead of anecdotal (RHITAIF-1933).
+    ``status`` is ``"success"`` or ``"error"``, matching the ``mcp_tool_call``
+    audit event emitted for the same call.
+    """
+    m = get_metrics()
+    if m:
+        attrs = {"tool": tool, "status": status}
+        if mcp_server:
+            attrs["mcp_server"] = mcp_server
+        m.mcp_tool_calls_total.add(1, attrs)
 
 
 def record_conversation_started(

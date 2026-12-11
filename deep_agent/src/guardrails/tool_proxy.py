@@ -40,6 +40,26 @@ BLOCKED_INPUT = (
 )
 
 
+def _forwarded_metadata(inner_tool: Any) -> Optional[dict[str, Any]]:
+    """Carry the ``mcp_server`` key across the proxy, and nothing else.
+
+    Kept deliberately identical to ``CapabilityToolProxy``'s copy. Guardian
+    wraps *outside* the capability proxy (``aegra/graph.py:418`` then ``:516``),
+    so it is the outermost tool ``ToolNode`` dispatches whenever guardrails are
+    enabled — fixing only the capability proxy would silently drop
+    ``mcp_server`` again the day someone turns guardrails on (RHITAIF-1933).
+
+    Only the one key crosses, because only that one has a consumer — not as a
+    privacy boundary. The inner run already hands its full metadata to every
+    callback; see the note on ``CapabilityToolProxy``'s copy.
+    """
+    metadata = getattr(inner_tool, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    server = metadata.get("mcp_server")
+    return {"mcp_server": server} if isinstance(server, str) and server else None
+
+
 def _make_blocked_result(original_result: Any) -> Any:
     """Return BLOCKED_RESULT packaged to match LangGraph's _normalize_tool_response rules.
 
@@ -150,6 +170,7 @@ class GuardianToolProxy(BaseTool):
             name=getattr(inner_tool, "name", ""),
             description=getattr(inner_tool, "description", ""),
             args_schema=schema,
+            metadata=_forwarded_metadata(inner_tool),
         )
         self._inner = inner_tool
 

@@ -1,4 +1,4 @@
-"""Unit tests for setup_guardian_guardrails and setup_token_budget_tracking."""
+"""Unit tests for the telemetry callback registrations."""
 
 import sys
 from unittest.mock import MagicMock, patch
@@ -7,6 +7,7 @@ from deep_agent.aegra import telemetry
 from deep_agent.aegra.telemetry import (
     setup_guardian_guardrails,
     setup_token_budget_tracking,
+    setup_tool_call_logging,
 )
 
 
@@ -99,6 +100,55 @@ class TestSetupGuardianGuardrails:
             setup_guardian_guardrails()
 
         mock_init.assert_called_once_with(mock_cfg)
+
+
+class TestSetupToolCallLogging:
+    """RHITAIF-1933 AC5 — tool-call logging does not depend on guardrails."""
+
+    def setup_method(self):
+        telemetry._tool_call_logging_initialized = False
+
+    def _register(self, *, guardrails_enabled: bool) -> MagicMock:
+        mock_cfg = MagicMock()
+        mock_cfg.enabled = guardrails_enabled
+        mock_ac = MagicMock()
+        mock_ac.get_guardrails_config.return_value = mock_cfg
+        mock_lc_context = MagicMock()
+
+        with (
+            patch("deep_agent.src.agent.config.agent_config", mock_ac),
+            patch.dict(
+                sys.modules, {"langchain_core.tracers.context": mock_lc_context}
+            ),
+        ):
+            setup_tool_call_logging()
+
+        return mock_lc_context
+
+    def test_registers_when_guardrails_are_disabled(self):
+        """The reported state: guardrail.enabled false, zero tool_call_* lines."""
+        mock_lc_context = self._register(guardrails_enabled=False)
+        mock_lc_context.register_configure_hook.assert_called_once()
+
+    def test_registers_when_guardrails_are_enabled(self):
+        mock_lc_context = self._register(guardrails_enabled=True)
+        mock_lc_context.register_configure_hook.assert_called_once()
+
+    def test_registers_the_standalone_logging_handler(self):
+        from deep_agent.src.audit.tool_callback import ToolCallLoggingCallbackHandler
+
+        mock_lc_context = self._register(guardrails_enabled=False)
+        args = mock_lc_context.register_configure_hook.call_args.args
+        assert ToolCallLoggingCallbackHandler in args
+
+    def test_idempotent_skips_all_calls(self):
+        telemetry._tool_call_logging_initialized = True
+        mock_lc_context = self._register(guardrails_enabled=False)
+        mock_lc_context.register_configure_hook.assert_not_called()
+
+    def test_import_error_logs_warning_no_crash(self):
+        with patch.dict(sys.modules, {"langchain_core.tracers.context": None}):
+            setup_tool_call_logging()
 
 
 class TestSetupTokenBudgetTracking:
