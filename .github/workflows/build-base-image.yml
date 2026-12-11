@@ -189,6 +189,28 @@ jobs:
             -Dsonar.working.directory=${{ runner.temp }}/scannerwork-baseline
             -Dsonar.qualitygate.wait=false
 
+      - name: Verify baseline analysis succeeded
+        run: |
+          # Without a processed baseline, the head analysis would be the first
+          # one, the new-code conditions would not be evaluated and the gate
+          # could pass. Fail unless the baseline background task succeeded.
+          REPORT="$RUNNER_TEMP/scannerwork-baseline/report-task.txt"
+          [ -f "$REPORT" ] || { echo "::error::Baseline analysis report not found"; exit 1; }
+          CE_TASK=$(sed -n 's/^ceTaskId=//p' "$REPORT")
+          [ -n "$CE_TASK" ] || { echo "::error::Baseline analysis task id not found"; exit 1; }
+          for i in $(seq 1 60); do
+            STATUS=$(curl -fsS -H "Authorization: Bearer $SONAR_TOKEN" -G "$SONAR_HOST_URL/api/ce/task" \
+              --data-urlencode "id=$CE_TASK" | jq -r '.task.status') || STATUS=UNREACHABLE
+            echo "Attempt $i: baseline task $CE_TASK status=$STATUS"
+            case "$STATUS" in
+              SUCCESS) exit 0 ;;
+              FAILED|CANCELED) echo "::error::Baseline analysis $STATUS"; exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::Baseline analysis did not complete within 5 minutes"
+          exit 1
+
       - name: Create squashed head commit
         run: |
           # "New code" must be exactly the diff between base and head, regardless
