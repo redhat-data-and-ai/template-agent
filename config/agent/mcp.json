@@ -11,6 +11,15 @@
             "timeout": 30,
             "tool_prefix": "template"
         },
+        "temporal-mcp": {
+            "url": "http://localhost:5003/mcp",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": false,
+            "ssl_verify": false,
+            "timeout": 30,
+            "tool_prefix": "temporal"
+        },
         "template-mcp-server-dcr": {
             "url": "http://localhost:5001/mcp",
             // "url": "http://host.containers.internal:5001/mcp",
