@@ -131,14 +131,14 @@ def select_transcripts(namespaces: dict[str, list[Any]]) -> list[dict[str, Any]]
     chosen: list[dict[str, Any]] = []
     for root in sorted(groups):
 
-        def _score(item: tuple[str, list[Any]]) -> tuple[bool, int]:
-            messages = item[1]
+        def _score(item: tuple[str, list[Any]]) -> tuple[bool, bool, int]:
+            namespace, messages = item
             has_human = any(
                 isinstance(message, dict)
                 and str(message.get("type") or "").lower().startswith("human")
                 for message in messages
             )
-            return (has_human, len(messages))
+            return ("|" not in namespace, has_human, len(messages))
 
         _namespace, messages = max(groups[root], key=_score)
         built = transcript_from_messages(messages)
@@ -236,6 +236,8 @@ async def get_subagent_transcripts(thread_id: str, request: Request) -> dict[str
         raise
     except Exception as exc:
         logger.warning("Subagent transcript read failed: %s", exc)
-        return {"transcripts": []}
+        raise HTTPException(
+            status_code=503, detail="Could not read subagent transcripts"
+        ) from exc
 
     return {"transcripts": select_transcripts(namespaces)}

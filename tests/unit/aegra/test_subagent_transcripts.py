@@ -137,6 +137,8 @@ def test_select_transcripts_prefers_the_list_that_starts_with_a_person() -> None
     chosen = select_transcripts(
         {
             "tools:one|tools:inner": [
+                {"type": "human", "content": "The question"},
+                {"type": "ai", "id": "extra", "content": "nested extra"},
                 {"type": "ai", "id": "short", "content": "inner only"},
             ],
             "tools:one": [
@@ -178,6 +180,7 @@ class _Conn:
     def __init__(self, *, row: object = None, rows: list | None = None) -> None:
         self._row = row
         self._rows = rows or []
+        self.calls: list[tuple[str, object]] = []
 
     async def __aenter__(self) -> "_Conn":
         return self
@@ -185,7 +188,8 @@ class _Conn:
     async def __aexit__(self, *_args: object) -> bool:
         return False
 
-    async def execute(self, sql: str, _params: object = None) -> object:
+    async def execute(self, sql: str, params: object = None) -> object:
+        self.calls.append((sql, params))
         if "checkpoint_blobs" in sql:
             return _Rows(self._rows)
         return _Cursor(self._row)
@@ -233,9 +237,9 @@ async def test_saved_transcripts_hide_a_missing_thread_and_a_bad_read() -> None:
         patch("psycopg.AsyncConnection.connect", side_effect=RuntimeError("down")),
     ):
         settings.database_uri = "postgresql://example"
-        assert await get_subagent_transcripts("thread-1", request) == {
-            "transcripts": []
-        }
+        with pytest.raises(HTTPException) as failed:
+            await get_subagent_transcripts("thread-1", request)
+        assert failed.value.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -259,7 +263,8 @@ async def test_saved_transcripts_read_one_conversation_from_the_database() -> No
         ("tools:bad", b"not-msgpack"),
         ("tools:nested", nested),
     ]
-    connect = _connect_factory([_Conn(row=(1,)), _Conn(rows=rows)])
+    ownership = _Conn(row=(1,))
+    connect = _connect_factory([ownership, _Conn(rows=rows)])
     with (
         patch("deep_agent.aegra.auth.ENABLE_AUTH", True),
         patch(
@@ -273,3 +278,7 @@ async def test_saved_transcripts_read_one_conversation_from_the_database() -> No
         body = await get_subagent_transcripts("thread-1", request)
 
     assert body["transcripts"][0]["delegation"] == "Score the accounts"
+    assert any(
+        "user_id = %s" in sql and params == ("thread-1", "user-1")
+        for sql, params in ownership.calls
+    )

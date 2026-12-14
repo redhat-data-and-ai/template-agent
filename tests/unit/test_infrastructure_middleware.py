@@ -488,7 +488,11 @@ class TestRequestedSubagentMiddleware:
             ) as mock_append,
         ):
             mock_append.return_value = MagicMock()
-            mw._inject_requested_subagent(request)
+            result = mw._inject_requested_subagent(request)
+        assert result is request.override.return_value
+        request.override.assert_called_once_with(
+            system_message=mock_append.return_value,
+        )
         block = mock_append.call_args[0][1]
         assert "<requested-subagent>" in block
         assert "/analyst" in block
