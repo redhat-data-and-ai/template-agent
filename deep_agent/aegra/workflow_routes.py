@@ -326,10 +326,10 @@ def _parse_cron_step(raw: str, field: str) -> int:
             detail=f"Invalid cron {field}: step must be a positive integer, got '{safe_raw}'.",
         )
     value = _safe_int(raw)
-    if value < 1:
+    if value < 1 or value > 2_147_483_647:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid cron: {field} step must be >= 1, got {value}.",
+            detail=f"Invalid cron: {field} step must be 1-2147483647, got {value}.",
         )
     return value
 
