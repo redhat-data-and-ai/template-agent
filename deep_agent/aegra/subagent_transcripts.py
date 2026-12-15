@@ -62,56 +62,89 @@ def _thinking_from_content(content: Any) -> str:
     return "".join(parts)
 
 
+def _apply_tool_result(
+    raw: dict[str, Any], tools_by_id: dict[str, dict[str, Any]]
+) -> None:
+    tool_id = raw.get("tool_call_id")
+    match = tools_by_id.get(tool_id) if isinstance(tool_id, str) else None
+    if match is not None:
+        match["content"] = _text_from_content(raw.get("content"))
+
+
+def _tool_from_call(call: Any) -> dict[str, Any] | None:
+    if not isinstance(call, dict):
+        return None
+    name = call.get("name") if isinstance(call.get("name"), str) else ""
+    raw_args = call.get("args")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    if name == "task" and isinstance(args.get("subagent_type"), str):
+        name = args["subagent_type"]
+    return {"id": call.get("id") or "", "name": name, "args": args}
+
+
+def _tools_from_ai(
+    raw: dict[str, Any], tools_by_id: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    tool_calls: list[dict[str, Any]] = []
+    for call in raw.get("tool_calls") or []:
+        tool = _tool_from_call(call)
+        if tool is None:
+            continue
+        tool_calls.append(tool)
+        tool_id = tool["id"]
+        if isinstance(tool_id, str) and tool_id:
+            tools_by_id[tool_id] = tool
+    return tool_calls
+
+
+def _entry_from_ai(
+    raw: dict[str, Any],
+    tools_by_id: dict[str, dict[str, Any]],
+    index: int,
+) -> dict[str, Any] | None:
+    tool_calls = _tools_from_ai(raw, tools_by_id)
+    thinking = _thinking_from_content(raw.get("content"))
+    answer = _text_from_content(raw.get("content")).strip()
+    if not thinking and not answer and not tool_calls:
+        return None
+    entry: dict[str, Any] = {"id": raw.get("id") or f"m-{index}"}
+    if thinking:
+        entry["thinking"] = thinking
+    if answer:
+        entry["content"] = answer
+    if tool_calls:
+        entry["tool_calls"] = tool_calls
+    return entry
+
+
+def _read_message(
+    raw: Any,
+    delegation: str,
+    entries: list[dict[str, Any]],
+    tools_by_id: dict[str, dict[str, Any]],
+) -> str:
+    if not isinstance(raw, dict):
+        return delegation
+    kind = str(raw.get("type") or "").lower()
+    if kind in {"human", "humanmessage"}:
+        return delegation or _text_from_content(raw.get("content")).strip()
+    if kind in {"tool", "toolmessage"}:
+        _apply_tool_result(raw, tools_by_id)
+        return delegation
+    if kind in {"ai", "aimessage"}:
+        entry = _entry_from_ai(raw, tools_by_id, len(entries))
+        if entry is not None:
+            entries.append(entry)
+    return delegation
+
+
 def transcript_from_messages(messages: list[Any]) -> dict[str, Any] | None:
     """Turn one subagent message list into a delegation plus card entries."""
     delegation = ""
     entries: list[dict[str, Any]] = []
     tools_by_id: dict[str, dict[str, Any]] = {}
-
     for raw in messages:
-        if not isinstance(raw, dict):
-            continue
-        kind = str(raw.get("type") or "").lower()
-        if kind in {"human", "humanmessage"}:
-            if not delegation:
-                delegation = _text_from_content(raw.get("content")).strip()
-            continue
-        if kind in {"tool", "toolmessage"}:
-            tool_id = raw.get("tool_call_id")
-            match = tools_by_id.get(tool_id) if isinstance(tool_id, str) else None
-            if match is not None:
-                match["content"] = _text_from_content(raw.get("content"))
-            continue
-        if kind not in {"ai", "aimessage"}:
-            continue
-
-        tool_calls: list[dict[str, Any]] = []
-        for call in raw.get("tool_calls") or []:
-            if not isinstance(call, dict):
-                continue
-            name = call.get("name") if isinstance(call.get("name"), str) else ""
-            raw_args = call.get("args")
-            args = raw_args if isinstance(raw_args, dict) else {}
-            if name == "task" and isinstance(args.get("subagent_type"), str):
-                name = args["subagent_type"]
-            tool = {"id": call.get("id") or "", "name": name, "args": args}
-            tool_calls.append(tool)
-            if isinstance(tool["id"], str) and tool["id"]:
-                tools_by_id[tool["id"]] = tool
-
-        thinking = _thinking_from_content(raw.get("content"))
-        answer = _text_from_content(raw.get("content")).strip()
-        if not thinking and not answer and not tool_calls:
-            continue
-        entry: dict[str, Any] = {"id": raw.get("id") or f"m-{len(entries)}"}
-        if thinking:
-            entry["thinking"] = thinking
-        if answer:
-            entry["content"] = answer
-        if tool_calls:
-            entry["tool_calls"] = tool_calls
-        entries.append(entry)
-
+        delegation = _read_message(raw, delegation, entries, tools_by_id)
     if not delegation and not entries:
         return None
     return {"delegation": delegation, "entries": entries}
@@ -147,20 +180,48 @@ def select_transcripts(namespaces: dict[str, list[Any]]) -> list[dict[str, Any]]
     return chosen
 
 
-async def _load_namespace_messages(thread_id: str) -> dict[str, list[Any]]:
+def _unpack_ext(code: int, data: bytes) -> Any:
     import msgpack
+
+    try:
+        return msgpack.unpackb(data, raw=False, ext_hook=_unpack_ext)
+    except Exception:
+        return data
+
+
+def _message_dict(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, (list, tuple)) and len(item) >= 3 and isinstance(item[2], dict):
+        return item[2]
+    return None
+
+
+def _messages_from_blob(namespace: Any, blob: Any, thread_id: str) -> list[Any]:
+    import msgpack
+
+    if blob is None or not isinstance(namespace, str):
+        return []
+    try:
+        items = msgpack.unpackb(bytes(blob), raw=False, ext_hook=_unpack_ext)
+    except Exception as exc:
+        logger.debug("Skipping subagent blob for %s: %s", thread_id, exc)
+        return []
+    if not isinstance(items, (list, tuple)):
+        return []
+    messages: list[Any] = []
+    for item in items:
+        message = _message_dict(item)
+        if message is not None:
+            messages.append(message)
+    return messages
+
+
+async def _load_namespace_messages(thread_id: str) -> dict[str, list[Any]]:
     import psycopg
 
     from deep_agent.src.settings import settings
 
     if not settings.database_uri:
         return {}
-
-    def _ext_hook(code: int, data: bytes) -> Any:
-        try:
-            return msgpack.unpackb(data, raw=False, ext_hook=_ext_hook)
-        except Exception:
-            return data
 
     namespaces: dict[str, list[Any]] = {}
     async with await psycopg.AsyncConnection.connect(settings.database_uri) as conn:
@@ -176,29 +237,19 @@ async def _load_namespace_messages(thread_id: str) -> dict[str, list[Any]]:
             (thread_id,),
         )
         async for namespace, blob in rows:
-            if blob is None or not isinstance(namespace, str):
-                continue
-            try:
-                items = msgpack.unpackb(bytes(blob), raw=False, ext_hook=_ext_hook)
-            except Exception as exc:
-                logger.debug("Skipping subagent blob for %s: %s", thread_id, exc)
-                continue
-            if not isinstance(items, (list, tuple)):
-                continue
-            messages: list[Any] = []
-            for item in items:
-                if (
-                    isinstance(item, (list, tuple))
-                    and len(item) >= 3
-                    and isinstance(item[2], dict)
-                ):
-                    messages.append(item[2])
+            messages = _messages_from_blob(namespace, blob, thread_id)
             if messages:
                 namespaces[namespace] = messages
     return namespaces
 
 
-@router.get("/threads/{thread_id}/subagent-transcripts")
+@router.get(
+    "/threads/{thread_id}/subagent-transcripts",
+    responses={
+        404: {"description": "Thread not found"},
+        503: {"description": "Could not read subagent transcripts"},
+    },
+)
 async def get_subagent_transcripts(thread_id: str, request: Request) -> dict[str, Any]:
     """Return saved subagent conversations for one thread."""
     from deep_agent.aegra.auth import ENABLE_AUTH
