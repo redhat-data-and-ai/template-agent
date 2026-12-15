@@ -258,6 +258,11 @@ _CRON_FIELDS: list[tuple[str, int, int, dict[str, int]]] = [
 
 def _validate_cron(cron: str) -> None:
     """Raise 400 if *cron* is not a valid 5-field cron expression."""
+    if not cron.isascii():
+        raise HTTPException(
+            status_code=400,
+            detail="Cron expression must contain only ASCII characters.",
+        )
     parts = cron.split()
     if len(parts) != 5:
         safe_cron = cron[:80] + ("…" if len(cron) > 80 else "")
@@ -301,8 +306,9 @@ def _validate_cron_field(
 
 
 _NUMERIC_RE = re.compile(
-    r"^[0-9]{1,4}$"
+    r"^[0-9]+$"
 )  # NOSONAR S6353 — intentionally ASCII-only; \d matches non-ASCII digits that Temporal rejects
+_ASCII_TOKEN_RE = re.compile(r"^[\x20-\x7E]+$")
 
 
 def _parse_cron_step(raw: str, field: str) -> int:
@@ -330,7 +336,7 @@ def _parse_cron_int(
     aliases: dict[str, int],
 ) -> int:
     """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
-    resolved = aliases.get(raw.upper()) if aliases else None
+    resolved = aliases.get(raw.upper()) if aliases and raw.isascii() else None
     if resolved is not None:
         return resolved
     if not _NUMERIC_RE.fullmatch(raw):
