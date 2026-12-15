@@ -200,6 +200,120 @@ def _validate_name(name: str) -> None:
 
 _VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
 
+# --- Cron expression validation ------------------------------------------------
+# Temporal's server-side ScheduleSpec rejects out-of-range fields with a generic
+# gRPC error that surfaces as a 500 to the caller.  Validating here turns that
+# into a 400 with a human-readable message *before* the schedule is created.
+
+_MONTH_NAMES = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+_DOW_NAMES = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+
+_CRON_FIELDS: list[tuple[str, int, int, dict[str, int]]] = [
+    ("minute", 0, 59, {}),
+    ("hour", 0, 23, {}),
+    ("day-of-month", 1, 31, {}),
+    ("month", 1, 12, _MONTH_NAMES),
+    ("day-of-week", 0, 6, _DOW_NAMES),
+]
+
+
+def _validate_cron(cron: str) -> None:
+    """Raise 400 if *cron* is not a valid 5-field cron expression."""
+    parts = cron.split()
+    if len(parts) != 5:
+        safe_cron = cron[:80] + ("…" if len(cron) > 80 else "")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron expression '{safe_cron}': expected 5 fields "
+            f"(minute hour day-of-month month day-of-week), got {len(parts)}.",
+        )
+    for token, (field_name, lo, hi, aliases) in zip(parts, _CRON_FIELDS):
+        _validate_cron_field(token, field_name, lo, hi, aliases)
+
+
+def _validate_cron_field(
+    token: str, name: str, lo: int, hi: int, aliases: dict[str, int]
+) -> None:
+    """Validate a single cron field (supports ``*``, step, range, list)."""
+    for item in token.split(","):
+        step_parts = item.split("/", 1)
+        value_part = step_parts[0]
+
+        if value_part == "*":
+            if len(step_parts) == 2:
+                _parse_cron_int(step_parts[1], name, 1, hi, aliases, context="step")
+            continue
+
+        if "-" in value_part:
+            range_parts = value_part.split("-", 1)
+            range_lo = _parse_cron_int(range_parts[0], name, lo, hi, aliases)
+            range_hi = _parse_cron_int(range_parts[1], name, lo, hi, aliases)
+            if range_lo > range_hi:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid cron {name}: range start ({range_parts[0]}) "
+                    f"must be <= range end ({range_parts[1]}).",
+                )
+        else:
+            _parse_cron_int(value_part, name, lo, hi, aliases)
+
+        if len(step_parts) == 2:
+            _parse_cron_int(step_parts[1], name, 1, hi, aliases, context="step")
+
+
+def _parse_cron_int(
+    raw: str,
+    field: str,
+    lo: int,
+    hi: int,
+    aliases: dict[str, int],
+    *,
+    context: str = "",
+) -> int:
+    """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
+    resolved = aliases.get(raw.upper()) if aliases else None
+    if resolved is not None:
+        return resolved
+    try:
+        value = int(raw)
+    except ValueError:
+        allowed_names = ", ".join(sorted(aliases)) if aliases else ""
+        hint = f" or one of {allowed_names}" if allowed_names else ""
+        safe_raw = raw[:40] + ("…" if len(raw) > 40 else "")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron {field}: expected a number ({lo}-{hi}){hint}, "
+            f"got '{safe_raw}'.",
+        ) from None
+    if value < lo or value > hi:
+        label = f"{field} {context}".strip()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron: {label} must be {lo}-{hi}, got {value}.",
+        )
+    return value
+
 
 class NotificationConfig(BaseModel):
     """Notification settings for workflow events."""
@@ -303,11 +417,13 @@ def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
             status_code=400,
             detail="Cron expression is required (either top-level or in schedule).",
         )
+    _validate_cron(cron)
     if overlap_policy not in _VALID_OVERLAP_POLICIES:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
         )
+    logger.info("schedule_cron_resolved", cron=cron, timezone=timezone)
     return ScheduleConfig(
         cron=cron, timezone=timezone, overlap_policy=overlap_policy, paused=paused
     )
