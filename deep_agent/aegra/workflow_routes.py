@@ -207,26 +207,44 @@ _VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
 
 _MONTH_NAMES = {
     "JAN": 1,
+    "JANUARY": 1,
     "FEB": 2,
+    "FEBRUARY": 2,
     "MAR": 3,
+    "MARCH": 3,
     "APR": 4,
+    "APRIL": 4,
     "MAY": 5,
     "JUN": 6,
+    "JUNE": 6,
     "JUL": 7,
+    "JULY": 7,
     "AUG": 8,
+    "AUGUST": 8,
     "SEP": 9,
+    "SEPTEMBER": 9,
     "OCT": 10,
+    "OCTOBER": 10,
     "NOV": 11,
+    "NOVEMBER": 11,
     "DEC": 12,
+    "DECEMBER": 12,
 }
 _DOW_NAMES = {
     "SUN": 0,
+    "SUNDAY": 0,
     "MON": 1,
+    "MONDAY": 1,
     "TUE": 2,
+    "TUESDAY": 2,
     "WED": 3,
+    "WEDNESDAY": 3,
     "THU": 4,
+    "THURSDAY": 4,
     "FRI": 5,
+    "FRIDAY": 5,
     "SAT": 6,
+    "SATURDAY": 6,
 }
 
 _CRON_FIELDS: list[tuple[str, int, int, dict[str, int]]] = [
@@ -234,7 +252,7 @@ _CRON_FIELDS: list[tuple[str, int, int, dict[str, int]]] = [
     ("hour", 0, 23, {}),
     ("day-of-month", 1, 31, {}),
     ("month", 1, 12, _MONTH_NAMES),
-    ("day-of-week", 0, 6, _DOW_NAMES),
+    ("day-of-week", 0, 7, _DOW_NAMES),
 ]
 
 
@@ -262,7 +280,7 @@ def _validate_cron_field(
 
         if value_part == "*":
             if len(step_parts) == 2:
-                _parse_cron_int(step_parts[1], name, 1, hi, aliases, context="step")
+                _parse_cron_step(step_parts[1], name)
             continue
 
         if "-" in value_part:
@@ -279,7 +297,27 @@ def _validate_cron_field(
             _parse_cron_int(value_part, name, lo, hi, aliases)
 
         if len(step_parts) == 2:
-            _parse_cron_int(step_parts[1], name, 1, hi, aliases, context="step")
+            _parse_cron_step(step_parts[1], name)
+
+
+_NUMERIC_RE = re.compile(r"^\d+$")
+
+
+def _parse_cron_step(raw: str, field: str) -> int:
+    """Parse a step value — must be a positive integer (no aliases)."""
+    if not _NUMERIC_RE.fullmatch(raw):
+        safe_raw = raw[:40] + ("…" if len(raw) > 40 else "")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron {field}: step must be a positive integer, got '{safe_raw}'.",
+        )
+    value = int(raw)
+    if value < 1:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron: {field} step must be >= 1, got {value}.",
+        )
+    return value
 
 
 def _parse_cron_int(
@@ -288,16 +326,12 @@ def _parse_cron_int(
     lo: int,
     hi: int,
     aliases: dict[str, int],
-    *,
-    context: str = "",
 ) -> int:
     """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
     resolved = aliases.get(raw.upper()) if aliases else None
     if resolved is not None:
         return resolved
-    try:
-        value = int(raw)
-    except ValueError:
+    if not _NUMERIC_RE.fullmatch(raw):
         allowed_names = ", ".join(sorted(aliases)) if aliases else ""
         hint = f" or one of {allowed_names}" if allowed_names else ""
         safe_raw = raw[:40] + ("…" if len(raw) > 40 else "")
@@ -306,11 +340,11 @@ def _parse_cron_int(
             detail=f"Invalid cron {field}: expected a number ({lo}-{hi}){hint}, "
             f"got '{safe_raw}'.",
         ) from None
+    value = int(raw)
     if value < lo or value > hi:
-        label = f"{field} {context}".strip()
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid cron: {label} must be {lo}-{hi}, got {value}.",
+            detail=f"Invalid cron: {field} must be {lo}-{hi}, got {value}.",
         )
     return value
 

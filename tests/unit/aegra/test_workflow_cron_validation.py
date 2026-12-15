@@ -80,6 +80,9 @@ class TestInvalidMinute:
 
 
 class TestInvalidDayOfWeek:
+    def test_dow_7_is_sunday(self) -> None:
+        _validate_cron("0 9 * * 7")
+
     def test_dow_8(self) -> None:
         with pytest.raises(HTTPException) as exc_info:
             _validate_cron("0 9 * * 8")
@@ -312,3 +315,40 @@ class TestCreationScheduleIntegration:
             _creation_schedule(req)
         assert exc_info.value.status_code == 400
         assert "overlap_policy" in exc_info.value.detail
+
+
+class TestFullNameAliases:
+    """Full month and weekday names should be accepted."""
+
+    def test_full_month_name(self) -> None:
+        _validate_cron("0 0 1 January *")
+        _validate_cron("0 0 1 DECEMBER *")
+
+    def test_full_dow_name(self) -> None:
+        _validate_cron("0 9 * * Monday")
+        _validate_cron("0 9 * * FRIDAY")
+
+    def test_full_dow_range(self) -> None:
+        _validate_cron("0 9 * * Monday-Friday")
+
+
+class TestStepEdgeCases:
+    """Step values should not be compared against field maximum."""
+
+    def test_step_above_max_accepted(self) -> None:
+        _validate_cron("0 */24 * * *")
+
+    def test_step_with_alias_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 9 * * */SUN")
+        assert exc_info.value.status_code == 400
+        assert "step" in exc_info.value.detail.lower()
+
+
+class TestNumericSyntax:
+    """Python int() accepts underscores — we should not."""
+
+    def test_underscore_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("1_0 9 * * *")
+        assert exc_info.value.status_code == 400
