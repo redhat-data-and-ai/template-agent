@@ -205,18 +205,23 @@ class TestHandleMcpOauthCallback:
         UI's own origin, so a reflected sentence is a phishing surface even
         though it is HTML-escaped.
         """
+        description = "Your Red Hat session has expired. Call IT support on +1-555-0100"
         response = await handle_mcp_oauth_callback(
             code=None,
             state="some-state",
             request=_mock_request(),
             error="access_denied",
-            error_description=(
-                "Your Red Hat session has expired. Call IT support on +1-555-0100"
-            ),
+            error_description=description,
         )
         assert response.status_code == 400
-        assert b"555-0100" not in response.body
-        assert b"IT support" not in response.body
+        body = response.body.decode()
+        assert "Authorization was cancelled" in body
+
+        # Every word, not two sampled substrings: reflecting only the first
+        # sentence would still put attacker-controlled text on the page, and
+        # a two-substring check would wave it through.
+        leaked = [w for w in description.split() if len(w) > 3 and w in body]
+        assert not leaked, f"error_description leaked onto the page: {leaked}"
 
     async def test_successful_callback_returns_connected_html(self):
         state_payload = json.dumps(

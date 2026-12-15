@@ -78,13 +78,18 @@ class TestAuthGate:
 
     async def test_missing_token_is_rejected(self, fake_mcp: FakeMcpServer) -> None:
         fake_mcp.require_bearer({"good-token"})
-        with pytest.raises(Exception):
+        # The client runs the handshake in a task group, so the 401 arrives
+        # wrapped. Asserting on the inner status is what makes this a proof
+        # that the gate rejected, rather than that anything at all went wrong.
+        with pytest.raises(ExceptionGroup) as caught:
             await _tools_from(fake_mcp)
+        assert "401 Unauthorized" in str(caught.value.exceptions[0])
 
     async def test_wrong_token_is_rejected(self, fake_mcp: FakeMcpServer) -> None:
         fake_mcp.require_bearer({"good-token"})
-        with pytest.raises(Exception):
+        with pytest.raises(ExceptionGroup) as caught:
             await _tools_from(fake_mcp, token="wrong-token")
+        assert "401 Unauthorized" in str(caught.value.exceptions[0])
 
     async def test_correct_token_is_accepted(self, fake_mcp: FakeMcpServer) -> None:
         fake_mcp.require_bearer({"good-token"})
@@ -95,8 +100,9 @@ class TestAuthGate:
         self, fake_mcp: FakeMcpServer
     ) -> None:
         fake_mcp.require_scope("tools:write", granted={"tok": {"tools:read"}})
-        with pytest.raises(Exception):
+        with pytest.raises(ExceptionGroup) as caught:
             await _tools_from(fake_mcp, token="tok")
+        assert "401 Unauthorized" in str(caught.value.exceptions[0])
 
     async def test_sufficient_scope_is_accepted(self, fake_mcp: FakeMcpServer) -> None:
         fake_mcp.require_scope("tools:read", granted={"tok": {"tools:read"}})

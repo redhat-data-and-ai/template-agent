@@ -442,10 +442,9 @@ class TestDcr04FailureHandling:
             }
         )
 
-        with pytest.raises(Exception) as caught:
+        # The transport error propagates raw rather than becoming the 502
+        # HTTPException a rejection produces. If this ever raises
+        # HTTPException instead, the inconsistency has been fixed and both
+        # this test and the runbook finding should be updated.
+        with pytest.raises(httpx.ConnectError, match="All connection attempts failed"):
             await _connect()
-
-        assert not isinstance(caught.value, HTTPException), (
-            "behaviour changed: the connect error now produces an HTTPException. "
-            "Update the runbook finding, the inconsistency has been fixed."
-        )

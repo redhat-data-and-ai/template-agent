@@ -261,10 +261,10 @@ class TestOauth02TokenRefresh:
         await _force_stored_token_expiry(agent_name)
         fake_auth.failures.reject_refresh = True
 
+        server_cfg = agent_config.get_mcp_servers()[MCP_NAME]
+        resolver = get_mcp_credential_resolver()
         with pytest.raises(NeedsAuthorization):
-            await get_mcp_credential_resolver().resolve(
-                USER_ID, MCP_NAME, agent_config.get_mcp_servers()[MCP_NAME]
-            )
+            await resolver.resolve(USER_ID, MCP_NAME, server_cfg)
 
 
 class TestOauth03ScopedAccess:
