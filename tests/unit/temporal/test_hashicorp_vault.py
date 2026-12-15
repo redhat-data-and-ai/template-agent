@@ -568,3 +568,63 @@ class TestOutOfBandKeys:
         fake.kv[f"{PREFIX}/bad user/team-bot"] = {"ciphertext": "z"}
         assert [r.sa_name for r in store.records("alice")] == ["team-bot"]
         assert store.users() == ["alice"]
+
+
+class TestServiceAccountIsolation:
+    """Agents sharing one Vault base path must not see each other's SAs."""
+
+    @staticmethod
+    def _agent_store(fake: FakeVault, agent: str, org: str = "") -> HashiCorpVaultStore:
+        from unittest.mock import MagicMock
+
+        from deep_agent.temporal.identity.entities import AgentNamespace
+        from deep_agent.temporal.identity.settings import vault_config
+
+        app = MagicMock(
+            SCHEDULE_VAULT_PATH="team/sa",  # shared by every agent
+            SCHEDULE_VAULT_ADDR="https://vault.example.com",
+            SCHEDULE_VAULT_KV_MOUNT="secret",
+            SCHEDULE_VAULT_TOKEN="root",
+            SCHEDULE_VAULT_K8S_ROLE="",
+            SCHEDULE_VAULT_K8S_AUTH_MOUNT="kubernetes",
+            SCHEDULE_VAULT_ROLE_ID="",
+            SCHEDULE_VAULT_APPROLE_MOUNT="approle",
+            SCHEDULE_VAULT_NAMESPACE="",
+            SCHEDULE_VAULT_TLS_VERIFY=True,
+        )
+        config = vault_config(app, AgentNamespace(agent=agent, org=org))
+        client = httpx.Client(
+            base_url=config.addr, transport=httpx.MockTransport(fake.handler)
+        )
+        return HashiCorpVaultStore(config, client=client)
+
+    @pytest.mark.parametrize(
+        ("agent", "org"),
+        [("hr-agent", "acme"), ("sales-agent", "globex"), ("sales-agent", "")],
+    )
+    def test_other_agent_cannot_see_service_account(self, agent, org):
+        fake = FakeVault()
+        mine = self._agent_store(fake, "sales-agent", "acme")
+        theirs = self._agent_store(fake, agent, org)
+        mine.write("alice-sub", ServiceAccountRecord("team-bot", "ct"))
+
+        assert mine.read("alice-sub", "team-bot") is not None
+        assert theirs.read("alice-sub", "team-bot") is None  # same user, other agent
+        assert theirs.records("alice-sub") == []
+        assert theirs.users() == []
+        assert theirs.create("alice-sub", ServiceAccountRecord("team-bot", "other"))
+        assert mine.read("alice-sub", "team-bot").ciphertext == "ct"  # untouched
+
+    def test_other_owner_cannot_see_service_account(self):
+        fake = FakeVault()
+        store = self._agent_store(fake, "sales-agent", "acme")
+        store.write("alice-sub", ServiceAccountRecord("team-bot", "ct"))
+        assert store.read("bob-sub", "team-bot") is None
+        assert store.records("bob-sub") == []
+
+    def test_keys_are_scoped_by_org_agent_and_owner(self):
+        fake = FakeVault()
+        self._agent_store(fake, "sales-agent", "acme").write(
+            "alice-sub", ServiceAccountRecord("team-bot", "ct")
+        )
+        assert list(fake.kv) == ["team/sa/acme/sales-agent/alice-sub/team-bot"]

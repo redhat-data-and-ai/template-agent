@@ -53,6 +53,13 @@ class IdentitySettings:
                 f"SCHEDULE_VAULT_BACKEND must be '{VAULT_BACKEND_LOCAL}' or "
                 f"'{VAULT_BACKEND_HASHICORP}', got {backend!r}"
             )
+        if backend == VAULT_BACKEND_HASHICORP and not app.DEPLOYED_AGENT_NAME.strip():
+            # Without it every agent falls back to the same default name and
+            # they would all read each other's service accounts.
+            raise ValueError(
+                "DEPLOYED_AGENT_NAME must be set when SCHEDULE_VAULT_BACKEND="
+                f"{VAULT_BACKEND_HASHICORP}, so service accounts are isolated per agent"
+            )
         return cls(
             sso_issuer_url=auth.SSO_ISSUER_URL,
             sso_token_url=os.environ.get(SSO_TOKEN_URL_ENV, "").strip(),
@@ -99,7 +106,11 @@ def vault_config(app: Any, namespace: AgentNamespace) -> VaultConfig:
 
 
 def _vault_prefix(app: Any, namespace: AgentNamespace) -> str:
-    """``SCHEDULE_VAULT_PATH``, else ``<org>/<agent>/sa``.
+    """``<SCHEDULE_VAULT_PATH>/<org|_>/<agent>``, else ``<org|_>/<agent>/sa``.
+
+    The org and agent are always part of the prefix, so service accounts are
+    isolated per org, agent and owner (the owner's ``sub`` is the next path
+    segment) even when several agents share one ``SCHEDULE_VAULT_PATH``.
 
     Raises:
         ValueError: ``SCHEDULE_VAULT_PATH`` still looks like a local folder
@@ -111,9 +122,11 @@ def _vault_prefix(app: Any, namespace: AgentNamespace) -> str:
         raise ValueError(
             f"SCHEDULE_VAULT_PATH={path!r} looks like a local folder; with "
             "SCHEDULE_VAULT_BACKEND=hashicorp it must be the path inside the KV "
-            "mount, e.g. 'team/agent/sa'"
+            "mount, e.g. 'team/sa'"
         )
-    return path.strip("/") or "/".join((*namespace.storage_parts, "sa"))
+    scope = "/".join(namespace.storage_parts)
+    base = path.strip("/")
+    return f"{base}/{scope}" if base else f"{scope}/sa"
 
 
 def parse_roles(raw: str, setting: str) -> frozenset[str]:

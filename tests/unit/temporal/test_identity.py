@@ -903,10 +903,42 @@ class TestIdentitySettings:
             self._hashicorp(DEPLOYED_AGENT_ORG="acme").vault_config.prefix
             == "acme/sales-agent/sa"
         )
+        # An override is a base path: org and agent are still appended
         assert (
-            self._hashicorp(SCHEDULE_VAULT_PATH="team/agent/sa/").vault_config.prefix
-            == "team/agent/sa"
+            self._hashicorp(SCHEDULE_VAULT_PATH="team/sa/").vault_config.prefix
+            == "team/sa/_/sales-agent"
         )
+        assert (
+            self._hashicorp(
+                SCHEDULE_VAULT_PATH="team/sa", DEPLOYED_AGENT_ORG="acme"
+            ).vault_config.prefix
+            == "team/sa/acme/sales-agent"
+        )
+
+    def test_agents_sharing_vault_path_get_separate_prefixes(self):
+        prefixes = {
+            self._hashicorp(
+                SCHEDULE_VAULT_PATH="team/sa",
+                DEPLOYED_AGENT_NAME=agent,
+                DEPLOYED_AGENT_ORG=org,
+            ).vault_config.prefix
+            for agent, org in [
+                ("sales-agent", ""),
+                ("hr-agent", ""),
+                ("sales-agent", "acme"),
+                ("sales-agent", "globex"),
+            ]
+        }
+        assert len(prefixes) == 4
+
+    @pytest.mark.parametrize("name", ["", "   "])
+    def test_hashicorp_requires_agent_name(self, name):
+        with pytest.raises(ValueError, match="DEPLOYED_AGENT_NAME must be set"):
+            self._hashicorp(DEPLOYED_AGENT_NAME=name)
+
+    def test_local_backend_keeps_default_agent_name(self):
+        s = self._load(DEPLOYED_AGENT_NAME="")
+        assert s.namespace.agent == "local-agent"
 
     @pytest.mark.parametrize("path", ["/Users/me/.vault", ".vault", "./v", "~/v"])
     def test_hashicorp_rejects_leftover_local_folder(self, path):
@@ -1783,6 +1815,26 @@ class TestStorageNamespace:
         namespace = AgentNamespace(" Sales-Agent ", " ACME ")
         assert (namespace.agent, namespace.org) == ("sales-agent", "acme")
         assert namespace == AgentNamespace("sales-agent", "acme")
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            AgentNamespace(agent="hr-agent"),  # different agent, same org
+            AgentNamespace(agent="sales-agent", org="globex"),  # same agent, other org
+        ],
+    )
+    def test_service_accounts_are_isolated_per_agent_and_org(self, tmp_path, other):
+        LocalVault.initialize(tmp_path, VAULT_TOKEN)
+        mine = LocalVault(
+            tmp_path, VAULT_TOKEN, AgentNamespace(agent="sales-agent", org="acme")
+        )
+        theirs = LocalVault(tmp_path, VAULT_TOKEN, other)
+        mine.write("alice-sub", ServiceAccountRecord("team-bot", "ct"))
+
+        assert mine.read("alice-sub", "team-bot") is not None
+        assert theirs.read("alice-sub", "team-bot") is None  # same user, other agent
+        assert theirs.records("alice-sub") == []
+        assert mine.read("bob-sub", "team-bot") is None  # same agent, other user
 
     def test_no_org_and_org_agent_never_overlap(self, tmp_path):
         LocalVault.initialize(tmp_path, VAULT_TOKEN)
