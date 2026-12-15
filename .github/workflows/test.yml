@@ -75,3 +75,146 @@ jobs:
         fail_ci_if_error: false
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  mcp-integration-tests:
+    name: MCP Auth Flow Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # Separate job, not extra steps on unit-tests: a service-container
+    # failure must not take down the unit run or its coverage gate.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # Without a health check the suite can connect before Postgres is
+        # accepting, and the CI guard turns that race into a red job rather
+        # than the skip a developer would get locally.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Setup Python with uv
+      uses: ./.github/actions/setup-python-uv
+      with:
+        python-version: "3.14"
+
+    # The suite refuses to run against a database whose name is not clearly
+    # disposable, because its migrations can DROP mcp_oauth_clients.
+    # psycopg, not psql: psycopg is a declared dependency so it is certainly
+    # present, whereas `psql` is an assumption about the runner image. Same
+    # reason the assertion step below is Python rather than `grep -oP`.
+    - name: Create the disposable test database
+      env:
+        TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      run: |
+        source .venv/bin/activate
+        python - <<'EOF'
+        import psycopg
+        with psycopg.connect(
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+            autocommit=True,
+            connect_timeout=10,
+        ) as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM pg_database WHERE datname = 'aif_test'"
+            ).fetchone()
+            if not existing:
+                conn.execute("CREATE DATABASE aif_test")
+        print("aif_test ready")
+
+        import os, redis
+        redis.from_url(os.environ["TEST_REDIS_URL"], socket_connect_timeout=10).ping()
+        print("redis reachable")
+        EOF
+
+    # Scoped to tests/integration/mcp deliberately. A bare `pytest
+    # tests/integration` would also collect nine pre-existing modules that
+    # have never run in CI, one of which expects a live server on :2024.
+    #
+    # GitHub sets CI=true, which makes an unreachable backend FAIL instead of
+    # skip. Without that a job whose services never started would report
+    # "33 passed" and go green having run a third of the suite.
+    - name: Run MCP auth flow integration tests
+      env:
+        TEST_DATABASE_URI: postgresql://postgres:postgres@127.0.0.1:5432/aif_test
+        TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      run: |
+        source .venv/bin/activate && pytest tests/integration/mcp -v \
+          --junitxml=mcp-integration-results.xml
+
+    # Division of labour, measured rather than assumed:
+    #   - unreachable backends under CI become test ERRORS, so pytest itself
+    #     exits 1 and the job is already red (verified: errors=62, exit 1)
+    #   - this step catches the cases where pytest exits 0 but the run was
+    #     hollow: any skip, or a collection that silently shrank
+    # It runs with `if: always()` so a red run still reports the counts.
+    - name: Assert the suite actually ran
+      if: '!cancelled()'
+      run: |
+        if [ ! -f mcp-integration-results.xml ]; then
+          echo "::error::no results file; the suite did not run"; exit 1
+        fi
+        source .venv/bin/activate
+        # Python, not `grep -oP`: GNU-only, so the logic could not be
+        # tested outside the runner. This version was exercised against a
+        # healthy run, an all-skipped run, a single stray skip and a broken
+        # collection before being committed.
+        python - <<'EOF'
+        import sys, xml.etree.ElementTree as ET
+        root = ET.parse("mcp-integration-results.xml").getroot()
+        suite = root if root.tag == "testsuite" else root.find("testsuite")
+        tests = int(suite.get("tests", 0))
+        skipped = int(suite.get("skipped", 0))
+        errors = int(suite.get("errors", 0))
+        failures = int(suite.get("failures", 0))
+        passed = tests - skipped - errors - failures
+        print(
+            f"collected={tests} passed={passed} skipped={skipped} "
+            f"errors={errors} failures={failures}"
+        )
+        # Count what PASSED, not what was collected. Reading `tests` alone
+        # made this step decorative in the case it exists for: a run with
+        # both backends dead reported collected=95 skipped=0 and this step
+        # went green, while 62 tests had errored. Only pytest's exit code
+        # was holding the line.
+        # Any error or failure is red, regardless of the floor. Found by
+        # running a real junit through this gate: 95 passed + 1 failure
+        # cleared the floor and the step exited 0. pytest would still have
+        # failed the job, but a gate that disagrees with the run it is
+        # checking is not a gate.
+        if errors or failures:
+            sys.exit(
+                f"::error::{errors} error(s) and {failures} failure(s) in the run"
+            )
+        if passed < 80:
+            sys.exit(f"::error::only {passed} tests passed, expected 80+")
+        if skipped:
+            sys.exit(
+                f"::error::{skipped} test(s) skipped. In CI the backends must "
+                "be reachable, so a skip means the job verified less than it "
+                "appears to. If this is a deliberate xfail or deselection, "
+                "update this gate rather than ignoring it."
+            )
+        EOF

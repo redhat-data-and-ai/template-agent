@@ -92,11 +92,21 @@ async def mcp_oauth_callback(
     request: Request,
     code: str | None = None,
     state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
 ) -> HTMLResponse:
-    """Handle the OAuth redirect — exchange code and notify the UI opener."""
+    """Handle the OAuth redirect — exchange code and notify the UI opener.
+
+    ``error``/``error_description`` are the RFC 6749 failure response an
+    authorization server sends in place of ``code`` when consent is declined.
+    They were previously absent from this signature, so FastAPI discarded
+    them and a cancelled consent fell through to the missing-code guard.
+    """
     from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_oauth_callback
 
-    return await handle_mcp_oauth_callback(code, state, request)
+    return await handle_mcp_oauth_callback(
+        code, state, request, error=error, error_description=error_description
+    )
 
 
 @router.get("/mcp/oauth/connections")

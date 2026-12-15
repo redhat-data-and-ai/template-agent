@@ -1,0 +1,64 @@
+{
+    // Agent config for template-ui's live e2e suite (RHITAIF-1478, AC1).
+    //
+    // This file is committed on purpose. The live suite's assertions name
+    // "Live OAuth Service" and "Live DCR Service", and those strings used to
+    // exist only in a hand-edited file under /tmp, which meant the suite
+    // passed on exactly one machine and anyone following the runbook got
+    // five failures.
+    //
+    // The URLs point at 127.0.0.1:1 (a closed port) deliberately. The
+    // connections surface this suite exercises never dials the MCP server or
+    // the IdP: it reads config and the token store only. A connect attempt is
+    // *supposed* to fail, which is what the failure-path test asserts.
+    //
+    // The sso entry is load-bearing, not filler. /mcp/oauth/connections
+    // filters to {oauth, dcr}, so a live test asserts this server does NOT
+    // appear. That is the proof the UI genuinely has no SSO surface, rather
+    // than a claim read off the source.
+    "mcpServers": {
+        "live-oauth-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "oauth",
+            "display_name": "Live OAuth Service",
+            "description": "OAuth service for the live e2e suite",
+            "ssl_verify": false,
+            "timeout": 5,
+            "oauth": {
+                "client_id": "live-client",
+                "authorization_endpoint": "http://127.0.0.1:1/authorize",
+                "token_endpoint": "http://127.0.0.1:1/token"
+            }
+        },
+        "live-dcr-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "dcr",
+            "display_name": "Live DCR Service",
+            "description": "DCR service for the live e2e suite",
+            "ssl_verify": false,
+            "timeout": 5,
+            "oauth": {
+                "authorization_endpoint": "http://127.0.0.1:1/authorize",
+                "token_endpoint": "http://127.0.0.1:1/token",
+                "registration_endpoint": "http://127.0.0.1:1/register"
+            }
+        },
+        "live-sso-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "sso",
+            "display_name": "Live SSO Service",
+            "description": "Must never appear in /mcp/oauth/connections",
+            "ssl_verify": false,
+            "timeout": 5
+        }
+    }
+}
