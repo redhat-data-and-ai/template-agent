@@ -314,6 +314,11 @@ _ASCII_TOKEN_RE = re.compile(r"^[\x20-\x7E]+$")
 def _safe_int(raw: str) -> int:
     """Convert ASCII digit string to int, stripping leading zeros safely."""
     stripped = raw.lstrip("0") or "0"
+    if len(stripped) > 10:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cron: numeric value too large ({len(raw)} digits).",
+        )
     return int(stripped)
 
 
