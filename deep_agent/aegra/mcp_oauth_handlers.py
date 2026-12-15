@@ -195,9 +195,49 @@ async def handle_mcp_connect(
 
 
 async def handle_mcp_oauth_callback(
-    code: str | None, state: str | None, request: Request
+    code: str | None,
+    state: str | None,
+    request: Request,
+    error: str | None = None,
+    error_description: str | None = None,
 ) -> HTMLResponse:
-    """Exchange authorization code and persist tokens, then notify the opener."""
+    """Exchange authorization code and persist tokens, then notify the opener.
+
+    ``error`` and ``error_description`` are the RFC 6749 §4.1.2.1 failure
+    response. The authorization server sends them *instead of* ``code`` when
+    the user declines consent or the request is rejected. Handling them
+    separately matters: without it a cancelled consent is indistinguishable
+    from a malformed request, and the user is told "Missing code or state
+    parameter", which describes nothing they did.
+    """
+    if error:
+        # Distinguish the user's own choice from a server-side refusal, since
+        # only one of them is worth retrying.
+        cancelled = error in {"access_denied", "consent_required", "login_required"}
+        detail = (error_description or "").strip()
+        message = (
+            "Authorization was cancelled. You can close this window and try "
+            "again when you are ready."
+            if cancelled
+            else "Authorization failed. Please close this window and try again."
+        )
+        # `error_description` is supplied by whoever controls the redirect and
+        # this route is unauthenticated, so it is NEVER put on the page. It is
+        # escaped (`html.escape` in `_callback_html`) so it was not XSS, but a
+        # reflected sentence is a phishing surface on a trusted internal
+        # hostname: a probe rendered "Your Red Hat session has expired. Call IT
+        # support on +1-555-0100". The BFF re-serves this body verbatim, so it
+        # would also appear on the UI's own origin.
+        #
+        # It is still logged, where operators need it and users cannot see it.
+        logger.info(
+            "OAuth callback returned an error response: error=%s description=%s",
+            error,
+            detail or "(none)",
+        )
+        # 400 either way: no token was issued. The page text is what changes.
+        return HTMLResponse(_callback_html(error=message), status_code=400)
+
     if not code or not state:
         return HTMLResponse(
             _callback_html(error="Missing code or state parameter"),
