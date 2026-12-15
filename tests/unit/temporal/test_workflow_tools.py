@@ -420,6 +420,52 @@ class TestUpdateWorkflow:
         result = await update_workflow("weekly", cron="0 10 * * MON")
         assert result["status"] == "success"
 
+    async def test_update_overlap_policy(self, mock_client):
+        handle = AsyncMock()
+
+        async def _capture_update(updater):
+            desc_input = MagicMock()
+            action = MagicMock()
+            action.args = [{"prompt": "hello", "name": "weekly"}]
+            desc_input.description.schedule.action = action
+            desc_input.description.schedule.spec = MagicMock()
+            desc_input.description.schedule.state = MagicMock()
+            desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
+            desc_input.description.schedule.policy = MagicMock()
+            result = updater(desc_input)
+            from temporalio.client import ScheduleOverlapPolicy
+
+            assert result.schedule.policy.overlap == ScheduleOverlapPolicy.ALLOW_ALL
+            return result
+
+        handle.update = _capture_update
+        mock_client.get_schedule_handle.return_value = handle
+        result = await update_workflow("weekly", overlap_policy="allow")
+        assert result["status"] == "success"
+
+    async def test_update_overlap_policy_invalid_ignored(self, mock_client):
+        handle = AsyncMock()
+        original_overlap = object()
+
+        async def _capture_update(updater):
+            desc_input = MagicMock()
+            action = MagicMock()
+            action.args = [{"prompt": "hello", "name": "weekly"}]
+            desc_input.description.schedule.action = action
+            desc_input.description.schedule.spec = MagicMock()
+            desc_input.description.schedule.state = MagicMock()
+            desc_input.description.schedule.state.note = "weekly | 0 9 * * MON"
+            desc_input.description.schedule.policy = MagicMock()
+            desc_input.description.schedule.policy.overlap = original_overlap
+            result = updater(desc_input)
+            assert result.schedule.policy.overlap is original_overlap
+            return result
+
+        handle.update = _capture_update
+        mock_client.get_schedule_handle.return_value = handle
+        result = await update_workflow("weekly", overlap_policy="invalid")
+        assert result["status"] == "success"
+
     async def test_error(self, mock_client):
         mock_client.get_schedule_handle.return_value.update = AsyncMock(
             side_effect=Exception("fail")
