@@ -407,3 +407,18 @@ class TestPrefixAliases:
 
     def test_sa_accepted_unambiguous(self) -> None:
         _validate_cron("0 9 * * SA")
+
+    def test_single_letter_dow_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 9 * * F")
+        assert exc_info.value.status_code == 400
+
+    def test_single_letter_month_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 0 1 M *")
+        assert exc_info.value.status_code == 400
+
+    def test_two_letter_month_rejected(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 0 1 JA *")
+        assert exc_info.value.status_code == 400

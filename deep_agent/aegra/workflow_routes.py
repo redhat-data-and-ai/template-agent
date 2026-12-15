@@ -247,12 +247,12 @@ _DOW_NAMES = {
     "SATURDAY": 6,
 }
 
-_CRON_FIELDS: list[tuple[str, int, int, dict[str, int]]] = [
-    ("minute", 0, 59, {}),
-    ("hour", 0, 23, {}),
-    ("day-of-month", 1, 31, {}),
-    ("month", 1, 12, _MONTH_NAMES),
-    ("day-of-week", 0, 7, _DOW_NAMES),
+_CRON_FIELDS: list[tuple[str, int, int, dict[str, int], int]] = [
+    ("minute", 0, 59, {}, 0),
+    ("hour", 0, 23, {}, 0),
+    ("day-of-month", 1, 31, {}, 0),
+    ("month", 1, 12, _MONTH_NAMES, 3),
+    ("day-of-week", 0, 7, _DOW_NAMES, 2),
 ]
 
 
@@ -271,12 +271,12 @@ def _validate_cron(cron: str) -> None:
             detail=f"Invalid cron expression '{safe_cron}': expected 5 fields "
             f"(minute hour day-of-month month day-of-week), got {len(parts)}.",
         )
-    for token, (field_name, lo, hi, aliases) in zip(parts, _CRON_FIELDS):
-        _validate_cron_field(token, field_name, lo, hi, aliases)
+    for token, (field_name, lo, hi, aliases, min_prefix) in zip(parts, _CRON_FIELDS):
+        _validate_cron_field(token, field_name, lo, hi, aliases, min_prefix)
 
 
 def _validate_cron_field(
-    token: str, name: str, lo: int, hi: int, aliases: dict[str, int]
+    token: str, name: str, lo: int, hi: int, aliases: dict[str, int], min_prefix: int
 ) -> None:
     """Validate a single cron field (supports ``*``, step, range, list)."""
     for item in token.split(","):
@@ -290,8 +290,12 @@ def _validate_cron_field(
 
         if "-" in value_part:
             range_parts = value_part.split("-", 1)
-            range_lo = _parse_cron_int(range_parts[0], name, lo, hi, aliases)
-            range_hi = _parse_cron_int(range_parts[1], name, lo, hi, aliases)
+            range_lo = _parse_cron_int(
+                range_parts[0], name, lo, hi, aliases, min_prefix
+            )
+            range_hi = _parse_cron_int(
+                range_parts[1], name, lo, hi, aliases, min_prefix
+            )
             if range_lo > range_hi:
                 raise HTTPException(
                     status_code=400,
@@ -299,7 +303,7 @@ def _validate_cron_field(
                     f"must be <= range end ({range_parts[1]}).",
                 )
         else:
-            _parse_cron_int(value_part, name, lo, hi, aliases)
+            _parse_cron_int(value_part, name, lo, hi, aliases, min_prefix)
 
         if len(step_parts) == 2:
             _parse_cron_step(step_parts[1], name)
@@ -311,12 +315,14 @@ _NUMERIC_RE = re.compile(
 _ASCII_TOKEN_RE = re.compile(r"^[\t\x20-\x7E]+$")
 
 
-def _resolve_alias(raw: str, aliases: dict[str, int]) -> int | None:
+def _resolve_alias(raw: str, aliases: dict[str, int], min_prefix: int) -> int | None:
     """Resolve a named alias, supporting prefix matching like Temporal."""
     upper = raw.upper()
     exact = aliases.get(upper)
     if exact is not None:
         return exact
+    if len(upper) < min_prefix:
+        return None
     matches = {val for name, val in aliases.items() if name.startswith(upper)}
     if len(matches) == 1:
         return next(iter(matches))
@@ -362,10 +368,11 @@ def _parse_cron_int(
     lo: int,
     hi: int,
     aliases: dict[str, int],
+    min_prefix: int = 0,
 ) -> int:
     """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
     resolved = (
-        _resolve_alias(raw, aliases)
+        _resolve_alias(raw, aliases, min_prefix)
         if aliases and _ASCII_TOKEN_RE.fullmatch(raw)
         else None
     )
