@@ -368,3 +368,42 @@ class TestZeroPadded:
 
     def test_zero_padded_step(self) -> None:
         _validate_cron("*/01 * * * *")
+
+
+class TestTabSeparator:
+    """Temporal accepts tabs between fields."""
+
+    def test_tab_between_fields(self) -> None:
+        _validate_cron("0\t9\t*\t*\t*")
+
+    def test_mixed_tabs_and_spaces(self) -> None:
+        _validate_cron("0\t9 * * MON")
+
+
+class TestPrefixAliases:
+    """Temporal accepts unambiguous prefix aliases like SEPT, TU."""
+
+    def test_sept_accepted(self) -> None:
+        _validate_cron("0 0 1 SEPT *")
+
+    def test_tu_accepted(self) -> None:
+        _validate_cron("0 9 * * TU")
+
+    def test_th_accepted(self) -> None:
+        _validate_cron("0 9 * * TH")
+
+    def test_ju_rejected_ambiguous(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 0 1 JU *")
+        assert exc_info.value.status_code == 400
+
+    def test_ma_rejected_ambiguous(self) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _validate_cron("0 0 1 MA *")
+        assert exc_info.value.status_code == 400
+
+    def test_we_accepted_unambiguous(self) -> None:
+        _validate_cron("0 9 * * WE")
+
+    def test_sa_accepted_unambiguous(self) -> None:
+        _validate_cron("0 9 * * SA")

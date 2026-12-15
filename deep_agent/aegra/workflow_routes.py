@@ -308,7 +308,19 @@ def _validate_cron_field(
 _NUMERIC_RE = re.compile(
     r"^[0-9]+$"  # NOSONAR S6353 — ASCII-only; \d accepts non-ASCII digits
 )
-_ASCII_TOKEN_RE = re.compile(r"^[\x20-\x7E]+$")
+_ASCII_TOKEN_RE = re.compile(r"^[\t\x20-\x7E]+$")
+
+
+def _resolve_alias(raw: str, aliases: dict[str, int]) -> int | None:
+    """Resolve a named alias, supporting prefix matching like Temporal."""
+    upper = raw.upper()
+    exact = aliases.get(upper)
+    if exact is not None:
+        return exact
+    matches = {val for name, val in aliases.items() if name.startswith(upper)}
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None
 
 
 def _safe_int(raw: str) -> int:
@@ -353,7 +365,9 @@ def _parse_cron_int(
 ) -> int:
     """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
     resolved = (
-        aliases.get(raw.upper()) if aliases and _ASCII_TOKEN_RE.fullmatch(raw) else None
+        _resolve_alias(raw, aliases)
+        if aliases and _ASCII_TOKEN_RE.fullmatch(raw)
+        else None
     )
     if resolved is not None:
         return resolved
