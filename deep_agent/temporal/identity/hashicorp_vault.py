@@ -1,8 +1,12 @@
 """HashiCorp Vault (KV v2) implementation of ``SecretStore``.
 
-Layout (``prefix`` defaults to ``<org|_>/<agent>/sa``)::
+Layout (``prefix`` is ``<SCHEDULE_VAULT_PATH>/<org|_>/<agent>``, or
+``<org|_>/<agent>/sa`` when ``SCHEDULE_VAULT_PATH`` is empty)::
 
     <mount>/data/<prefix>/<owner sub>/<sa_name>   →  {"ciphertext": "..."}
+
+The prefix always contains the org and agent and the next segment is the
+owner's ``sub``, so service accounts are isolated per org, agent and owner.
 
 The pod authenticates as itself; the user only decides which folder is
 used, exactly as with ``LocalVault``. Auth method, first one configured wins:
