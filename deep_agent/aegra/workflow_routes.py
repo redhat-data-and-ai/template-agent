@@ -295,7 +295,7 @@ def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
     if req.schedule:
         cron = req.schedule.cron or cron
         timezone = req.schedule.timezone
-        overlap_policy = req.schedule.overlap_policy
+        overlap_policy = req.schedule.overlap_policy or overlap_policy
         paused = req.schedule.paused
 
     if not cron:
@@ -623,6 +623,7 @@ async def update_workflow(
     if req.schedule and req.schedule.cron:
         cron = req.schedule.cron
 
+    overlap_policy = req.schedule.overlap_policy if req.schedule else None
     result = await _update_wf(
         sid,
         prompt=req.prompt,
@@ -632,6 +633,7 @@ async def update_workflow(
         retries=req.retries,
         description=req.description,
         notification=req.notification.model_dump() if req.notification else None,
+        overlap_policy=overlap_policy,
     )
     if result.get("status") == "error":
         emit_audit_event(
