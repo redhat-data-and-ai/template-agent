@@ -185,7 +185,7 @@ class ScheduleConfig(BaseModel):
 
     cron: str = ""
     timezone: str = "UTC"
-    overlap_policy: str = "skip"
+    overlap_policy: str | None = None
     paused: bool = False
 
 
@@ -214,7 +214,8 @@ async def create_workflow(
     if blocker:
         return {"status": "error", "message": blocker}
     config = schedule if schedule is not None else ScheduleConfig(cron=cron)
-    cron, timezone, overlap_policy = config.cron, config.timezone, config.overlap_policy
+    cron, timezone = config.cron, config.timezone
+    overlap_policy = config.overlap_policy or "skip"
     created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()

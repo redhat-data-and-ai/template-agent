@@ -421,12 +421,18 @@ class TestUpdateWorkflow:
         assert result["status"] == "success"
 
     async def test_update_overlap_policy(self, mock_client):
+        from temporalio.client import ScheduleActionStartWorkflow
+
         handle = AsyncMock()
 
         async def _capture_update(updater):
             desc_input = MagicMock()
-            action = MagicMock()
-            action.args = [{"prompt": "hello", "name": "weekly"}]
+            action = ScheduleActionStartWorkflow(
+                "BlueprintWorkflow",
+                args=[{"prompt": "hello", "name": "weekly"}],
+                id="wf-id",
+                task_queue="tq",
+            )
             desc_input.description.schedule.action = action
             desc_input.description.schedule.spec = MagicMock()
             desc_input.description.schedule.state = MagicMock()
@@ -436,6 +442,7 @@ class TestUpdateWorkflow:
             from temporalio.client import ScheduleOverlapPolicy
 
             assert result.schedule.policy.overlap == ScheduleOverlapPolicy.ALLOW_ALL
+            assert action.args[0]["schedule"]["overlap_policy"] == "allow"
             return result
 
         handle.update = _capture_update

@@ -295,7 +295,7 @@ def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
     if req.schedule:
         cron = req.schedule.cron or cron
         timezone = req.schedule.timezone
-        overlap_policy = req.schedule.overlap_policy
+        overlap_policy = req.schedule.overlap_policy or overlap_policy
         paused = req.schedule.paused
 
     if not cron:
