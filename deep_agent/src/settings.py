@@ -307,8 +307,9 @@ class Settings(BaseSettings):
     # ── Scheduled runs (service accounts) ─────────────────────────────
     SCHEDULE_VAULT_PATH: str = Field(
         default="",
-        description="local: folder (default .vault). hashicorp: path prefix "
-        "inside the KV mount (default <org>/<agent>/sa).",
+        description="local: folder (default .vault). hashicorp: base path "
+        "inside the KV mount; <org>/<agent> is always appended (default "
+        "<org>/<agent>/sa).",
     )
     SCHEDULE_DEVELOPER_ROLES: str = Field(
         default="owners,admins,builders",
