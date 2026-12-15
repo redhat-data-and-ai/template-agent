@@ -306,9 +306,15 @@ def _validate_cron_field(
 
 
 _NUMERIC_RE = re.compile(
-    r"^[0-9]{1,10}$"  # NOSONAR S6353 — ASCII-only; \d accepts non-ASCII digits
+    r"^[0-9]+$"  # NOSONAR S6353 — ASCII-only; \d accepts non-ASCII digits
 )
 _ASCII_TOKEN_RE = re.compile(r"^[\x20-\x7E]+$")
+
+
+def _safe_int(raw: str) -> int:
+    """Convert ASCII digit string to int, stripping leading zeros safely."""
+    stripped = raw.lstrip("0") or "0"
+    return int(stripped)
 
 
 def _parse_cron_step(raw: str, field: str) -> int:
@@ -319,7 +325,7 @@ def _parse_cron_step(raw: str, field: str) -> int:
             status_code=400,
             detail=f"Invalid cron {field}: step must be a positive integer, got '{safe_raw}'.",
         )
-    value = int(raw)
+    value = _safe_int(raw)
     if value < 1:
         raise HTTPException(
             status_code=400,
@@ -350,7 +356,7 @@ def _parse_cron_int(
             detail=f"Invalid cron {field}: expected a number ({lo}-{hi}){hint}, "
             f"got '{safe_raw}'.",
         ) from None
-    value = int(raw)
+    value = _safe_int(raw)
     if value < lo or value > hi:
         raise HTTPException(
             status_code=400,

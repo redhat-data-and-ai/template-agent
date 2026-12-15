@@ -352,3 +352,19 @@ class TestNumericSyntax:
         with pytest.raises(HTTPException) as exc_info:
             _validate_cron("1_0 9 * * *")
         assert exc_info.value.status_code == 400
+
+
+class TestZeroPadded:
+    """Zero-padded values should be accepted (Temporal parses them)."""
+
+    def test_zero_padded_minute(self) -> None:
+        _validate_cron("00 9 * * *")
+
+    def test_many_leading_zeros(self) -> None:
+        _validate_cron("00000000000 9 * * *")
+
+    def test_zero_padded_hour(self) -> None:
+        _validate_cron("0 09 * * *")
+
+    def test_zero_padded_step(self) -> None:
+        _validate_cron("*/01 * * * *")
