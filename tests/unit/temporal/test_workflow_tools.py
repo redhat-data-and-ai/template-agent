@@ -424,8 +424,11 @@ class TestUpdateWorkflow:
         from temporalio.client import ScheduleActionStartWorkflow
 
         handle = AsyncMock()
+        called = False
 
         async def _capture_update(updater):
+            nonlocal called
+            called = True
             desc_input = MagicMock()
             action = ScheduleActionStartWorkflow(
                 "BlueprintWorkflow",
@@ -449,12 +452,16 @@ class TestUpdateWorkflow:
         mock_client.get_schedule_handle.return_value = handle
         result = await update_workflow("weekly", overlap_policy="allow")
         assert result["status"] == "success"
+        assert called, "handle.update was never called"
 
     async def test_update_overlap_policy_invalid_ignored(self, mock_client):
         handle = AsyncMock()
         original_overlap = object()
+        called = False
 
         async def _capture_update(updater):
+            nonlocal called
+            called = True
             desc_input = MagicMock()
             action = MagicMock()
             action.args = [{"prompt": "hello", "name": "weekly"}]
@@ -472,6 +479,7 @@ class TestUpdateWorkflow:
         mock_client.get_schedule_handle.return_value = handle
         result = await update_workflow("weekly", overlap_policy="invalid")
         assert result["status"] == "success"
+        assert called, "handle.update was never called"
 
     async def test_error(self, mock_client):
         mock_client.get_schedule_handle.return_value.update = AsyncMock(
