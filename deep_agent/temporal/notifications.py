@@ -94,9 +94,7 @@ def _notification_message(
     agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "").rstrip("/")
     _proxy_suffix = "/api/proxy/agent"
     if agent_ui_base.endswith(_proxy_suffix):
-        stripped = agent_ui_base[: -len(_proxy_suffix)]
-        if "/" in stripped.split("//", 1)[-1]:
-            agent_ui_base = stripped
+        agent_ui_base = agent_ui_base[: -len(_proxy_suffix)]
     agent_ui = ""
     if agent_ui_base and thread_id:
         agent_ui = f"{agent_ui_base}/chat/{thread_id}"
