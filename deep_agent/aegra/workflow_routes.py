@@ -300,7 +300,9 @@ def _validate_cron_field(
             _parse_cron_step(step_parts[1], name)
 
 
-_NUMERIC_RE = re.compile(r"^[0-9]{1,4}$")  # NOSONAR S6353 — intentionally ASCII-only; \d matches non-ASCII digits that Temporal rejects
+_NUMERIC_RE = re.compile(
+    r"^[0-9]{1,4}$"
+)  # NOSONAR S6353 — intentionally ASCII-only; \d matches non-ASCII digits that Temporal rejects
 
 
 def _parse_cron_step(raw: str, field: str) -> int:
