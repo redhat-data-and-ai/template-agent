@@ -306,8 +306,8 @@ def _validate_cron_field(
 
 
 _NUMERIC_RE = re.compile(
-    r"^[0-9]+$"
-)  # NOSONAR S6353 — intentionally ASCII-only; \d matches non-ASCII digits that Temporal rejects
+    r"^[0-9]{1,10}$"  # NOSONAR S6353 — ASCII-only; \d accepts non-ASCII digits
+)
 _ASCII_TOKEN_RE = re.compile(r"^[\x20-\x7E]+$")
 
 
