@@ -468,6 +468,23 @@ class TestPlatformCompat:
         req = self._resume(env, resume, self._pending("b" * 32))
         assert req.run_body["command"] == {"resume": resume}
 
+    def test_command_without_resume_is_passed_through(self, env):
+        # e.g. a goto/update-only command: nothing to key, sent as is.
+        with patch(f"{M}.LoopbackClient") as client_cls:
+            client = FakeClient()
+            client.state = self._pending("i1")
+            client_cls.return_value = client
+            r = env.client.post(
+                "/invoke",
+                json={
+                    "thread_id": "t1",
+                    "command": {"goto": "agent"},
+                    "async": True,
+                },
+            )
+        assert r.status_code == 200
+        assert env.runner.req.run_body["command"] == {"goto": "agent"}
+
     def test_resume_without_pending_interrupt_is_passed_through(self, env):
         req = self._resume(env, "ok", {})
         assert req.run_body["command"] == {"resume": "ok"}
