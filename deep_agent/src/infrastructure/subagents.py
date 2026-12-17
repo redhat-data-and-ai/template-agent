@@ -37,6 +37,7 @@ from deep_agent.src.infrastructure.middleware import (
     _mcp_tool_names_from_tools,
     build_audit_middleware,
     build_current_datetime_middleware,
+    build_mcp_server_stamp_middleware,
     build_opa_middleware,
     build_restricted_filesystem_middleware,
     build_tool_access_middleware,
@@ -341,7 +342,7 @@ def _subagent_middleware(
     fallback_mw: list[Any],
 ) -> list[Any] | None:
     """Merge audit + OPA middleware with optional fallback middleware."""
-    middleware: list[Any] = []
+    middleware: list[Any] = [build_mcp_server_stamp_middleware()]
     audit_mw = build_audit_middleware(
         mcp_tool_names=_mcp_tool_names_from_tools(resolved_tools),
         agent=name,

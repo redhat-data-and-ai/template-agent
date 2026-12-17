@@ -65,6 +65,50 @@ def get_current_datetime() -> str:
     return datetime.now(timezone.utc).strftime("%B %d, %Y, %H:%M:%S UTC")
 
 
+def stamp_mcp_server_message(result: Any, server: str | None) -> Any:
+    """Copy the MCP server key onto a finished tool message.
+
+    The key already lives on the tool while it runs. The chat message is what
+    the page keeps, so the page can ask that server for a citation picture.
+    """
+    if not server:
+        return result
+    from langchain_core.messages import ToolMessage
+
+    if not isinstance(result, ToolMessage):
+        return result
+    kwargs = dict(result.additional_kwargs or {})
+    kwargs["mcp_server"] = server
+    return result.model_copy(update={"additional_kwargs": kwargs})
+
+
+def _mcp_server_on_request(request: Any) -> str | None:
+    metadata = getattr(getattr(request, "tool", None), "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    server = metadata.get("mcp_server")
+    return server if isinstance(server, str) and server else None
+
+
+def build_mcp_server_stamp_middleware() -> Any:
+    """Middleware that records which MCP server handled each tool call."""
+    from langchain.agents.middleware.types import AgentMiddleware
+
+    class McpServerStampMiddleware(AgentMiddleware):
+        def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+            return stamp_mcp_server_message(
+                handler(request), _mcp_server_on_request(request)
+            )
+
+        async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            return stamp_mcp_server_message(
+                await handler(request),
+                _mcp_server_on_request(request),
+            )
+
+    return McpServerStampMiddleware()
+
+
 def build_audit_middleware(
     *,
     mcp_tool_names: frozenset[str] | None = None,
@@ -620,7 +664,7 @@ def build_middleware_list(
         List of middleware instances to pass as middleware= parameter.
         Empty list means only deepagents defaults apply.
     """
-    middlewares: list[Any] = []
+    middlewares: list[Any] = [build_mcp_server_stamp_middleware()]
 
     audit_mw = build_audit_middleware(mcp_tool_names=mcp_tool_names)
     if audit_mw is not None:
