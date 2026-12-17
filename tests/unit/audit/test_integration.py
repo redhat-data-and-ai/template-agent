@@ -21,8 +21,9 @@ class TestBuildMiddlewareListAudit:
             result = build_middleware_list(
                 resolved, mcp_tool_names=frozenset({"tool_a"})
             )
-        assert isinstance(result[0], AuditMiddleware)
-        assert result[0]._mcp_tool_names == frozenset({"tool_a"})
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert isinstance(result[1], AuditMiddleware)
+        assert result[1]._mcp_tool_names == frozenset({"tool_a"})
 
     def test_no_audit_middleware_when_disabled(self):
         resolved = ResolvedMiddlewareConfig(summarization_tool_enabled=False)
@@ -57,9 +58,10 @@ class TestBuildMiddlewareListAudit:
         ):
             mock_settings.MIDDLEWARE_ENABLED = False
             result = build_middleware_list(resolved)
-        assert isinstance(result[0], AuditMiddleware)
-        assert len(result) == 5
-        assert type(result[1]).__name__ == "GeminiSafetyLogMiddleware"
-        assert type(result[2]).__name__ == "UserIdentityMiddleware"
-        assert type(result[3]).__name__ == "CurrentDatetimeMiddleware"
-        assert type(result[4]).__name__ == "ImageSanitizeMiddleware"
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert isinstance(result[1], AuditMiddleware)
+        assert len(result) == 6
+        assert type(result[2]).__name__ == "GeminiSafetyLogMiddleware"
+        assert type(result[3]).__name__ == "UserIdentityMiddleware"
+        assert type(result[4]).__name__ == "CurrentDatetimeMiddleware"
+        assert type(result[5]).__name__ == "ImageSanitizeMiddleware"

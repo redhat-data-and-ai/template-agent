@@ -47,11 +47,12 @@ class TestBuildMiddlewareList:
             mock_settings.MIDDLEWARE_ENABLED = False
             result = build_middleware_list(resolved)
         # GeminiSafetyLogMiddleware + UserIdentityMiddleware + CurrentDatetimeMiddleware + ImageSanitizeMiddleware always included
-        assert len(result) == 4
-        assert type(result[0]).__name__ == "GeminiSafetyLogMiddleware"
-        assert type(result[1]).__name__ == "UserIdentityMiddleware"
-        assert type(result[2]).__name__ == "CurrentDatetimeMiddleware"
-        assert type(result[3]).__name__ == "ImageSanitizeMiddleware"
+        assert len(result) == 5
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert type(result[1]).__name__ == "GeminiSafetyLogMiddleware"
+        assert type(result[2]).__name__ == "UserIdentityMiddleware"
+        assert type(result[3]).__name__ == "CurrentDatetimeMiddleware"
+        assert type(result[4]).__name__ == "ImageSanitizeMiddleware"
 
     @pytest.mark.parametrize("enabled", [True, False])
     def test_automatic_compaction_independent_of_optional_middleware(self, enabled):
@@ -107,7 +108,7 @@ class TestBuildMiddlewareList:
             result = build_middleware_list(resolved)
             build_sum.assert_not_called()
         # Default guardrails (model/tool limits + model retry) + safety + identity + datetime + image sanitize.
-        assert len(result) == 7
+        assert len(result) == 8
 
     def test_includes_extra_middleware(self):
         resolved = ResolvedMiddlewareConfig(
@@ -121,7 +122,7 @@ class TestBuildMiddlewareList:
         ) as mock_settings:
             mock_settings.MIDDLEWARE_ENABLED = True
             result = build_middleware_list(resolved)
-        assert len(result) == 8
+        assert len(result) == 9
         assert any(isinstance(m, _DummyMiddleware) for m in result)
 
 

@@ -150,12 +150,14 @@ class TestLoadSubagents:
             assert result == [mock_subagent]
             mock_create_model.assert_called_once()
             # Should be called without middleware when no fallback
-            mock_sa.assert_called_once_with(
-                name="analyst",
-                model=mock_model,
-                description="Test analyst",
-                system_prompt="Test prompt",
-            )
+            mock_sa.assert_called_once()
+            kwargs = mock_sa.call_args.kwargs
+            assert kwargs["name"] == "analyst"
+            assert kwargs["model"] is mock_model
+            assert kwargs["description"] == "Test analyst"
+            assert kwargs["system_prompt"] == "Test prompt"
+            assert len(kwargs["middleware"]) == 1
+            assert type(kwargs["middleware"][0]).__name__ == "McpServerStampMiddleware"
 
     def test_load_subagent_with_tools(self):
         """Test loading subagent with tools that get resolved."""
@@ -271,13 +273,15 @@ class TestLoadSubagents:
             result = load_subagents(tools=[])
 
             assert result == [mock_subagent]
-            mock_sa.assert_called_once_with(
-                name="analyst",
-                model=mock_model,
-                description="Analyst",
-                system_prompt="Prompt",
-                skills=["/skills/bmi-report"],
-            )
+            mock_sa.assert_called_once()
+            kwargs = mock_sa.call_args.kwargs
+            assert kwargs["name"] == "analyst"
+            assert kwargs["model"] is mock_model
+            assert kwargs["description"] == "Analyst"
+            assert kwargs["system_prompt"] == "Prompt"
+            assert kwargs["skills"] == ["/skills/bmi-report"]
+            assert len(kwargs["middleware"]) == 1
+            assert type(kwargs["middleware"][0]).__name__ == "McpServerStampMiddleware"
 
     def test_load_multiple_subagents(self):
         """Test loading multiple subagents."""
@@ -367,12 +371,14 @@ class TestLoadSubagents:
 
             assert result == [mock_subagent]
             mock_resolve_tools.assert_not_called()
-            mock_sa.assert_called_once_with(
-                name="analyst",
-                model=mock_model,
-                description="Analyst",
-                system_prompt="Prompt",
-            )
+            mock_sa.assert_called_once()
+            kwargs = mock_sa.call_args.kwargs
+            assert kwargs["name"] == "analyst"
+            assert kwargs["model"] is mock_model
+            assert kwargs["description"] == "Analyst"
+            assert kwargs["system_prompt"] == "Prompt"
+            assert len(kwargs["middleware"]) == 1
+            assert type(kwargs["middleware"][0]).__name__ == "McpServerStampMiddleware"
 
     def test_load_subagent_uses_empty_description_when_missing(self):
         """Test that missing description defaults to empty string."""
@@ -414,12 +420,14 @@ class TestLoadSubagents:
             result = load_subagents(tools=[])
 
             assert result == [mock_subagent]
-            mock_sa.assert_called_once_with(
-                name="analyst",
-                model=mock_model,
-                description="",
-                system_prompt="Prompt",
-            )
+            mock_sa.assert_called_once()
+            kwargs = mock_sa.call_args.kwargs
+            assert kwargs["name"] == "analyst"
+            assert kwargs["model"] is mock_model
+            assert kwargs["description"] == ""
+            assert kwargs["system_prompt"] == "Prompt"
+            assert len(kwargs["middleware"]) == 1
+            assert type(kwargs["middleware"][0]).__name__ == "McpServerStampMiddleware"
 
 
 class TestAgentTypeSystem:

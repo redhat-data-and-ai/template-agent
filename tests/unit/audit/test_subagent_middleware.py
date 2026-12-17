@@ -63,9 +63,10 @@ class TestSubagentMiddleware:
         ):
             result = _subagent_middleware("researcher", [tool], [])
         assert result is not None
-        assert isinstance(result[0], AuditMiddleware)
-        assert result[0]._agent == "researcher"
-        assert "mcp_search" in result[0]._mcp_tool_names
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert isinstance(result[1], AuditMiddleware)
+        assert result[1]._agent == "researcher"
+        assert "mcp_search" in result[1]._mcp_tool_names
 
     def test_returns_none_when_audit_and_opa_disabled_and_no_fallback(self):
         with (
@@ -78,7 +79,10 @@ class TestSubagentMiddleware:
                 return_value=None,
             ),
         ):
-            assert _subagent_middleware("researcher", [], []) is None
+            result = _subagent_middleware("researcher", [], [])
+            assert result is not None
+            assert len(result) == 1
+            assert type(result[0]).__name__ == "McpServerStampMiddleware"
 
     def test_includes_opa_when_enabled(self):
         opa_mw = MagicMock(name="OPAMiddleware")
@@ -93,7 +97,9 @@ class TestSubagentMiddleware:
             ),
         ):
             result = _subagent_middleware("researcher", [], [])
-        assert result == [opa_mw]
+        assert result is not None
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert result[1:] == [opa_mw]
 
     def test_fallback_only_when_audit_disabled(self):
         fallback = MagicMock()
@@ -108,4 +114,6 @@ class TestSubagentMiddleware:
             ),
         ):
             result = _subagent_middleware("researcher", [], [fallback])
-        assert result == [fallback]
+        assert result is not None
+        assert type(result[0]).__name__ == "McpServerStampMiddleware"
+        assert result[1:] == [fallback]
