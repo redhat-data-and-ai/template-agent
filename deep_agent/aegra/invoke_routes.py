@@ -67,7 +67,8 @@ router = APIRouter(tags=["headless"])
 _background_tasks: set[asyncio.Task[None]] = set()
 # How long abandon waits for an interrupted resume POST to answer.
 _RESUME_SETTLE_TIMEOUT_S = 30.0
-# Same default as the platform invoke API, so existing stream parsers work.
+# Same default as the platform invoke API for new runs, so existing stream
+# parsers work.
 _DEFAULT_STREAM_MODE = "updates"
 # Run status sent in a synthesized ``end`` frame when the last run's own
 # ``end`` was not seen (e.g. the stream was cut at the deadline).
@@ -106,6 +107,17 @@ class InvokeBody(BaseModel):
     max_approvals: int | None = Field(default=None, ge=1, le=1000)
     timeout: int | None = Field(default=None, ge=10, le=3600)
     consent_accepted: bool = False
+
+
+def _stream_mode(body: InvokeBody) -> str | list[str] | None:
+    """The caller's stream mode, else what the platform invoke API used.
+
+    That API defaults new runs (``message``/``input``) to ``updates`` and
+    leaves a ``command`` resume on Aegra's own default.
+    """
+    if body.stream_mode:
+        return body.stream_mode
+    return None if body.command is not None else _DEFAULT_STREAM_MODE
 
 
 def _token_source(request: Request) -> TokenSource:
@@ -325,7 +337,7 @@ async def invoke(
                 "source": "webhook",
             },
             assistant_id=body.assistant_id,
-            stream_mode=body.stream_mode or _DEFAULT_STREAM_MODE,
+            stream_mode=_stream_mode(body),
         ),
         metadata={"source": "webhook", "owner": owner, "user_identity": username},
         policy=agent_policy().narrow(body.approve_policy),

@@ -437,6 +437,8 @@ class TestPlatformCompat:
         assert req.run_body["command"] == {"resume": {"i1": {"type": "approve"}}}
         assert "input" not in req.run_body
         assert req.auto_approve is True
+        # Like the platform invoke API: a resume keeps Aegra's stream default.
+        assert "stream_mode" not in req.run_body
 
     def test_unkeyed_resume_is_keyed_by_single_pending_interrupt(self, env):
         decision = {"decisions": [{"type": "approve"}]}
