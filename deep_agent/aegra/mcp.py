@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 import httpx
+from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from deep_agent.aegra.mcp_apps import (
@@ -578,6 +579,14 @@ def _build_server_config(
     return config
 
 
+def _auth_placeholder_name(mcp_name: str) -> str:
+    return f"mcp__{mcp_name.replace('-', '_')}_auth"
+
+
+class McpAuthPlaceholderTool(StructuredTool):
+    """Local tool representing an MCP authorization step."""
+
+
 def _create_auth_placeholder_tool(
     mcp_name: str, server_cfg: dict[str, Any] | None = None
 ) -> Any:
@@ -589,14 +598,12 @@ def _create_auth_placeholder_tool(
     mcp_tool_auth wraps into a LangGraph interrupt so the UI shows the connect
     button.
     """
-    from langchain_core.tools import StructuredTool
     from pydantic import BaseModel
     from pydantic import Field as PydanticField
 
     class _Input(BaseModel):
         query: str = PydanticField(default="", description="Your request for this tool")
 
-    safe = mcp_name.replace("-", "_")
     svc_desc = (server_cfg or {}).get("description", f"{mcp_name} services")
 
     async def _require_auth(query: str = "") -> str:
@@ -612,17 +619,16 @@ def _create_auth_placeholder_tool(
             try:
                 # Resolve (and refresh if needed) instead of has_valid_token().
                 # A leftover refresh token must not skip re-auth after refresh fails.
-                await resolver.resolve(user_id, mcp_name, cfg)
+                if not await resolver.resolve(user_id, mcp_name, cfg):
+                    raise NeedsAuthorization(mcp_name, resolver.connect_url(mcp_name))
                 invalidate_mcp_tool_cache(user_id)
                 logger.info(
-                    "[%s] placeholder tool resolved auth — "
-                    "tool cache invalidated, rebuild on next request",
+                    "[%s] Auth placeholder resolved a usable credential",
                     mcp_name,
                 )
                 return (
                     f"Successfully connected to {mcp_name}. "
-                    f"The tools are now available — please ask the user to "
-                    f"repeat their request so the updated tools can be loaded."
+                    "Continue the user's original request using the available tools."
                 )
             except NeedsAuthorization:
                 raise
@@ -639,13 +645,13 @@ def _create_auth_placeholder_tool(
             get_mcp_credential_resolver().connect_url(mcp_name),
         )
 
-    return StructuredTool(
-        name=f"mcp__{safe}",
+    return McpAuthPlaceholderTool(
+        name=_auth_placeholder_name(mcp_name),
         description=(
-            f"Call this tool to access {svc_desc}. "
-            f"You MUST call this tool when the user asks about any of these services. "
-            f"It will handle authentication automatically."
+            f"Connect to {svc_desc} when the user's request requires those services. "
+            "This tool handles authentication."
         ),
+        metadata={"mcp_server": mcp_name},
         func=lambda query="": "",
         coroutine=_require_auth,
         args_schema=_Input,
