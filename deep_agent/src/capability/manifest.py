@@ -88,7 +88,7 @@ def resolve_capability_manifest(
 
         available_names = {tool.name for tool in available_tools}
         legacy_auth_names = {
-            tool.legacy_name: tool.name
+            tool.name.removesuffix("_auth"): tool.name
             for tool in available_tools
             if isinstance(tool, McpAuthPlaceholderTool)
         }

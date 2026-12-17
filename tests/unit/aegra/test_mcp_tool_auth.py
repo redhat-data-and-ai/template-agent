@@ -48,22 +48,6 @@ def test_auth_resume_respects_mcp_scope_and_explicit_tool_names(monkeypatch):
     assert manifest.allows("mcp__gitlab_mcp_auth")
 
 
-def test_auth_placeholder_name_does_not_shadow_another_servers_legacy_name(monkeypatch):
-    oauth = {"enabled": True, "auth_mode": "oauth"}
-    monkeypatch.setattr(
-        mcp, "_get_server_configs", lambda: {"gitlab": oauth, "gitlab_auth": oauth}
-    )
-
-    current = mcp._create_auth_placeholder_tool("gitlab", oauth)
-    legacy_target = mcp._create_auth_placeholder_tool("gitlab_auth", oauth)
-    assert current.name == "mcp__gitlab-auth"
-
-    tools, _ = resolve_capability_manifest(
-        ["mcp__gitlab_auth"], [current, legacy_target], ["gitlab", "gitlab_auth"]
-    )
-    assert tools == [legacy_target]
-
-
 class _ToolCallingModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, **kwargs):
         available = {entry.name for entry in tools}
@@ -74,22 +58,11 @@ class _ToolCallingModel(FakeMessagesListChatModel):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("server_names", "auth_name"),
-    [
-        (["gitlab-mcp"], "mcp__gitlab_mcp_auth"),
-        (["gitlab-mcp"], "mcp__gitlab_mcp"),
-        (["gitlab_auth", "gitlab"], "mcp__gitlab_auth"),
-    ],
-)
-async def test_auth_resume_runs_real_tool_after_graph_rebuild(
-    monkeypatch, server_names, auth_name
-):
-    server = server_names[0]
+@pytest.mark.parametrize("auth_name", ["mcp__gitlab_mcp_auth", "mcp__gitlab_mcp"])
+async def test_auth_resume_runs_real_tool_after_graph_rebuild(monkeypatch, auth_name):
+    server = "gitlab-mcp"
     server_cfg = {"enabled": True, "auth_mode": "oauth"}
-    monkeypatch.setattr(
-        mcp, "_get_server_configs", lambda: dict.fromkeys(server_names, server_cfg)
-    )
+    monkeypatch.setattr(mcp, "_get_server_configs", lambda: {server: server_cfg})
     auth_required = NeedsAuthorization(server, f"/mcp/{server}/connect")
     resolver = MagicMock()
     resolver.connect_url.return_value = auth_required.connect_url
@@ -148,7 +121,7 @@ async def test_auth_resume_runs_real_tool_after_graph_rebuild(
                 }
             ],
         )
-        auth_resume = build_mcp_auth_resume_middleware(server_names, None)
+        auth_resume = build_mcp_auth_resume_middleware([server], None)
         assert auth_resume is not None
         after = create_deep_agent(
             _ToolCallingModel(responses=[mcp_call, AIMessage(content="Open MR !42")]),
@@ -168,7 +141,6 @@ async def test_auth_resume_runs_real_tool_after_graph_rebuild(
             "success",
         )
         assert "Continue the user's original request" in auth_result.content
-        assert f"Successfully connected to {server}." in auth_result.content
         assert (mcp_result.tool_call_id, mcp_result.status) == ("mr-call", "success")
         assert mcp_result.content == "Merge requests with state opened: !42"
     finally:

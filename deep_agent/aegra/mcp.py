@@ -579,26 +579,12 @@ def _build_server_config(
     return config
 
 
-def _legacy_auth_placeholder_name(mcp_name: str) -> str:
-    return f"mcp__{mcp_name.replace('-', '_')}"
-
-
 def _auth_placeholder_name(mcp_name: str) -> str:
-    legacy_name = _legacy_auth_placeholder_name(mcp_name)
-    preferred_name = f"{legacy_name}_auth"
-    if any(
-        _legacy_auth_placeholder_name(server) == preferred_name
-        for server in _get_server_configs()
-    ):
-        # Legacy names replace all hyphens, so this name cannot shadow one.
-        return f"{legacy_name}-auth"
-    return preferred_name
+    return f"mcp__{mcp_name.replace('-', '_')}_auth"
 
 
 class McpAuthPlaceholderTool(StructuredTool):
     """Local tool representing an MCP authorization step."""
-
-    legacy_name: str
 
 
 def _create_auth_placeholder_tool(
@@ -661,7 +647,6 @@ def _create_auth_placeholder_tool(
 
     return McpAuthPlaceholderTool(
         name=_auth_placeholder_name(mcp_name),
-        legacy_name=_legacy_auth_placeholder_name(mcp_name),
         description=(
             f"Connect to {svc_desc} when the user's request requires those services. "
             "This tool handles authentication."
