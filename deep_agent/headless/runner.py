@@ -128,23 +128,43 @@ def build_run_body(
     *,
     message: str | None = None,
     input_: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
     configurable: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
     run_metadata: dict[str, Any] | None = None,
+    assistant_id: str | None = None,
+    stream_mode: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a LangGraph run body for a headless run.
+
+    ``command`` resumes a paused run instead of sending new input. ``config``
+    holds other run config (e.g. tags); ``configurable`` is merged over its
+    ``configurable`` section.
 
     ``configurable.interactive`` is always removed: it is how the chat UI
     tells tools such as ``clarify`` that a human can answer, and a headless
     run must never pause on a question nobody will answer.
     """
-    if input_ is None:
-        input_ = {"messages": [{"role": "human", "content": message or ""}]}
-    body: dict[str, Any] = {"assistant_id": ASSISTANT_ID, "input": input_}
-    config = {k: v for k, v in (configurable or {}).items() if k != "interactive"}
-    if config:
-        body["config"] = {"configurable": config}
+    body: dict[str, Any] = {"assistant_id": assistant_id or ASSISTANT_ID}
+    if command is not None:
+        body["command"] = command
+    else:
+        if input_ is None:
+            input_ = {"messages": [{"role": "human", "content": message or ""}]}
+        body["input"] = input_
+    run_config = dict(config or {})
+    merged = {**(run_config.get("configurable") or {}), **(configurable or {})}
+    merged.pop("interactive", None)
+    if merged:
+        run_config["configurable"] = merged
+    else:
+        run_config.pop("configurable", None)
+    if run_config:
+        body["config"] = run_config
     if run_metadata:
         body["metadata"] = run_metadata
+    if stream_mode:
+        body["stream_mode"] = stream_mode
     return body
 
 
@@ -462,7 +482,7 @@ class HeadlessRunner:
                     detail=f"run exceeded {req.timeout_s}s",
                 )
                 break
-            next_run = await self._resume(thread_id, current, decision)
+            next_run = await self._resume(thread_id, current, decision, req.run_body)
             approvals += 1
             logger.info(
                 "headless_run_approved",
@@ -513,13 +533,26 @@ class HeadlessRunner:
             )
         return decision
 
-    async def _resume(self, thread_id: str, current: str, decision: Decision) -> str:
-        """Send the approval; return the run that now carries the thread."""
-        body = {
-            "assistant_id": ASSISTANT_ID,
+    async def _resume(
+        self,
+        thread_id: str,
+        current: str,
+        decision: Decision,
+        run_body: dict[str, Any] | None = None,
+    ) -> str:
+        """Send the approval; return the run that now carries the thread.
+
+        The resumed run keeps the first run's ``assistant_id`` and
+        ``stream_mode``, so a streaming caller sees one consistent format.
+        """
+        run_body = run_body or {}
+        body: dict[str, Any] = {
+            "assistant_id": run_body.get("assistant_id") or ASSISTANT_ID,
             "command": {"resume": decision.resume},
             "config": {"tags": [f"{_RESUME_TAG}{current}"]},
         }
+        if run_body.get("stream_mode"):
+            body["stream_mode"] = run_body["stream_mode"]
         # Shielded: if drive() is cancelled mid-request the agent may still
         # create the resumed run, so let the POST finish and keep it for
         # in_flight_resume() to report which run that is.
