@@ -13,8 +13,10 @@ at all (see ``http_app``), and the handler also refuses with 404.
   ``status_url`` is the thread, whose ``metadata.headless_status`` holds the
   headless outcome; ``result_url`` is the thread state with the answer.
 * **sync** (default): streams the run's SSE events, approving pauses inline.
-  Intermediate ``end`` frames between approved runs are dropped; an
-  ``event: headless`` frame carries the result, then the last run's ``end``.
+  Intermediate ``end`` frames between approved runs are dropped and the
+  stream closes with the last run's ``end``, like a plain run's stream.
+  With ``"headless_events": true`` it also sends ``event: headless`` frames
+  (each approval, then the result) before that ``end``.
 
 Request bodies match what callers already send to the platform invoke API:
 ``message`` or ``input`` starts a run, ``thread_id`` + ``command`` resumes a
@@ -107,6 +109,9 @@ class InvokeBody(BaseModel):
     max_approvals: int | None = Field(default=None, ge=1, le=1000)
     timeout: int | None = Field(default=None, ge=10, le=3600)
     consent_accepted: bool = False
+    # Opt in to ``event: headless`` frames in the sync stream. Off by default
+    # so existing platform invoke API callers get only the run's own frames.
+    headless_events: bool = False
 
 
 def _stream_mode(body: InvokeBody) -> str | list[str] | None:
@@ -386,7 +391,7 @@ async def invoke(
 
     if body.async_mode:
         return _start_background(runner, client, req, thread_id, run_id)
-    state = _DriveState(run_id)
+    state = _DriveState(run_id, headless_events=body.headless_events)
     return _HeadlessStream(
         _stream(runner, client, req, thread_id, run_id, state=state),
         on_unread=lambda: _abandon(
@@ -478,8 +483,9 @@ def _start_background(
 class _DriveState:
     """What the stream driver has got to, shared with the response side."""
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, *, headless_events: bool = False) -> None:
         self.current = run_id
+        self.headless_events = headless_events
         self.started = False  # _stream has begun (it then owns cleanup)
         self.finished = False
         self.reason = "client_disconnected"
@@ -490,6 +496,13 @@ class _DriveState:
     def keep_end(self, frame: bytes) -> None:
         """Remember the latest ``end`` frame (see ``_without_end_frames``)."""
         self.last_end = frame
+
+    def send_headless(
+        self, out: asyncio.Queue[bytes | None], data: dict[str, Any]
+    ) -> None:
+        """Queue an ``event: headless`` frame if the caller opted in."""
+        if self.headless_events:
+            out.put_nowait(_sse("headless", data))
 
     def end_frame(self) -> bytes:
         """The ``end`` frame closing the stream: the last run's, or a stand-in."""
@@ -531,23 +544,19 @@ async def _drive_stream(
                 # event.run_id is the resumed run; track it before queueing so
                 # a disconnect here cancels the run that is actually active.
                 state.current = event.run_id
-                out.put_nowait(
-                    _sse(
-                        "headless",
-                        {
-                            "type": "approved",
-                            "run_id": event.run_id,
-                            "actions": event.decision.action_count,
-                            "tools": list(event.decision.tools),
-                        },
-                    )
+                state.send_headless(
+                    out,
+                    {
+                        "type": "approved",
+                        "run_id": event.run_id,
+                        "actions": event.decision.action_count,
+                        "tools": list(event.decision.tools),
+                    },
                 )
             elif event.kind == "finished" and event.result:
                 state.finished = True
                 state.end_status = _END_STATUS.get(event.result.status, "error")
-                out.put_nowait(
-                    _sse("headless", {"type": "finished", **event.result.as_dict()})
-                )
+                state.send_headless(out, {"type": "finished", **event.result.as_dict()})
     except LoopbackError as exc:
         state.reason = "stream_error"
         out.put_nowait(_sse("error", {"detail": f"Agent run failed: {exc.detail}"}))

@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from deep_agent.aegra import invoke_routes
-from deep_agent.aegra.invoke_routes import _without_end_frames
+from deep_agent.aegra.invoke_routes import _DriveState, _without_end_frames
 from deep_agent.headless.client import LoopbackError
 from deep_agent.headless.runner import RunEvent, RunResult
 
@@ -336,8 +336,21 @@ class TestAsync:
 
 
 class TestSync:
-    def test_streams_runs_and_headless_frames(self, env):
+    def test_default_stream_has_only_run_frames(self, env):
+        # Like the platform invoke API: run events, then one end frame.
         r = env.client.post("/invoke", json={"message": "hi", "auto_approve": True})
+        assert r.status_code == 200
+        text = r.text
+        assert "event: headless" not in text
+        assert text.count("event: values") == 2
+        assert text.count("event: end") == 1
+        assert text.rstrip().endswith("event: end\ndata: null")
+
+    def test_streams_runs_and_headless_frames(self, env):
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "auto_approve": True, "headless_events": True},
+        )
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("text/event-stream")
         text = r.text
@@ -900,7 +913,12 @@ class TestInvokeCoverage:
             [
                 c
                 async for c in _stream(
-                    Runner(), PartialStreamClient(), MagicMock(timeout_s=60), "t1", "r1"
+                    Runner(),
+                    PartialStreamClient(),
+                    MagicMock(timeout_s=60),
+                    "t1",
+                    "r1",
+                    state=_DriveState("r1", headless_events=True),
                 )
             ]
         )
@@ -977,7 +995,14 @@ class TestSyncAbandon:
                 yield RunEvent("run_started", "r2")  # pragma: no cover
 
         client = FakeClient()
-        gen = _stream(Runner(), client, MagicMock(timeout_s=60), "t1", "r1")
+        gen = _stream(
+            Runner(),
+            client,
+            MagicMock(timeout_s=60),
+            "t1",
+            "r1",
+            state=_DriveState("r1", headless_events=True),
+        )
         first = await gen.__anext__()
         assert b'"type": "approved"' in first
         await gen.aclose()  # caller hung up between approval and run_started
@@ -1077,6 +1102,7 @@ class TestSyncAbandon:
                     MagicMock(timeout_s=60),
                     "t1",
                     "r1",
+                    state=_DriveState("r1", headless_events=True),
                 )
             ]
         )
