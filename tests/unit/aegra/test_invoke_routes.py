@@ -410,6 +410,16 @@ class TestPlatformCompat:
         )
         assert r.status_code == 400
 
+    @pytest.mark.parametrize("configurable", [[1], "x", 3])
+    def test_non_mapping_configurable_rejected(self, env, configurable):
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "config": {"configurable": configurable}},
+        )
+        assert r.status_code == 422
+        assert "config.configurable" in r.json()["message"]
+        assert env.runner.req is None
+
     @staticmethod
     def _pending(*ids):
         return {"interrupts": [{"id": i, "value": {}} for i in ids]}
@@ -449,6 +459,14 @@ class TestPlatformCompat:
         decision = {"decisions": [{"type": "approve"}]}
         req = self._resume(env, decision, self._pending("i1", "i2"))
         assert req.run_body["command"] == {"resume": decision}
+
+    def test_stale_interrupt_id_is_not_retargeted(self, env):
+        # Keyed by an interrupt that is no longer pending: left as sent so the
+        # resume guard answers 409, not re-wrapped under the pending one.
+        stale = "a" * 32
+        resume = {stale: {"type": "approve"}}
+        req = self._resume(env, resume, self._pending("b" * 32))
+        assert req.run_body["command"] == {"resume": resume}
 
     def test_resume_without_pending_interrupt_is_passed_through(self, env):
         req = self._resume(env, "ok", {})

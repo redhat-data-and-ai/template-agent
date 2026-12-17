@@ -217,6 +217,22 @@ def _validate_run_body(run_body: dict[str, Any]) -> None:
         raise HTTPException(422, f"Invalid request: {reason}") from None
 
 
+def _check_invoke_body(body: InvokeBody) -> None:
+    """Reject request shapes ``/invoke`` cannot run, before any work starts."""
+    if body.command is not None:
+        if body.message or body.input:
+            raise HTTPException(400, "send either command or message/input")
+        if not body.thread_id:
+            raise HTTPException(400, "thread_id is required with command")
+    elif not body.message and not body.input:
+        raise HTTPException(400, "message, input or command is required")
+    configurable = (body.config or {}).get("configurable")
+    if configurable is not None and not isinstance(configurable, dict):
+        raise HTTPException(
+            422, "Invalid request: config.configurable must be an object"
+        )
+
+
 async def _key_resume(
     client: LoopbackClient, thread_id: str, command: dict[str, Any]
 ) -> dict[str, Any]:
@@ -232,13 +248,21 @@ async def _key_resume(
         return command
     state = await client.get_state(thread_id)
     pending = [str(item["id"]) for item in extract_interrupts(state) if item.get("id")]
-    if isinstance(resume, dict) and resume and set(resume) <= set(pending):
-        return command  # already keyed
+    if (
+        isinstance(resume, dict)
+        and resume
+        and all(key in pending or _INTERRUPT_ID.fullmatch(key) for key in resume)
+    ):
+        # Already keyed. A stale interrupt ID stays as sent so the resume
+        # guard rejects it, instead of being retargeted at another interrupt.
+        return command
     if len(pending) != 1:
         return command
     return {**command, "resume": {pending[0]: resume}}
 
 
+# LangGraph interrupt IDs are xxh3_128 hex digests.
+_INTERRUPT_ID = re.compile(r"[0-9a-f]{32}")
 _SSE_FRAME_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 
 
@@ -311,13 +335,7 @@ async def invoke(
     """Run the agent headless; auto-approve HITL pauses by policy."""
     if not settings.HEADLESS_INVOKE_ENABLED:
         raise HTTPException(404, "Not Found")
-    if body.command is not None:
-        if body.message or body.input:
-            raise HTTPException(400, "send either command or message/input")
-        if not body.thread_id:
-            raise HTTPException(400, "thread_id is required with command")
-    elif not body.message and not body.input:
-        raise HTTPException(400, "message, input or command is required")
+    _check_invoke_body(body)
 
     tokens = _token_source(request)
     username, owner = await _invoke_identity(request, tokens)
