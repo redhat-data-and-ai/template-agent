@@ -113,6 +113,7 @@ def build_mcp_auth_resume_middleware(
         _auth_placeholder_name,
         _create_auth_placeholder_tool,
         _get_server_configs,
+        _legacy_auth_placeholder_name,
     )
 
     tools: dict[str, Any] = {}
@@ -123,7 +124,7 @@ def build_mcp_auth_resume_middleware(
         if not cfg.get("enabled") or cfg.get("auth_mode") not in ("oauth", "dcr"):
             continue
         name = _auth_placeholder_name(server)
-        legacy_name = name.removesuffix("_auth")
+        legacy_name = _legacy_auth_placeholder_name(server)
         if (
             tool_names is not None
             and name not in tool_names
