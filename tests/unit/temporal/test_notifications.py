@@ -348,3 +348,50 @@ class TestSendNotification:
             )
 
         assert result is False
+
+
+class TestEmailThreadLink:
+    """Thread link in notification email strips proxy path."""
+
+    def _send_and_get_body(self, monkeypatch, base_url):
+        monkeypatch.setenv("AGENT_PUBLIC_BASE_URL", base_url)
+        mock_smtp = MagicMock()
+        mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
+        mock_smtp.__exit__ = MagicMock(return_value=False)
+        mock_smtp.sendmail = MagicMock(return_value={})
+
+        with patch(
+            "deep_agent.temporal.notifications.smtplib.SMTP", return_value=mock_smtp
+        ):
+            send_workflow_notification(
+                workflow_name="wf",
+                status="completed",
+                smtp_to="user@test.com",
+                thread_id="abc-123",
+            )
+        return mock_smtp.sendmail.call_args[0][2]
+
+    def test_strips_proxy_suffix(self, monkeypatch):
+        body = self._send_and_get_body(
+            monkeypatch,
+            "https://app.example.com/preprod/org/agent/api/proxy/agent",
+        )
+        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
+        assert "/api/proxy/agent/chat/" not in body
+
+    def test_no_strip_when_clean_url(self, monkeypatch):
+        body = self._send_and_get_body(
+            monkeypatch, "https://app.example.com/preprod/org/agent"
+        )
+        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
+
+    def test_localhost_url(self, monkeypatch):
+        body = self._send_and_get_body(monkeypatch, "http://localhost:8080")
+        assert "http://localhost:8080/chat/abc-123" in body
+
+    def test_trailing_slash_stripped(self, monkeypatch):
+        body = self._send_and_get_body(
+            monkeypatch,
+            "https://app.example.com/preprod/org/agent/api/proxy/agent/",
+        )
+        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
