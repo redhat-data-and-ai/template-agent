@@ -104,7 +104,7 @@ def _append_memory_instructions(system_prompt: str) -> str:
 
 
 def invalidate_graph_cache() -> None:
-    """Clear the compiled graph cache (e.g. after MCP OAuth connect)."""
+    """Clear the shared compiled graph cache."""
     global _graph_cache, _graph_cache_ts  # noqa: PLW0603
     _graph_cache.clear()
     _graph_cache_ts.clear()
