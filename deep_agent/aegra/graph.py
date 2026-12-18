@@ -274,7 +274,10 @@ async def agent(runtime: ServerRuntime) -> Any:
         set_mcp_auth_context,
     )
     from deep_agent.aegra.mcp_resource_tools import get_mcp_resource_tools
-    from deep_agent.aegra.mcp_tool_auth import wrap_mcp_tools_for_auth
+    from deep_agent.aegra.mcp_tool_auth import (
+        build_mcp_auth_resume_middleware,
+        wrap_mcp_tools_for_auth,
+    )
     from deep_agent.src.agent.config import agent_config
     from deep_agent.src.infrastructure.async_tasks import build_async_middleware
     from deep_agent.src.infrastructure.backend import get_configured_backend
@@ -485,13 +488,17 @@ async def agent(runtime: ServerRuntime) -> Any:
     subagents = load_subagents(tools=mcp_tools)
     backend = get_configured_backend()
 
+    auth_resume = build_mcp_auth_resume_middleware(mcp_server_names, tool_names)
     middleware = build_middleware_list(
         resolved_mw,
         model=model,
         backend=backend,
         mcp_tool_names=frozenset(t.name for t in mcp_tools)
-        | frozenset(t.name for t in resource_tools),
+        | frozenset(t.name for t in resource_tools)
+        | (frozenset(auth_resume.tools_by_name) if auth_resume else frozenset()),
     )
+    if auth_resume:
+        middleware.insert(0, auth_resume)
     memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
 
     if skill_paths and resolved_mw.skills_enabled:
