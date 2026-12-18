@@ -290,7 +290,7 @@ class TestConnectSingleServer:
             )
 
         assert len(tools) == 1
-        assert tools[0].name == "mcp__google_workspace"
+        assert tools[0].name == "mcp__google_workspace_auth"
 
     @pytest.mark.asyncio
     async def test_auth_error_returns_placeholder_for_oauth(self):
@@ -312,7 +312,7 @@ class TestConnectSingleServer:
             )
 
         assert len(tools) == 1
-        assert tools[0].name == "mcp__jira_mcp_prod"
+        assert tools[0].name == "mcp__jira_mcp_prod_auth"
 
 
 def _reset_mcp_cache() -> None:
@@ -636,7 +636,7 @@ class TestGetMCPTools:
             mock_get_configs.return_value = mock_servers
             mock_resolve.return_value = None  # no token — triggers placeholder path
             mock_tool = MagicMock()
-            mock_tool.name = "mcp__jira_mcp_prod"
+            mock_tool.name = "mcp__jira_mcp_prod_auth"
             mock_placeholder.return_value = mock_tool
             await get_mcp_tools()
             mock_placeholder.assert_called_once_with(
@@ -729,7 +729,7 @@ class TestCreateAuthPlaceholderTool:
 
     def test_tool_name_uses_sanitized_mcp_name(self):
         tool = _create_auth_placeholder_tool("jira-mcp-prod")
-        assert tool.name == "mcp__jira_mcp_prod"
+        assert tool.name == "mcp__jira_mcp_prod_auth"
 
     def test_description_uses_server_cfg_description(self):
         cfg = {"description": "JIRA tickets and Confluence pages"}
@@ -786,6 +786,7 @@ class TestCreateAuthPlaceholderTool:
             mock_ctx.get.return_value = "user-1"
             result = await tool.coroutine(query="list my tickets")
         assert "Successfully connected to jira-mcp" in result
+        assert "Continue the user's original request" in result
         mock_resolver.resolve.assert_awaited_once()
 
     @pytest.mark.asyncio
