@@ -6,6 +6,7 @@ import inspect
 import json
 from typing import Any
 
+from langchain.agents.middleware import AgentMiddleware
 from langgraph.types import interrupt
 
 from deep_agent.aegra.mcp_auth import NeedsAuthorization
@@ -83,6 +84,62 @@ def wrap_mcp_tools_for_auth(tools: list[Any]) -> list[Any]:
     for tool in tools:
         wrapped.append(_wrap_single_tool(tool))
     return wrapped
+
+
+class McpAuthResumeMiddleware(AgentMiddleware):
+    """Dispatch checkpointed auth calls after discovery replaces the placeholder."""
+
+    def __init__(self, tools: dict[str, Any]) -> None:
+        """Store auth tools by the names their checkpoints can reference."""
+        self.tools_by_name = tools
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        """Supply a missing auth tool before delegating to normal dispatch."""
+        if request.tool is None:
+            tool = self.tools_by_name.get(request.tool_call["name"])
+            if tool is not None:
+                request = request.override(tool=tool)
+        return await handler(request)
+
+
+def build_mcp_auth_resume_middleware(
+    server_names: list[str], tool_names: list[str] | None
+) -> McpAuthResumeMiddleware | None:
+    """Keep auth calls executable without advertising them to the model."""
+    if not (server_names if tool_names is None else tool_names):
+        return None
+
+    from deep_agent.aegra.mcp import (
+        _auth_placeholder_name,
+        _create_auth_placeholder_tool,
+        _get_server_configs,
+    )
+
+    tools: dict[str, Any] = {}
+    legacy_tools: dict[str, Any] = {}
+    for server, cfg in _get_server_configs().items():
+        if server_names and server not in server_names:
+            continue
+        if not cfg.get("enabled") or cfg.get("auth_mode") not in ("oauth", "dcr"):
+            continue
+        name = _auth_placeholder_name(server)
+        legacy_name = name.removesuffix("_auth")
+        if (
+            tool_names is not None
+            and name not in tool_names
+            and legacy_name not in tool_names
+        ):
+            continue
+        if name in tools:
+            continue
+        tool = _create_auth_placeholder_tool(server, cfg)
+        tools[name] = _wrap_single_tool(tool)
+        # Existing checkpoints can still refer to the pre-rename tool name.
+        legacy_tools[legacy_name] = _wrap_single_tool(
+            tool.model_copy(update={"name": legacy_name})
+        )
+
+    return McpAuthResumeMiddleware(legacy_tools | tools) if tools else None
 
 
 def _make_safe_ainvoke(target_tool: Any) -> Any:

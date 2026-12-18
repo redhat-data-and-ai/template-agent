@@ -339,11 +339,23 @@ def _subagent_middleware(
     name: str,
     resolved_tools: list[Any],
     fallback_mw: list[Any],
+    *,
+    agent_cfg: dict[str, Any] | None = None,
 ) -> list[Any] | None:
-    """Merge audit + OPA middleware with optional fallback middleware."""
+    """Build the subagent's auth, policy, and model middleware."""
+    from deep_agent.aegra.mcp_tool_auth import build_mcp_auth_resume_middleware
+
     middleware: list[Any] = []
+    agent_cfg = agent_cfg or {}
+    auth_resume = build_mcp_auth_resume_middleware(
+        agent_cfg.get("mcps", []), agent_cfg.get("tools")
+    )
+    mcp_tool_names = _mcp_tool_names_from_tools(resolved_tools)
+    if auth_resume:
+        middleware.append(auth_resume)
+        mcp_tool_names |= frozenset(auth_resume.tools_by_name)
     audit_mw = build_audit_middleware(
-        mcp_tool_names=_mcp_tool_names_from_tools(resolved_tools),
+        mcp_tool_names=mcp_tool_names,
         agent=name,
     )
     if audit_mw is not None:
@@ -524,7 +536,9 @@ def _build_default_subagent(
         subagent_params["tools"] = resolved_tools
     if skill_paths:
         subagent_params["skills"] = to_virtual_skill_paths(skill_paths)
-    middleware = _subagent_middleware(name, resolved_tools, fallback_mw)
+    middleware = _subagent_middleware(
+        name, resolved_tools, fallback_mw, agent_cfg=agent_cfg
+    )
     if middleware:
         subagent_params["middleware"] = middleware
 
@@ -588,7 +602,9 @@ def _build_compiled_subagent(
         "backend": get_configured_backend(),
     }
 
-    middleware = _subagent_middleware(name, resolved_tools, fallback_mw)
+    middleware = _subagent_middleware(
+        name, resolved_tools, fallback_mw, agent_cfg=agent_cfg
+    )
     if middleware:
         create_kwargs["middleware"] = middleware
 

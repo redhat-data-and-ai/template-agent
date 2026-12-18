@@ -83,6 +83,20 @@ def resolve_capability_manifest(
     # Lazy import so tests can patch agent_config before this runs.
     from deep_agent.src.agent.config import agent_config
 
+    if tool_names:
+        from deep_agent.aegra.mcp import McpAuthPlaceholderTool
+
+        available_names = {tool.name for tool in available_tools}
+        legacy_auth_names = {
+            tool.name.removesuffix("_auth"): tool.name
+            for tool in available_tools
+            if isinstance(tool, McpAuthPlaceholderTool)
+        }
+        tool_names = [
+            name if name in available_names else legacy_auth_names.get(name, name)
+            for name in tool_names
+        ]
+
     tools = (
         agent_config.resolve_tools(tool_names, available_tools, agent_name=agent_name)
         if tool_names
