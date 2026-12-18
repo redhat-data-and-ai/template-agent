@@ -402,7 +402,7 @@ class TestPlatformCompat:
         r = env.client.post("/invoke", json={"message": "hi", "async": True})
         body = r.json()
         assert body["poll_url"] == "/threads/t1/runs/r1"
-        assert body["run_url"] == "/threads/t1/runs/r1"
+        assert "run_url" not in body
         assert body["status_url"] == "/threads/t1"
         assert body["result_url"] == "/threads/t1/state"
 

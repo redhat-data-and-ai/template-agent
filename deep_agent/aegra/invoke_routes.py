@@ -474,7 +474,6 @@ def _start_background(
             "poll_url": f"/threads/{thread_id}/runs/{run_id}",
             "status_url": f"/threads/{thread_id}",
             "result_url": f"/threads/{thread_id}/state",
-            "run_url": f"/threads/{thread_id}/runs/{run_id}",
         },
         headers={"X-Thread-ID": thread_id},
     )
