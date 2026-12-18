@@ -423,6 +423,10 @@ class TestPlatformCompat:
         )
         assert r.status_code == 400
 
+    def test_empty_stream_mode_list_is_kept(self, env):
+        env.client.post("/invoke", json={"message": "hi", "stream_mode": []})
+        assert env.runner.req.run_body["stream_mode"] == []
+
     @pytest.mark.parametrize("configurable", [[1], "x", 3])
     def test_non_mapping_configurable_rejected(self, env, configurable):
         r = env.client.post(

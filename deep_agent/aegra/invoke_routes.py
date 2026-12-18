@@ -120,7 +120,7 @@ def _stream_mode(body: InvokeBody) -> str | list[str] | None:
     That API defaults new runs (``message``/``input``) to ``updates`` and
     leaves a ``command`` resume on Aegra's own default.
     """
-    if body.stream_mode:
+    if body.stream_mode is not None:
         return body.stream_mode
     return None if body.command is not None else _DEFAULT_STREAM_MODE
 

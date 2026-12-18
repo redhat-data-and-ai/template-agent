@@ -145,6 +145,10 @@ class TestBuildRunBody:
         assert body["assistant_id"] == "other"
         assert body["stream_mode"] == "values"
 
+    def test_empty_stream_mode_list_is_kept(self):
+        body = build_run_body(message="hi", stream_mode=[])
+        assert body["stream_mode"] == []
+
     def test_config_merged_and_configurable_wins(self):
         body = build_run_body(
             message="hi",
@@ -367,6 +371,15 @@ class TestIdempotency:
         resume_body = client.started[1]
         assert resume_body["assistant_id"] == "other"
         assert resume_body["stream_mode"] == "updates"
+
+    async def test_resume_keeps_empty_stream_mode_list(self):
+        client = FakeClient(
+            {"r1": ["interrupted"], "r2": ["success"]},
+            {"r1": _interrupt_state("t"), "r2": DONE_STATE},
+        )
+        body = build_run_body(message="hi", stream_mode=[])
+        await _runner(client).run(HeadlessRequest(run_body=body))
+        assert client.started[1]["stream_mode"] == []
 
     async def test_409_same_run_raises(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})

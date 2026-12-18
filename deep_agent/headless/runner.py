@@ -163,7 +163,7 @@ def build_run_body(
         body["config"] = run_config
     if run_metadata:
         body["metadata"] = run_metadata
-    if stream_mode:
+    if stream_mode is not None:
         body["stream_mode"] = stream_mode
     return body
 
@@ -551,7 +551,7 @@ class HeadlessRunner:
             "command": {"resume": decision.resume},
             "config": {"tags": [f"{_RESUME_TAG}{current}"]},
         }
-        if run_body.get("stream_mode"):
+        if run_body.get("stream_mode") is not None:
             body["stream_mode"] = run_body["stream_mode"]
         # Shielded: if drive() is cancelled mid-request the agent may still
         # create the resumed run, so let the POST finish and keep it for
