@@ -168,6 +168,61 @@ class TestHandleMcpOauthCallback:
         assert response.status_code == 400
         assert b"Missing" in response.body
 
+    async def test_declined_consent_reports_cancellation_not_missing_code(self):
+        """RFC 6749 §4.1.2.1: the IdP sends ``error`` instead of ``code``.
+
+        Without the ``error`` branch this falls through to the missing-code
+        guard, so the user who pressed Cancel is told the request was
+        malformed.
+        """
+        response = await handle_mcp_oauth_callback(
+            code=None,
+            state="some-state",
+            request=_mock_request(),
+            error="access_denied",
+            error_description="User declined the consent prompt",
+        )
+        assert response.status_code == 400
+        assert b"cancelled" in response.body
+        assert b"Missing" not in response.body
+
+    async def test_server_side_refusal_reports_failure_not_cancellation(self):
+        """A refusal the user did not choose gets the retryable wording."""
+        response = await handle_mcp_oauth_callback(
+            code=None,
+            state="some-state",
+            request=_mock_request(),
+            error="server_error",
+        )
+        assert response.status_code == 400
+        assert b"Authorization failed" in response.body
+        assert b"cancelled" not in response.body
+
+    async def test_error_description_is_never_rendered_on_the_page(self):
+        """``error_description`` is attacker-controlled and must stay off the page.
+
+        This route is unauthenticated and the BFF re-serves the body on the
+        UI's own origin, so a reflected sentence is a phishing surface even
+        though it is HTML-escaped.
+        """
+        description = "Your Red Hat session has expired. Call IT support on +1-555-0100"
+        response = await handle_mcp_oauth_callback(
+            code=None,
+            state="some-state",
+            request=_mock_request(),
+            error="access_denied",
+            error_description=description,
+        )
+        assert response.status_code == 400
+        body = response.body.decode()
+        assert "Authorization was cancelled" in body
+
+        # Every word, not two sampled substrings: reflecting only the first
+        # sentence would still put attacker-controlled text on the page, and
+        # a two-substring check would wave it through.
+        leaked = [w for w in description.split() if len(w) > 3 and w in body]
+        assert not leaked, f"error_description leaked onto the page: {leaked}"
+
     async def test_successful_callback_returns_connected_html(self):
         state_payload = json.dumps(
             {

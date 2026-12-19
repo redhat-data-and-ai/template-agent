@@ -1094,7 +1094,34 @@ class TestRouteWiring:
             response = await mcp_routes.mcp_oauth_callback(request, code="c", state="s")
 
         assert response is html
-        mock_cb.assert_awaited_once_with("c", "s", request)
+        # error/error_description were added to the route so a declined
+        # consent can be told apart from a malformed request (RFC 6749
+        # 4.1.2.1). They are forwarded as None on the success path.
+        mock_cb.assert_awaited_once_with(
+            "c", "s", request, error=None, error_description=None
+        )
+
+    async def test_mcp_oauth_callback_route_forwards_an_idp_error(self):
+        from fastapi.responses import HTMLResponse
+
+        from deep_agent.aegra import mcp_routes
+
+        request = MagicMock()
+        html = HTMLResponse("<html>cancelled</html>")
+
+        with patch(
+            "deep_agent.aegra.mcp_oauth_handlers.handle_mcp_oauth_callback",
+            new_callable=AsyncMock,
+            return_value=html,
+        ) as mock_cb:
+            response = await mcp_routes.mcp_oauth_callback(
+                request, error="access_denied", error_description="user said no"
+            )
+
+        assert response is html
+        mock_cb.assert_awaited_once_with(
+            None, None, request, error="access_denied", error_description="user said no"
+        )
 
     @pytest.mark.asyncio
     async def test_get_agent_info(self):
