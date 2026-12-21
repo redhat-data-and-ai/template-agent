@@ -19,9 +19,7 @@ class TestCreationSchedule:
     """_creation_schedule extracts cron + settings without validating syntax."""
 
     def test_valid_5field_cron(self) -> None:
-        req = CreateWorkflowRequest(
-            name="test", prompt="hello", cron="0 9 * * MON"
-        )
+        req = CreateWorkflowRequest(name="test", prompt="hello", cron="0 9 * * MON")
         result = _creation_schedule(req)
         assert result.cron == "0 9 * * MON"
         assert result.timezone == "UTC"
@@ -29,16 +27,12 @@ class TestCreationSchedule:
 
     def test_temporal_extended_cron_accepted(self) -> None:
         for cron in ("@daily", "0 0 * * * *", "CRON_TZ=US/Pacific 0 9 * * *"):
-            req = CreateWorkflowRequest(
-                name="test", prompt="hello", cron=cron
-            )
+            req = CreateWorkflowRequest(name="test", prompt="hello", cron=cron)
             result = _creation_schedule(req)
             assert result.cron == cron
 
     def test_empty_cron_raises_400(self) -> None:
-        req = CreateWorkflowRequest(
-            name="test", prompt="hello", cron=""
-        )
+        req = CreateWorkflowRequest(name="test", prompt="hello", cron="")
         with pytest.raises(HTTPException) as exc_info:
             _creation_schedule(req)
         assert exc_info.value.status_code == 400
@@ -63,9 +57,7 @@ class TestCreationSchedule:
             name="test",
             prompt="hello",
             cron="0 9 * * *",
-            schedule=ScheduleConfig(
-                cron="0 9 * * *", timezone="Asia/Kolkata"
-            ),
+            schedule=ScheduleConfig(cron="0 9 * * *", timezone="Asia/Kolkata"),
         )
         result = _creation_schedule(req)
         assert result.timezone == "Asia/Kolkata"
@@ -77,9 +69,7 @@ class TestCreationSchedule:
             name="test",
             prompt="hello",
             cron="0 9 * * *",
-            schedule=ScheduleConfig(
-                cron="0 9 * * *", overlap_policy="invalid"
-            ),
+            schedule=ScheduleConfig(cron="0 9 * * *", overlap_policy="invalid"),
         )
         with pytest.raises(HTTPException) as exc_info:
             _creation_schedule(req)
@@ -105,9 +95,9 @@ class TestCreateErrorClassification:
             "malformed schedule spec",
             "invalid schedule spec: cron string is empty",
         ):
-            assert any(
-                h in msg.lower() for h in _CRON_VALIDATION_HINTS
-            ), f"Expected 400 classification for: {msg}"
+            assert any(h in msg.lower() for h in _CRON_VALIDATION_HINTS), (
+                f"Expected 400 classification for: {msg}"
+            )
 
     def test_unknown_error_maps_to_500(self) -> None:
         from deep_agent.aegra.workflow_routes import _CRON_VALIDATION_HINTS
