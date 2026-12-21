@@ -200,200 +200,8 @@ def _validate_name(name: str) -> None:
 
 _VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
 
-# --- Cron expression validation ------------------------------------------------
-# Temporal's server-side ScheduleSpec rejects out-of-range fields with a generic
-# gRPC error that surfaces as a 500 to the caller.  Validating here turns that
-# into a 400 with a human-readable message *before* the schedule is created.
 
-_MONTH_NAMES = {
-    "JAN": 1,
-    "JANUARY": 1,
-    "FEB": 2,
-    "FEBRUARY": 2,
-    "MAR": 3,
-    "MARCH": 3,
-    "APR": 4,
-    "APRIL": 4,
-    "MAY": 5,
-    "JUN": 6,
-    "JUNE": 6,
-    "JUL": 7,
-    "JULY": 7,
-    "AUG": 8,
-    "AUGUST": 8,
-    "SEP": 9,
-    "SEPTEMBER": 9,
-    "OCT": 10,
-    "OCTOBER": 10,
-    "NOV": 11,
-    "NOVEMBER": 11,
-    "DEC": 12,
-    "DECEMBER": 12,
-}
-_DOW_NAMES = {
-    "SUN": 0,
-    "SUNDAY": 0,
-    "MON": 1,
-    "MONDAY": 1,
-    "TUE": 2,
-    "TUESDAY": 2,
-    "WED": 3,
-    "WEDNESDAY": 3,
-    "THU": 4,
-    "THURSDAY": 4,
-    "FRI": 5,
-    "FRIDAY": 5,
-    "SAT": 6,
-    "SATURDAY": 6,
-}
-
-_CRON_FIELDS: list[tuple[str, int, int, dict[str, int], int]] = [
-    ("minute", 0, 59, {}, 0),
-    ("hour", 0, 23, {}, 0),
-    ("day-of-month", 1, 31, {}, 0),
-    ("month", 1, 12, _MONTH_NAMES, 3),
-    ("day-of-week", 0, 7, _DOW_NAMES, 2),
-]
-
-
-def _validate_cron(cron: str) -> None:
-    """Raise 400 if *cron* is not a valid 5-field cron expression."""
-    if not _ASCII_TOKEN_RE.fullmatch(cron):
-        raise HTTPException(
-            status_code=400,
-            detail="Cron expression must contain only printable ASCII characters.",
-        )
-    parts = cron.split()
-    if len(parts) != 5:
-        safe_cron = cron[:80] + ("…" if len(cron) > 80 else "")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron expression '{safe_cron}': expected 5 fields "
-            f"(minute hour day-of-month month day-of-week), got {len(parts)}.",
-        )
-    for token, (field_name, lo, hi, aliases, min_prefix) in zip(parts, _CRON_FIELDS):
-        _validate_cron_field(token, field_name, lo, hi, aliases, min_prefix)
-
-
-def _validate_cron_field(
-    token: str, name: str, lo: int, hi: int, aliases: dict[str, int], min_prefix: int
-) -> None:
-    """Validate a single cron field (supports ``*``, step, range, list)."""
-    for item in token.split(","):
-        step_parts = item.split("/", 1)
-        value_part = step_parts[0]
-
-        if value_part == "*":
-            if len(step_parts) == 2:
-                _parse_cron_step(step_parts[1], name)
-            continue
-
-        if "-" in value_part:
-            range_parts = value_part.split("-", 1)
-            range_lo = _parse_cron_int(
-                range_parts[0], name, lo, hi, aliases, min_prefix
-            )
-            range_hi = _parse_cron_int(
-                range_parts[1], name, lo, hi, aliases, min_prefix
-            )
-            if range_lo > range_hi:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid cron {name}: range start ({range_parts[0]}) "
-                    f"must be <= range end ({range_parts[1]}).",
-                )
-        else:
-            _parse_cron_int(value_part, name, lo, hi, aliases, min_prefix)
-
-        if len(step_parts) == 2:
-            _parse_cron_step(step_parts[1], name)
-
-
-_NUMERIC_RE = re.compile(
-    r"^[0-9]+$"  # NOSONAR S6353 — ASCII-only; \d accepts non-ASCII digits
-)
-_ASCII_TOKEN_RE = re.compile(r"^[\t\x20-\x7E]+$")
-
-
-def _resolve_alias(raw: str, aliases: dict[str, int], min_prefix: int) -> int | None:
-    """Resolve a named alias, supporting prefix matching like Temporal."""
-    upper = raw.upper()
-    exact = aliases.get(upper)
-    if exact is not None:
-        return exact
-    if len(upper) < min_prefix:
-        return None
-    matches = {val for name, val in aliases.items() if name.startswith(upper)}
-    if len(matches) == 1:
-        return next(iter(matches))
-    return None
-
-
-def _safe_int(raw: str) -> int:
-    """Convert ASCII digit string to int, stripping leading zeros safely."""
-    stripped = raw.lstrip("0") or "0"
-    if len(stripped) > 10:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron: numeric value too large ({len(raw)} digits).",
-        )
-    return int(stripped)
-
-
-def _parse_cron_step(raw: str, field: str) -> int:
-    """Parse a step value — must be a positive integer (no aliases)."""
-    if not _NUMERIC_RE.fullmatch(raw):
-        safe_raw = raw[:40] + ("…" if len(raw) > 40 else "")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron {field}: step must be a positive integer, got '{safe_raw}'.",
-        )
-    value = _safe_int(raw)
-    if value < 1:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron: {field} step must be >= 1, got {value}.",
-        )
-    if value > 2_147_483_647:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron: {field} step must be <= 2147483647, got {value}.",
-        )
-    return value
-
-
-def _parse_cron_int(
-    raw: str,
-    field: str,
-    lo: int,
-    hi: int,
-    aliases: dict[str, int],
-    min_prefix: int = 0,
-) -> int:
-    """Parse *raw* as an integer in [lo, hi], resolving named aliases."""
-    resolved = (
-        _resolve_alias(raw, aliases, min_prefix)
-        if aliases and _ASCII_TOKEN_RE.fullmatch(raw)
-        else None
-    )
-    if resolved is not None:
-        return resolved
-    if not _NUMERIC_RE.fullmatch(raw):
-        allowed_names = ", ".join(sorted(aliases)) if aliases else ""
-        hint = f" or one of {allowed_names}" if allowed_names else ""
-        safe_raw = raw[:40] + ("…" if len(raw) > 40 else "")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron {field}: expected a number ({lo}-{hi}){hint}, "
-            f"got '{safe_raw}'.",
-        ) from None
-    value = _safe_int(raw)
-    if value < lo or value > hi:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid cron: {field} must be {lo}-{hi}, got {value}.",
-        )
-    return value
+_CRON_VALIDATION_HINTS = ("invalid", "malformed", "cron", "schedule spec")
 
 
 class NotificationConfig(BaseModel):
@@ -498,7 +306,6 @@ def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
             status_code=400,
             detail="Cron expression is required (either top-level or in schedule).",
         )
-    _validate_cron(cron)
     if overlap_policy not in _VALID_OVERLAP_POLICIES:
         raise HTTPException(
             status_code=400,
@@ -583,14 +390,21 @@ async def create_workflow(
         auto_approve=req.auto_approve,
     )
     if result.get("status") == "error":
-        status_code = 409 if "already exists" in result.get("message", "") else 500
+        msg = result.get("message", "")
+        msg_lower = msg.lower()
+        if "already exists" in msg:
+            status_code = 409
+        elif any(h in msg_lower for h in _CRON_VALIDATION_HINTS):
+            status_code = 400
+        else:
+            status_code = 500
         emit_audit_event(
             _WF_CREATED,
             workflow_name=req.name,
             status_code=status_code,
             outcome="failure",
         )
-        raise HTTPException(status_code=status_code, detail=result["message"])
+        raise HTTPException(status_code=status_code, detail=msg)
 
     # After the quota check, not before: a creation refused for breaching the
     # limit is audited by the failure event inside that call, not as a
