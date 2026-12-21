@@ -183,9 +183,9 @@ async def _owned_schedule_ids(owner: Owner) -> list[str]:
 class ScheduleConfig(BaseModel):
     """Schedule configuration for a workflow."""
 
-    cron: str
+    cron: str = ""
     timezone: str = "UTC"
-    overlap_policy: str = "skip"
+    overlap_policy: str | None = None
     paused: bool = False
 
 
@@ -214,7 +214,8 @@ async def create_workflow(
     if blocker:
         return {"status": "error", "message": blocker}
     config = schedule if schedule is not None else ScheduleConfig(cron=cron)
-    cron, timezone, overlap_policy = config.cron, config.timezone, config.overlap_policy
+    cron, timezone = config.cron, config.timezone
+    overlap_policy = config.overlap_policy or "skip"
     created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()
@@ -455,6 +456,7 @@ async def update_workflow(
     retries: int | None = None,
     description: str | None = None,
     notification: dict[str, Any] | None = None,
+    overlap_policy: str | None = None,
 ) -> dict[str, Any]:
     """Update cron, prompt or settings.
 
@@ -498,6 +500,18 @@ async def update_workflow(
 
             if cron is not None:
                 _update_schedule_cron(schedule, name, cron)
+
+            if overlap_policy is not None and overlap_policy in _OVERLAP_POLICIES:
+                from temporalio.client import ScheduleOverlapPolicy
+
+                policy_name = _OVERLAP_POLICIES[overlap_policy]
+                schedule.policy.overlap = getattr(ScheduleOverlapPolicy, policy_name)
+                if isinstance(action, ScheduleActionStartWorkflow):
+                    blueprint = _decode_blueprint(action)
+                    blueprint.setdefault("schedule", {})["overlap_policy"] = (
+                        overlap_policy
+                    )
+                    action.args = [blueprint]
 
             return ScheduleUpdate(schedule=schedule)
 

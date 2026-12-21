@@ -283,7 +283,7 @@ class TestScheduleConfig:
     def test_defaults(self):
         config = ScheduleConfig(cron="0 9 * * *")
         assert config.timezone == "UTC"
-        assert config.overlap_policy == "skip"
+        assert config.overlap_policy is None
         assert config.paused is False
 
 
