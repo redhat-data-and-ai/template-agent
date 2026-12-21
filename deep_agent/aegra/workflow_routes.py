@@ -201,6 +201,9 @@ def _validate_name(name: str) -> None:
 _VALID_OVERLAP_POLICIES = {"skip", "allow", "cancel", "terminate"}
 
 
+_CRON_VALIDATION_HINTS = ("invalid", "malformed", "cron", "schedule spec")
+
+
 class NotificationConfig(BaseModel):
     """Notification settings for workflow events."""
 
@@ -308,6 +311,7 @@ def _creation_schedule(req: CreateWorkflowRequest) -> ScheduleConfig:
             status_code=400,
             detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
         )
+    logger.info("schedule_cron_resolved", cron=cron, timezone=timezone)
     return ScheduleConfig(
         cron=cron, timezone=timezone, overlap_policy=overlap_policy, paused=paused
     )
@@ -386,14 +390,21 @@ async def create_workflow(
         auto_approve=req.auto_approve,
     )
     if result.get("status") == "error":
-        status_code = 409 if "already exists" in result.get("message", "") else 500
+        msg = result.get("message", "")
+        msg_lower = msg.lower()
+        if "already exists" in msg:
+            status_code = 409
+        elif any(h in msg_lower for h in _CRON_VALIDATION_HINTS):
+            status_code = 400
+        else:
+            status_code = 500
         emit_audit_event(
             _WF_CREATED,
             workflow_name=req.name,
             status_code=status_code,
             outcome="failure",
         )
-        raise HTTPException(status_code=status_code, detail=result["message"])
+        raise HTTPException(status_code=status_code, detail=msg)
 
     # After the quota check, not before: a creation refused for breaching the
     # limit is audited by the failure event inside that call, not as a
