@@ -981,6 +981,24 @@ class TestGraphHelpers:
         fp2 = _graph_fingerprint("model", "prompt", ["b", "a"])
         assert fp1 == fp2
 
+    def test_graph_fingerprint_includes_human_approval_settings(self):
+        """Approval rules affect the key independent of exclusion order."""
+        from deep_agent.aegra.graph import _graph_fingerprint
+        from deep_agent.src.agent.config.middleware import HumanApprovalConfig
+
+        args = ("model", "prompt", ["tool"])
+        approval = HumanApprovalConfig(exclude=["read_file", "ls"])
+        enabled = _graph_fingerprint(*args, hitl=approval)
+
+        assert enabled == _graph_fingerprint(
+            *args, hitl=approval.model_copy(update={"exclude": ["ls", "read_file"]})
+        )
+        for override in ({"enabled": False}, {"mode": "none"}, {"exclude": ["ls"]}):
+            assert enabled != _graph_fingerprint(
+                *args, hitl=approval.model_copy(update=override)
+            )
+        assert enabled != _graph_fingerprint(*args)
+
     def test_graph_fingerprint_includes_mcps_and_resources(self):
         """MCP names and resource URIs affect the fingerprint."""
         from deep_agent.aegra.graph import _graph_fingerprint

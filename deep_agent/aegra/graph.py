@@ -37,12 +37,15 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph_sdk.runtime import ServerRuntime
 
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
+
+if TYPE_CHECKING:
+    from deep_agent.src.agent.config.middleware import HumanApprovalConfig
 
 logger = get_python_logger()
 
@@ -107,9 +110,7 @@ def _graph_fingerprint(
     model_name: str,
     system_prompt: str,
     tool_names: list[str],
-    hitl_enabled: bool = False,
-    hitl_mode: str = "all",
-    hitl_exclude: list[str] | None = None,
+    hitl: "HumanApprovalConfig | None" = None,
     temperature: float = 0.0,
     max_tokens: int | None = None,
     mcp_names: list[str] | None = None,
@@ -121,9 +122,9 @@ def _graph_fingerprint(
 ) -> str:
     """Stable fingerprint for graph cache keying."""
     hitl_flag = (
-        f"hitl={int(hitl_enabled)}"
-        f",mode={hitl_mode}"
-        f",exclude={','.join(sorted(hitl_exclude or []))}"
+        f"hitl={int(hitl.enabled)},mode={hitl.mode},exclude={','.join(sorted(hitl.exclude))}"
+        if hitl is not None
+        else "hitl=0,mode=,exclude="
     )
     model_flag = f"temp={temperature},max_tokens={max_tokens},location={location}"
     mcp_flag = ",".join(sorted(mcp_names or []))
@@ -474,9 +475,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         model_name,
         system_prompt,
         [t.name for t in tools],
-        hitl_enabled=hitl.enabled if hitl else False,
-        hitl_mode=hitl.mode if hitl else "",
-        hitl_exclude=hitl.exclude if hitl else [],
+        hitl=hitl,
         temperature=float(orch_temperature),
         max_tokens=int(orch_max_tokens) if orch_max_tokens else None,
         mcp_names=mcp_server_names or None,
