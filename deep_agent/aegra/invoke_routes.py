@@ -18,10 +18,9 @@ at all (see ``http_app``), and the handler also refuses with 404.
   With ``"headless_events": true`` it also sends ``event: headless`` frames
   (each approval, then the result) before that ``end``.
 
-Request bodies match what callers already send to the platform invoke API:
-``message`` or ``input`` starts a run, ``thread_id`` + ``command`` resumes a
-paused one, and ``stream_mode`` (default ``updates``), ``assistant_id`` and
-``config`` are honoured.
+Request body: ``message`` or ``input`` starts a run, ``thread_id`` +
+``command`` resumes a paused one, and ``stream_mode`` (default ``updates``),
+``assistant_id`` and ``config`` are honoured.
 """
 
 from __future__ import annotations
@@ -69,8 +68,7 @@ router = APIRouter(tags=["headless"])
 _background_tasks: set[asyncio.Task[None]] = set()
 # How long abandon waits for an interrupted resume POST to answer.
 _RESUME_SETTLE_TIMEOUT_S = 30.0
-# Same default as the platform invoke API for new runs, so existing stream
-# parsers work.
+# Default stream mode for new runs; a request can set its own ``stream_mode``.
 _DEFAULT_STREAM_MODE = "updates"
 # Run status sent in a synthesized ``end`` frame when the last run's own
 # ``end`` was not seen (e.g. the stream was cut at the deadline).
@@ -110,15 +108,15 @@ class InvokeBody(BaseModel):
     timeout: int | None = Field(default=None, ge=10, le=3600)
     consent_accepted: bool = False
     # Opt in to ``event: headless`` frames in the sync stream. Off by default
-    # so existing platform invoke API callers get only the run's own frames.
+    # so the stream carries only the run's own frames.
     headless_events: bool = False
 
 
 def _stream_mode(body: InvokeBody) -> str | list[str] | None:
-    """The caller's stream mode, else what the platform invoke API used.
+    """The caller's stream mode, else the default for this kind of request.
 
-    That API defaults new runs (``message``/``input``) to ``updates`` and
-    leaves a ``command`` resume on Aegra's own default.
+    New runs (``message``/``input``) default to ``updates``; a ``command``
+    resume is left on Aegra's own default.
     """
     if body.stream_mode is not None:
         return body.stream_mode
@@ -226,15 +224,26 @@ def _check_invoke_body(body: InvokeBody) -> None:
     """Reject request shapes ``/invoke`` cannot run, before any work starts."""
     if body.command is not None:
         if body.message is not None or body.input is not None:
-            raise HTTPException(400, "send either command or message/input")
+            raise HTTPException(
+                400,
+                "Send either a command to resume a paused run, or a message "
+                "or input to start a new run, not both.",
+            )
         if not body.thread_id:
-            raise HTTPException(400, "thread_id is required with command")
+            raise HTTPException(
+                400, "A thread_id is required to resume a paused run with a command."
+            )
     elif not body.message and not body.input:
-        raise HTTPException(400, "message, input or command is required")
+        raise HTTPException(
+            400,
+            "Send a message or input to start a run, or a thread_id and "
+            "command to resume a paused one.",
+        )
     configurable = (body.config or {}).get("configurable")
     if configurable is not None and not isinstance(configurable, dict):
         raise HTTPException(
-            422, "Invalid request: config.configurable must be an object"
+            422,
+            "config.configurable must be a JSON object of key-value settings.",
         )
 
 
@@ -244,7 +253,7 @@ async def _key_resume(
     """Key an unkeyed resume by the thread's single pending interrupt.
 
     The checkpoint resume guard needs every approval keyed by interrupt ID.
-    Callers written before that send the bare decision; when exactly one
+    A request may send the bare decision instead; when exactly one
     interrupt is pending there is no doubt which one it answers. Anything
     else is passed through unchanged for the guard to judge.
     """
@@ -578,8 +587,7 @@ async def _drive_stream(
         aclose = getattr(events, "aclose", None)
         if aclose is not None:
             await aclose()
-        # Callers of the platform invoke API expect the stream to close with
-        # ``end``, as a plain run's stream does.
+        # The stream always closes with ``end``, as a plain run's stream does.
         out.put_nowait(state.end_frame())
         out.put_nowait(None)
 

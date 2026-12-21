@@ -337,7 +337,7 @@ class TestAsync:
 
 class TestSync:
     def test_default_stream_has_only_run_frames(self, env):
-        # Like the platform invoke API: run events, then one end frame.
+        # Like a plain run's stream: run events, then one end frame.
         r = env.client.post("/invoke", json={"message": "hi", "auto_approve": True})
         assert r.status_code == 200
         text = r.text
@@ -372,8 +372,8 @@ class TestSync:
         assert [p["type"] for p in payloads] == ["approved", "finished"]
 
 
-class TestPlatformCompat:
-    """Bodies and responses match what callers send the platform invoke API."""
+class TestInvokeRequestOptions:
+    """Request options: run settings, ``command`` resumes and async URLs."""
 
     def test_defaults_to_updates_stream(self, env):
         env.client.post("/invoke", json={"message": "hi", "async": True})
@@ -409,11 +409,15 @@ class TestPlatformCompat:
     def test_empty_body_names_all_fields(self, env):
         r = env.client.post("/invoke", json={})
         assert r.status_code == 400
-        assert r.json()["message"] == "message, input or command is required"
+        assert r.json()["message"] == (
+            "Send a message or input to start a run, or a thread_id and "
+            "command to resume a paused one."
+        )
 
     def test_command_needs_thread_id(self, env):
         r = env.client.post("/invoke", json={"command": {"resume": "ok"}})
         assert r.status_code == 400
+        assert "thread_id is required" in r.json()["message"]
         assert env.runner.req is None
 
     @pytest.mark.parametrize(
@@ -425,7 +429,7 @@ class TestPlatformCompat:
             json={"thread_id": "t1", "command": {"resume": "ok"}, **extra},
         )
         assert r.status_code == 400
-        assert r.json()["message"] == "send either command or message/input"
+        assert r.json()["message"].startswith("Send either a command")
         assert env.runner.req is None
 
     def test_empty_stream_mode_list_is_kept(self, env):
@@ -469,7 +473,7 @@ class TestPlatformCompat:
         assert req.run_body["command"] == {"resume": {"i1": {"type": "approve"}}}
         assert "input" not in req.run_body
         assert req.auto_approve is True
-        # Like the platform invoke API: a resume keeps Aegra's stream default.
+        # A resume keeps Aegra's stream default.
         assert "stream_mode" not in req.run_body
 
     def test_unkeyed_resume_is_keyed_by_single_pending_interrupt(self, env):
