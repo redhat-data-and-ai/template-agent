@@ -237,6 +237,19 @@ class TestDcr03AuthAndToolInvocation:
         )
         assert resp.status_code == 200, resp.text
 
+        stored_client = await (await _store(agent_name)).get_client(
+            agent_name, MCP_NAME
+        )
+        assert stored_client is not None
+        exchanges = [
+            r
+            for r in fake_auth.token_requests
+            if r["grant_type"] == "authorization_code"
+        ]
+        assert len(exchanges) == 1
+        assert exchanges[0]["client_id"] == stored_client.client_id
+        assert exchanges[0]["client_secret"] == stored_client.client_secret
+
         from deep_agent.aegra.mcp import get_mcp_tools, set_mcp_auth_context
 
         tools = await get_mcp_tools(server_names=[MCP_NAME], user_id=USER_ID)

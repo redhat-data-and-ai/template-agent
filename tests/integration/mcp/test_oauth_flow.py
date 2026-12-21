@@ -44,6 +44,7 @@ def oauth_config(
 ) -> Any:
     """Register the fake MCP as an oauth-mode server with a static client."""
     monkeypatch.setenv("OAUTH_TEST_CLIENT_SECRET", "preregistered-secret")
+    fake_auth.register_static_client(CLIENT_ID, "preregistered-secret")
 
     def _apply(**oauth_overrides: Any) -> None:
         oauth = fake_auth.oauth_config(scopes=["openid", "email"])
@@ -158,6 +159,7 @@ class TestOauth01ConnectionAndAuthorization:
         ]
         assert len(exchanges) == 1
         assert exchanges[0]["client_id"] == CLIENT_ID
+        assert exchanges[0]["client_secret"] == "preregistered-secret"
         assert exchanges[0]["code_verifier"], "PKCE verifier was not sent"
 
         stored = await _stored_token(agent_name)
@@ -172,8 +174,11 @@ class TestOauth01ConnectionAndAuthorization:
         route_client: TestClient,
     ) -> None:
         resp = await _authorize_and_callback(route_client)
-        assert "postMessage" in resp.text
-        assert "http://ui.test.local:3000" in resp.text
+        assert (
+            "window.opener.postMessage("
+            "{ type: 'mcp_oauth_done', mcp_name: \"oauth-mcp\" }, "
+            '"http://ui.test.local:3000");'
+        ) in resp.text
 
     async def test_a_failed_exchange_reports_502_and_stores_nothing(
         self,
@@ -187,6 +192,9 @@ class TestOauth01ConnectionAndAuthorization:
         resp = await _authorize_and_callback(route_client)
 
         assert resp.status_code == 502
+        assert [r["grant_type"] for r in fake_auth.token_requests] == [
+            "authorization_code"
+        ]
         assert await _stored_token(agent_name) is None
 
 
@@ -219,7 +227,9 @@ class TestOauth02TokenRefresh:
             r for r in fake_auth.token_requests if r["grant_type"] == "refresh_token"
         ]
         assert len(refreshes) == 1, "no refresh grant was sent"
+        assert refreshes[0]["refresh_token"] == original.refresh_token
         assert token and token != original.access_token, "token was not rotated"
+        assert fake_auth.is_live(token)
 
     async def test_the_suite_is_not_silently_on_the_no_redis_lock_path(
         self,
@@ -239,7 +249,7 @@ class TestOauth02TokenRefresh:
         assert get_redis_client() is not None
 
         async with distributed_lock("rhitaif1478-probe", ttl_seconds=5) as state:
-            assert state != "no_redis", (
+            assert state == "held", (
                 "refresh tests are running on the degraded no-Redis path"
             )
 
@@ -265,6 +275,11 @@ class TestOauth02TokenRefresh:
         resolver = get_mcp_credential_resolver()
         with pytest.raises(NeedsAuthorization):
             await resolver.resolve(USER_ID, MCP_NAME, server_cfg)
+
+        assert [r["grant_type"] for r in fake_auth.token_requests] == [
+            "authorization_code",
+            "refresh_token",
+        ]
 
 
 class TestOauth03ScopedAccess:

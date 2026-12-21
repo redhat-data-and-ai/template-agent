@@ -127,9 +127,10 @@ class TestSsoTokenRefresh:
         from deep_agent.aegra.mcp import refresh_access_token, set_mcp_auth_context
 
         stale = self._near_expiry_jwt()
-        set_mcp_auth_context(stale, "sso-refresh-token", USER_ID)
+        rt = fake_auth.issue_refresh_token()
+        set_mcp_auth_context(stale, rt, USER_ID)
 
-        refreshed = await refresh_access_token(stale, "sso-refresh-token")
+        refreshed = await refresh_access_token(stale, rt)
 
         grants = [r["grant_type"] for r in fake_auth.token_requests]
         assert "refresh_token" in grants, (
@@ -257,7 +258,7 @@ class TestSsoRefreshViaProductionCallers:
         from deep_agent.src.agent.config import agent_config
 
         stale = TestSsoTokenRefresh._near_expiry_jwt()
-        set_mcp_auth_context(stale, "rt-resolver", USER_ID)
+        set_mcp_auth_context(stale, fake_auth.issue_refresh_token(), USER_ID)
 
         resolved = await get_mcp_credential_resolver().resolve(
             USER_ID, SSO_MCP, agent_config.get_mcp_servers()[SSO_MCP]
@@ -297,7 +298,8 @@ class TestSsoRefreshViaProductionCallers:
         from deep_agent.aegra.mcp import get_mcp_tools, set_mcp_auth_context
 
         fresh = TestSsoTokenRefresh._near_expiry_jwt(seconds_left=3600)
-        set_mcp_auth_context(fresh, "rt-toolcall", USER_ID)
+        rt = fake_auth.issue_refresh_token()
+        set_mcp_auth_context(fresh, rt, USER_ID)
         tools = await get_mcp_tools(
             sso_token=fresh, server_names=[SSO_MCP], user_id=USER_ID
         )
@@ -305,7 +307,7 @@ class TestSsoRefreshViaProductionCallers:
 
         # Now age the context token so the interceptor must refresh.
         stale = TestSsoTokenRefresh._near_expiry_jwt(seconds_left=5)
-        set_mcp_auth_context(stale, "rt-toolcall", USER_ID)
+        set_mcp_auth_context(stale, rt, USER_ID)
         fake_mcp.reset()
 
         echo = next(t for t in tools if t.name == "echo")

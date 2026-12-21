@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
 import socket
 import threading
@@ -109,6 +110,10 @@ class FakeAuthServer:
         self.port = _free_port()
         self.failures = _Failures()
         self.registered_clients: dict[str, dict[str, Any]] = {}
+        # client_id -> secret. DCR clients land here on registration; a static
+        # client is added with ``register_static_client``. A client with a
+        # known secret must present it, as a real confidential client would.
+        self._client_secrets: dict[str, str] = {}
         self.registration_requests: list[dict[str, Any]] = []
         self.token_requests: list[dict[str, str]] = []
         self.authorize_requests: list[dict[str, str]] = []
@@ -169,6 +174,19 @@ class FakeAuthServer:
         issued = self._tokens.get(access_token)
         return set(issued.scope.split()) if issued else set()
 
+    def register_static_client(self, client_id: str, client_secret: str) -> None:
+        """Pre-register a confidential client, as ``oauth`` mode config does."""
+        self._client_secrets[client_id] = client_secret
+
+    def issue_refresh_token(self) -> str:
+        """Mint a refresh token the server will honour, for SSO fixtures.
+
+        SSO tests never run the authorize leg, so they have no refresh token
+        the server issued. Unknown tokens are rejected, so seed one here.
+        """
+        payload = json.loads(self._issue(scope=self.default_scope).body)
+        return payload["refresh_token"]
+
     def reset(self) -> None:
         self.registration_requests.clear()
         self.token_requests.clear()
@@ -201,6 +219,7 @@ class FakeAuthServer:
             "scope": body.get("scope", self.default_scope),
         }
         self.registered_clients[client_id] = record
+        self._client_secrets[client_id] = client_secret
 
         if self.failures.registration_omits_client_id:
             # Exercises the "DCR response missing client_id" 502 branch.
@@ -254,6 +273,15 @@ class FakeAuthServer:
         if record is None:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
 
+        # RFC 6749 4.1.3: the code is bound to the client and redirect_uri it
+        # was issued for.
+        if form.get("client_id") != record.client_id:
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        if form.get("redirect_uri") != record.redirect_uri:
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        if not self._client_authenticates(form):
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
+
         # PKCE: the agent always sends code_verifier.
         verifier = form.get("code_verifier")
         if record.code_challenge:
@@ -265,13 +293,17 @@ class FakeAuthServer:
     def _grant_refresh(self, form: dict[str, str]) -> JSONResponse:
         if self.failures.reject_refresh:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        if not self._client_authenticates(form):
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
         old_access = self._refresh_index.get(form.get("refresh_token", ""))
-        scope = (
-            self._tokens[old_access].scope
-            if old_access in self._tokens
-            else self.default_scope
-        )
-        return self._issue(scope=scope)
+        if old_access is None:
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        return self._issue(scope=self._tokens[old_access].scope)
+
+    def _client_authenticates(self, form: dict[str, str]) -> bool:
+        """True when the client is public/unknown, or its secret matches."""
+        expected = self._client_secrets.get(form.get("client_id", ""))
+        return expected is None or form.get("client_secret") == expected
 
     def _grant_client_credentials(self, form: dict[str, str]) -> JSONResponse:
         return self._issue(
