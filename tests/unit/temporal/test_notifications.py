@@ -397,7 +397,7 @@ class TestEmailThreadLink:
             "https://app.example.com/preprod/org/agent/api/proxy/agent",
         )
         expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
-        assert expected in plain
+        assert f"View thread: {expected}\n" in plain
         assert f'href="{expected}"' in html
         assert "/api/proxy/agent/chat/" not in plain
         assert "/api/proxy/agent/chat/" not in html
@@ -407,13 +407,13 @@ class TestEmailThreadLink:
             monkeypatch, "https://app.example.com/preprod/org/agent"
         )
         expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
-        assert expected in plain
+        assert f"View thread: {expected}\n" in plain
         assert f'href="{expected}"' in html
 
     def test_localhost_url(self, monkeypatch):
         plain, html = self._send_and_get_parts(monkeypatch, "http://localhost:8080")
         expected = "http://localhost:8080/chat/abc-123"
-        assert expected in plain
+        assert f"View thread: {expected}\n" in plain
         assert f'href="{expected}"' in html
 
     def test_trailing_slash_stripped(self, monkeypatch):
@@ -422,5 +422,5 @@ class TestEmailThreadLink:
             "https://app.example.com/preprod/org/agent/api/proxy/agent/",
         )
         expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
-        assert expected in plain
+        assert f"View thread: {expected}\n" in plain
         assert f'href="{expected}"' in html
