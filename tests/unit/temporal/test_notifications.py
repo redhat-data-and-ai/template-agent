@@ -353,7 +353,26 @@ class TestSendNotification:
 class TestEmailThreadLink:
     """Thread link in notification email strips proxy path."""
 
-    def _send_and_get_body(self, monkeypatch, base_url):
+    @staticmethod
+    def _parse_mime_parts(raw: str) -> tuple[str, str]:
+        """Return (plain_text, html) bodies from a raw MIME message."""
+        import email
+
+        msg = email.message_from_string(raw)
+        plain = html = ""
+        for part in msg.walk():
+            ct = part.get_content_type()
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            decoded = payload.decode()
+            if ct == "text/plain":
+                plain = decoded
+            elif ct == "text/html":
+                html = decoded
+        return plain, html
+
+    def _send_and_get_parts(self, monkeypatch, base_url):
         monkeypatch.setenv("AGENT_PUBLIC_BASE_URL", base_url)
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = MagicMock(return_value=mock_smtp)
@@ -369,29 +388,39 @@ class TestEmailThreadLink:
                 smtp_to="user@test.com",
                 thread_id="abc-123",
             )
-        return mock_smtp.sendmail.call_args[0][2]
+        raw = mock_smtp.sendmail.call_args[0][2]
+        return self._parse_mime_parts(raw)
 
     def test_strips_proxy_suffix(self, monkeypatch):
-        body = self._send_and_get_body(
+        plain, html = self._send_and_get_parts(
             monkeypatch,
             "https://app.example.com/preprod/org/agent/api/proxy/agent",
         )
-        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
-        assert "/api/proxy/agent/chat/" not in body
+        expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
+        assert expected in plain
+        assert f'href="{expected}"' in html
+        assert "/api/proxy/agent/chat/" not in plain
+        assert "/api/proxy/agent/chat/" not in html
 
     def test_no_strip_when_clean_url(self, monkeypatch):
-        body = self._send_and_get_body(
+        plain, html = self._send_and_get_parts(
             monkeypatch, "https://app.example.com/preprod/org/agent"
         )
-        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
+        expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
+        assert expected in plain
+        assert f'href="{expected}"' in html
 
     def test_localhost_url(self, monkeypatch):
-        body = self._send_and_get_body(monkeypatch, "http://localhost:8080")
-        assert "http://localhost:8080/chat/abc-123" in body
+        plain, html = self._send_and_get_parts(monkeypatch, "http://localhost:8080")
+        expected = "http://localhost:8080/chat/abc-123"
+        assert expected in plain
+        assert f'href="{expected}"' in html
 
     def test_trailing_slash_stripped(self, monkeypatch):
-        body = self._send_and_get_body(
+        plain, html = self._send_and_get_parts(
             monkeypatch,
             "https://app.example.com/preprod/org/agent/api/proxy/agent/",
         )
-        assert "https://app.example.com/preprod/org/agent/chat/abc-123" in body
+        expected = "https://app.example.com/preprod/org/agent/chat/abc-123"
+        assert expected in plain
+        assert f'href="{expected}"' in html
