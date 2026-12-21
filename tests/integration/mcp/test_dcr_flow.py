@@ -355,7 +355,7 @@ class TestDcr03AuthAndToolInvocation:
 
         tools = await get_mcp_tools(server_names=[MCP_NAME], user_id=USER_ID)
 
-        assert [t.name for t in tools] == ["mcp__dcr_mcp"], (
+        assert [t.name for t in tools] == ["mcp__dcr_mcp_auth"], (
             "a refused token should fall back to the auth placeholder"
         )
 

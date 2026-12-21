@@ -41,7 +41,7 @@ from tests.integration.mcp.fake_mcp_server import FakeMcpServer
 pytestmark = pytest.mark.integration
 
 MCP_NAME = "resume-mcp"
-PLACEHOLDER = "mcp__resume_mcp"
+PLACEHOLDER = "mcp__resume_mcp_auth"
 USER_ID = "resume-user-1"
 
 

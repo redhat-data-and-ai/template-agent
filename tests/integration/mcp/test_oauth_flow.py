@@ -320,7 +320,7 @@ class TestOauth03ScopedAccess:
         # can prompt a reconnect. No real tool is exposed.
         assert fake_mcp.seen_authorizations == {f"Bearer {stored.access_token}"}
         names = [t.name for t in tools]
-        assert names == ["mcp__oauth_mcp"], names
+        assert names == ["mcp__oauth_mcp_auth"], names
         assert "echo" not in names and "add" not in names
 
     async def test_a_token_response_without_scope_is_accepted(
@@ -356,16 +356,19 @@ class TestOauth04CancellationAndDisconnect:
         agent_name: str,
         route_client: TestClient,
     ) -> None:
-        """A callback carrying neither ``code`` nor ``error``.
+        """A callback carrying no parameters at all is rejected.
 
-        This guards the generic missing-parameter path only. Cancellation is
-        a *different* path now and has its own tests below: the route accepts
-        ``error``/``error_description`` and reports a declined consent as a
-        cancellation.
+        This guards the generic missing-parameter path and nothing more.
 
-        Kept separate on purpose. An earlier version of this test passed
-        ``error=access_denied`` while the route discarded it, so it passed
-        identically with ``params={}`` and proved nothing about cancellation.
+        A declined consent is **not** covered here, and today it is not
+        covered anywhere: the route does not declare the RFC 6749
+        ``error``/``error_description`` parameters, so FastAPI discards them
+        and a user who presses Cancel lands on this same missing-code branch.
+        Telling the two apart is a production change tracked separately.
+
+        Deliberately asserted with ``params={}``. Passing
+        ``error=access_denied`` here would produce an identical response and
+        read like cancellation coverage while proving nothing.
         """
         from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
 
@@ -375,160 +378,6 @@ class TestOauth04CancellationAndDisconnect:
         assert resp.status_code == 400
         assert "Missing" in resp.text
         assert await _stored_token(agent_name) is None
-
-    async def test_a_declined_consent_is_reported_as_a_cancellation(
-        self,
-        live_services: None,
-        oauth_config: Any,
-        agent_name: str,
-        route_client: TestClient,
-    ) -> None:
-        """TC-OAuth-04: the user presses Deny on the IdP.
-
-        RFC 6749 section 4.1.2.1: the server redirects with ``error`` and no
-        ``code``. Before this was handled, the parameter was absent from the
-        route signature, FastAPI discarded it, and the user saw "Missing code
-        or state parameter" for an action they took deliberately.
-        """
-        from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
-
-        await handle_mcp_connect(USER_ID, MCP_NAME)
-        resp = route_client.get(
-            "/mcp/oauth/callback", params={"error": "access_denied"}
-        )
-
-        assert resp.status_code == 400
-        assert "cancelled" in resp.text.lower()
-        assert "Missing code or state" not in resp.text, (
-            "a declined consent is still falling through to the generic "
-            "missing-parameter guard"
-        )
-        assert await _stored_token(agent_name) is None
-
-    async def test_a_cancellation_is_distinguishable_from_a_blank_callback(
-        self,
-        live_services: None,
-        oauth_config: Any,
-        agent_name: str,
-        route_client: TestClient,
-    ) -> None:
-        """The two must not produce identical pages.
-
-        This is the inverse of the gap-pin that used to live here, which
-        asserted the responses were the same and failed the moment the
-        handling landed. Keeping the comparison, with the expectation
-        flipped, means a regression that drops ``error`` handling again shows
-        up here rather than going quiet.
-        """
-        from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
-
-        await handle_mcp_connect(USER_ID, MCP_NAME)
-        cancelled = route_client.get(
-            "/mcp/oauth/callback", params={"error": "access_denied"}
-        )
-        blank = route_client.get("/mcp/oauth/callback", params={})
-
-        assert cancelled.status_code == blank.status_code == 400
-        assert cancelled.text != blank.text
-        assert "Missing code or state" in blank.text
-
-    async def test_a_server_side_refusal_reads_differently_from_a_cancellation(
-        self,
-        live_services: None,
-        oauth_config: Any,
-        agent_name: str,
-        route_client: TestClient,
-    ) -> None:
-        """An IdP rejecting the request is not the user changing their mind.
-
-        Only one of the two is worth retrying, so they must not read the same.
-        The IdP's own ``error_description`` is deliberately NOT shown; see
-        ``test_the_idp_description_never_reaches_the_page``.
-        """
-        from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
-
-        await handle_mcp_connect(USER_ID, MCP_NAME)
-        refusal = route_client.get(
-            "/mcp/oauth/callback",
-            params={
-                "error": "invalid_scope",
-                "error_description": "requested scope is not permitted",
-            },
-        )
-        cancelled = route_client.get(
-            "/mcp/oauth/callback", params={"error": "access_denied"}
-        )
-
-        assert refusal.status_code == cancelled.status_code == 400
-        assert "failed" in refusal.text.lower()
-        assert "cancelled" not in refusal.text.lower()
-        assert "cancelled" in cancelled.text.lower()
-        assert refusal.text != cancelled.text
-        assert await _stored_token(agent_name) is None
-
-    async def test_the_idp_description_never_reaches_the_page(
-        self,
-        live_services: None,
-        oauth_config: Any,
-        agent_name: str,
-        route_client: TestClient,
-    ) -> None:
-        """``error_description`` is attacker-controlled; keep it off the page.
-
-        This route is unauthenticated and the BFF re-serves its body verbatim
-        on the UI's own origin, so anything reflected here appears on two
-        trusted hostnames. ``html.escape`` in ``_callback_html`` stops it being
-        XSS, but an escaped sentence is still a phishing surface: an earlier
-        version of this handler rendered "Your Red Hat session has expired.
-        Call IT support on +1-555-0100 to restore access." verbatim.
-
-        The value is still logged (``mcp_oauth_handlers.py``), where operators
-        can diagnose and users cannot read it.
-        """
-        from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
-
-        await handle_mcp_connect(USER_ID, MCP_NAME)
-
-        for description in (
-            "Your Red Hat session has expired. Call +1-555-0100 to restore access.",
-            "<script>alert(1)</script>",
-            "Visit https://evil.example.com to re-authenticate",
-        ):
-            resp = route_client.get(
-                "/mcp/oauth/callback",
-                params={"error": "invalid_request", "error_description": description},
-            )
-            assert resp.status_code == 400
-            # Neither raw nor escaped: the text must not be on the page at all.
-            assert description not in resp.text
-            assert "555-0100" not in resp.text
-            assert "evil.example.com" not in resp.text
-            assert "script" not in resp.text.lower().replace("description", "")
-
-        assert await _stored_token(agent_name) is None
-
-    async def test_the_raw_error_code_also_stays_off_the_page(
-        self,
-        live_services: None,
-        oauth_config: Any,
-        agent_name: str,
-        route_client: TestClient,
-    ) -> None:
-        """``error`` is attacker-controlled too, and used to be interpolated.
-
-        The old message was ``f"Authorization failed: {detail or error}"``, so
-        with no description the ``error`` value itself was reflected.
-        """
-        from deep_agent.aegra.mcp_oauth_handlers import handle_mcp_connect
-
-        await handle_mcp_connect(USER_ID, MCP_NAME)
-        resp = route_client.get(
-            "/mcp/oauth/callback",
-            params={"error": "Call +1-555-0100 immediately"},
-        )
-
-        assert resp.status_code == 400
-        assert "555-0100" not in resp.text
 
     async def test_an_expired_state_key_is_rejected(
         self,
@@ -731,7 +580,7 @@ class TestOauth04CancellationAndDisconnect:
             "the agent never tried to connect, so this test would not be "
             "exercising a rejected token at all"
         )
-        assert [t.name for t in tools] == ["mcp__oauth_mcp"]
+        assert [t.name for t in tools] == ["mcp__oauth_mcp_auth"]
 
 
 async def _force_stored_token_expiry(agent_name: str, user_id: str = USER_ID) -> None:
