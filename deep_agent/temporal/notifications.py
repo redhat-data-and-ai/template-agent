@@ -91,10 +91,13 @@ def _notification_message(
     status_color = _STATUS_COLORS.get(status, "#2e7d32")
     agent_display = f"{agent_org}/{agent_name}" if agent_org else agent_name
 
-    agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "")
+    agent_ui_base = _env("AGENT_PUBLIC_BASE_URL", "").rstrip("/")
+    _proxy_suffix = "/api/proxy/agent"
+    if agent_ui_base.endswith(_proxy_suffix):
+        agent_ui_base = agent_ui_base[: -len(_proxy_suffix)]
     agent_ui = ""
     if agent_ui_base and thread_id:
-        agent_ui = f"{agent_ui_base.rstrip('/')}/chat/{thread_id}"
+        agent_ui = f"{agent_ui_base}/chat/{thread_id}"
 
     subject = f"{status_emoji} [Temporal] Workflow {workflow_name} - {status_label}"
 
