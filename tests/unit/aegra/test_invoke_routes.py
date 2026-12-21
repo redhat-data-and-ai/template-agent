@@ -416,12 +416,17 @@ class TestPlatformCompat:
         assert r.status_code == 400
         assert env.runner.req is None
 
-    def test_command_and_message_together_rejected(self, env):
+    @pytest.mark.parametrize(
+        "extra", [{"message": "hi"}, {"message": ""}, {"input": {}}]
+    )
+    def test_command_and_message_together_rejected(self, env, extra):
         r = env.client.post(
             "/invoke",
-            json={"thread_id": "t1", "command": {"resume": "ok"}, "message": "hi"},
+            json={"thread_id": "t1", "command": {"resume": "ok"}, **extra},
         )
         assert r.status_code == 400
+        assert r.json()["message"] == "send either command or message/input"
+        assert env.runner.req is None
 
     def test_empty_stream_mode_list_is_kept(self, env):
         env.client.post("/invoke", json={"message": "hi", "stream_mode": []})

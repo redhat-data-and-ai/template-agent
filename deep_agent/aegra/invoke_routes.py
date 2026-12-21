@@ -225,7 +225,7 @@ def _validate_run_body(run_body: dict[str, Any]) -> None:
 def _check_invoke_body(body: InvokeBody) -> None:
     """Reject request shapes ``/invoke`` cannot run, before any work starts."""
     if body.command is not None:
-        if body.message or body.input:
+        if body.message is not None or body.input is not None:
             raise HTTPException(400, "send either command or message/input")
         if not body.thread_id:
             raise HTTPException(400, "thread_id is required with command")
