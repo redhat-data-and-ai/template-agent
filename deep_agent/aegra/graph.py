@@ -103,13 +103,6 @@ def _append_memory_instructions(system_prompt: str) -> str:
     return append_memory_instructions(system_prompt)
 
 
-def invalidate_graph_cache() -> None:
-    """Clear the shared compiled graph cache."""
-    global _graph_cache, _graph_cache_ts  # noqa: PLW0603
-    _graph_cache.clear()
-    _graph_cache_ts.clear()
-
-
 def _graph_fingerprint(
     model_name: str,
     system_prompt: str,
@@ -123,6 +116,8 @@ def _graph_fingerprint(
     resource_uris: list[str] | None = None,
     location: str | None = None,
     compaction_threshold: float = 0.85,
+    memory: list[str] | None = None,
+    mcp_tool_keys: list[tuple[str, str, bool]] | None = None,
 ) -> str:
     """Stable fingerprint for graph cache keying."""
     hitl_flag = (
@@ -136,7 +131,8 @@ def _graph_fingerprint(
     raw = (
         f"{model_name}\0{system_prompt}\0{','.join(sorted(tool_names))}"
         f"\0{hitl_flag}\0{model_flag}\0{mcp_flag}\0{resources_flag}"
-        f"\0compaction_threshold={compaction_threshold}"
+        f"\0compaction_threshold={compaction_threshold}\0{json.dumps(memory)}"
+        f"\0{json.dumps(sorted(mcp_tool_keys or []))}"
     )
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -269,6 +265,7 @@ async def agent(runtime: ServerRuntime) -> Any:
     from deepagents import create_deep_agent
 
     from deep_agent.aegra.mcp import (
+        McpAuthPlaceholderTool,
         get_mcp_tools,
         refresh_access_token,
         set_mcp_auth_context,
@@ -459,6 +456,18 @@ async def agent(runtime: ServerRuntime) -> Any:
     if user_memory_enabled:
         system_prompt = _append_memory_instructions(system_prompt)
 
+    memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
+    mcp_tool_keys = []
+    for tool in mcp_tools:
+        metadata = getattr(tool, "metadata", None)
+        server = metadata.get("mcp_server") if isinstance(metadata, dict) else None
+        mcp_tool_keys.append(
+            (
+                tool.name,
+                server if isinstance(server, str) else "",
+                isinstance(tool, McpAuthPlaceholderTool),
+            )
+        )
     hitl = getattr(resolved_mw, "human_approval", None)
 
     cache_key = _graph_fingerprint(
@@ -474,6 +483,8 @@ async def agent(runtime: ServerRuntime) -> Any:
         resource_uris=orchestrator_cfg.get("resources") or None,
         location=orch_location,
         compaction_threshold=resolved_mw.compaction_threshold,
+        memory=memory,
+        mcp_tool_keys=mcp_tool_keys,
     )
     now = time.time()
     graph_ttl = float(agent_config.get_cache_config().graph.ttl)
@@ -499,8 +510,6 @@ async def agent(runtime: ServerRuntime) -> Any:
     )
     if auth_resume:
         middleware.insert(0, auth_resume)
-    memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
-
     if skill_paths and resolved_mw.skills_enabled:
         from deep_agent.src.agent.config.resolver import to_virtual_skill_paths
 

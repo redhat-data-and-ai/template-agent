@@ -2,6 +2,7 @@
 
 import inspect
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -774,6 +775,173 @@ class TestAgentFactory:
         )
 
 
+@pytest.fixture
+def cached_graph_factory(monkeypatch):
+    """Run the real graph factory and cache with local stand-ins for services."""
+    from deep_agent.aegra import graph, mcp, mcp_resource_tools, redis
+    from deep_agent.src.agent.config import agent_config
+
+    config = {"model": "gemini-2.5-flash", "body": "Test prompt", "tools": []}
+    monkeypatch.setattr(agent_config, "get_orchestrator_config", lambda: config)
+    monkeypatch.setattr(graph.settings, "MEMORY_ENABLED", False)
+    monkeypatch.setattr(graph.settings, "LIFECYCLE_PERSISTENCE_ENABLED", False)
+    monkeypatch.setattr(graph, "_ensure_startup", AsyncMock())
+    monkeypatch.setattr(graph, "_active_rule_contents", AsyncMock(return_value=[]))
+    monkeypatch.setattr(graph, "_graph_cache", {})
+    monkeypatch.setattr(graph, "_graph_cache_ts", {})
+    monkeypatch.setattr(mcp, "_cached_tools", {})
+    monkeypatch.setattr(mcp, "_cached_tools_ts", {})
+    monkeypatch.setattr(mcp, "_cached_connected_set", {})
+    monkeypatch.setattr(mcp, "_get_server_configs", lambda: {})
+    monkeypatch.setattr(mcp_resource_tools, "get_mcp_resource_tools", lambda **_: [])
+    monkeypatch.setattr(redis, "cache_smembers", lambda _: None)
+
+    with (
+        patch("deep_agent.src.cache.model_cache.get_or_create_model_from_spec"),
+        patch("deep_agent.src.infrastructure.providers.register_profiles_from_config"),
+        patch("deep_agent.src.infrastructure.backend.get_configured_backend"),
+        patch(
+            "deep_agent.src.infrastructure.subagents.load_subagents",
+            side_effect=lambda *, tools: tools,
+        ),
+        patch(
+            "deep_agent.src.infrastructure.middleware.build_middleware_list",
+            side_effect=lambda *args, **kwargs: [],
+        ),
+        patch(
+            "deep_agent.src.infrastructure.async_tasks.build_async_middleware",
+            return_value=None,
+        ),
+        patch(
+            "deep_agent.src.infrastructure.middleware.resolve_memory_param",
+            return_value=["/memories/profile.md"],
+        ),
+        patch("deep_agent.src.pii.get_scrubber", return_value=None),
+        patch(
+            "deepagents.create_deep_agent",
+            side_effect=lambda **kwargs: SimpleNamespace(**kwargs),
+        ),
+    ):
+        yield graph, config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subagent_only", [False, True])
+async def test_mcp_auth_changes_select_graphs_without_evicting_other_users(
+    cached_graph_factory, monkeypatch, subagent_only
+):
+    from langchain_core.tools import StructuredTool
+
+    from deep_agent.aegra import mcp, mcp_auth, mcp_oauth_handlers
+
+    graph, config = cached_graph_factory
+    server = "gitlab-mcp"
+    config.update(mcps=[server], tools=[] if subagent_only else None)
+    env = {"enabled": True, "auth_mode": "oauth", "url": "https://example.test/mcp"}
+    monkeypatch.setattr(mcp, "_get_server_configs", lambda: {server: env})
+    tool = StructuredTool.from_function(
+        lambda: "issues",
+        name="gitlab_list_issues",
+        description="List GitLab issues",
+        metadata={"mcp_server": server},
+    )
+    connected = set()
+
+    async def resolve(user_id, name, _):
+        if user_id not in connected:
+            raise mcp_auth.NeedsAuthorization(name, "/connect")
+        return "oauth-token"
+
+    async def delete_token(_, user_id, name):
+        assert name == server
+        connected.remove(user_id)
+
+    resolver = SimpleNamespace(resolve=resolve, invalidate_cache=MagicMock())
+    monkeypatch.setattr(mcp_auth, "get_mcp_credential_resolver", lambda: resolver)
+    monkeypatch.setattr(mcp, "_connect_single_server", AsyncMock(return_value=[tool]))
+    monkeypatch.setattr(mcp_oauth_handlers, "_get_mcp_server_config", lambda _: env)
+    monkeypatch.setattr(
+        mcp_oauth_handlers, "get_mcp_credential_resolver", lambda: resolver
+    )
+    monkeypatch.setattr(
+        mcp_oauth_handlers,
+        "McpTokenStore",
+        lambda _: SimpleNamespace(delete_token=delete_token),
+    )
+    monkeypatch.setattr(mcp_oauth_handlers, "cache_srem", lambda *_: True)
+
+    user_a = SimpleNamespace(user=SimpleNamespace(identity="user-a"))
+    user_b = SimpleNamespace(user=SimpleNamespace(identity="user-b"))
+    signed_out_graph = await graph.agent(user_a)
+    assert await graph.agent(user_b) is signed_out_graph
+    assert [entry.name for entry in signed_out_graph.subagents] == [
+        "mcp__gitlab_mcp_auth"
+    ]
+
+    # The callback's storage update and user-scoped tool invalidation are tested separately.
+    connected.add("user-a")
+    mcp.invalidate_mcp_tool_cache(user_id="user-a")
+    signed_in_graph = await graph.agent(user_a)
+    assert signed_in_graph is not signed_out_graph
+    assert [entry.name for entry in signed_in_graph.subagents] == [tool.name]
+    assert (
+        tool.name in {entry.name for entry in signed_in_graph.tools}
+    ) is not subagent_only
+    assert await graph.agent(user_b) is signed_out_graph
+
+    await mcp_oauth_handlers.handle_mcp_disconnect("user-a", server)
+    assert await graph.agent(user_a) is signed_out_graph
+    assert await graph.agent(user_b) is signed_out_graph
+
+
+@pytest.mark.asyncio
+async def test_memory_preference_selects_graph_when_prompt_is_unchanged(
+    cached_graph_factory, monkeypatch
+):
+    from deep_agent.aegra import personalization_routes
+    from deep_agent.src.cache import personalization_cache
+    from deep_agent.src.memory import instructions
+    from deep_agent.src.personalization import repository
+
+    graph, _ = cached_graph_factory
+    enabled = {"user-a": True, "user-b": True}
+
+    async def preferences(user_id):
+        return SimpleNamespace(memory_enabled=enabled[user_id])
+
+    async def set_preferences(user_id, *, memory_enabled):
+        enabled[user_id] = memory_enabled
+        return await preferences(user_id)
+
+    repo = SimpleNamespace(
+        get_preferences=preferences, update_preferences=set_preferences
+    )
+    monkeypatch.setattr(graph.settings, "MEMORY_ENABLED", True)
+    monkeypatch.setattr(instructions, "load_memory_instructions", lambda: "")
+    monkeypatch.setattr(repository, "PersonalizationRepository", lambda _: repo)
+    monkeypatch.setattr(personalization_routes, "_get_repo", lambda: repo)
+    monkeypatch.setattr(
+        personalization_routes, "memory_user_id", AsyncMock(return_value="user-a")
+    )
+    monkeypatch.setattr(personalization_cache, "invalidate", AsyncMock())
+
+    user_a = SimpleNamespace(user=SimpleNamespace(identity="user-a"))
+    user_b = SimpleNamespace(user=SimpleNamespace(identity="user-b"))
+    initial = await graph.agent(user_a)
+    assert initial.memory
+    assert await graph.agent(user_b) is initial
+
+    request = SimpleNamespace(headers={}, state=SimpleNamespace())
+    body = personalization_routes.PreferencesUpdate(memory_enabled=False)
+    await personalization_routes.update_preferences(request, body)
+
+    updated = await graph.agent(user_a)
+    assert updated.memory is None
+    assert updated.system_prompt == initial.system_prompt
+    assert await graph.agent(user_b) is initial
+    personalization_cache.invalidate.assert_awaited_once_with("user-a")
+
+
 class TestGraphHelpers:
     """Tests for pure helper functions in deep_agent.aegra.graph."""
 
@@ -834,21 +1002,6 @@ class TestGraphHelpers:
         assert fp_resources != fp_none
         assert fp_resources != fp_mcps
         assert fp_resources_order == fp_resources_order_rev
-
-    def test_invalidate_graph_cache_clears_caches(self):
-        """invalidate_graph_cache empties both the graph and timestamp caches."""
-        import time
-
-        from deep_agent.aegra import graph
-        from deep_agent.aegra.graph import invalidate_graph_cache
-
-        graph._graph_cache["test_key"] = object()
-        graph._graph_cache_ts["test_key"] = time.time()
-
-        invalidate_graph_cache()
-
-        assert len(graph._graph_cache) == 0
-        assert len(graph._graph_cache_ts) == 0
 
     def test_append_safety_stop_instruction_appends_text(self):
         """Safety stop instruction is appended to the base prompt."""

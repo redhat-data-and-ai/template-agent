@@ -466,12 +466,6 @@ async def handle_mcp_disconnect(user_id: str, mcp_name: str) -> dict[str, Any]:
     from deep_agent.aegra.mcp import invalidate_mcp_tool_cache
 
     invalidate_mcp_tool_cache(user_id=user_id)
-    try:
-        from deep_agent.aegra.graph import invalidate_graph_cache
-
-        invalidate_graph_cache()
-    except Exception:
-        logger.debug("Graph cache invalidation skipped", exc_info=True)
     return {"mcp_name": mcp_name, "connected": False}
 
 

@@ -197,9 +197,8 @@ async def _invalidate_cache(
     request: Request | None = None,
     extra_ids: list[str] | None = None,
 ) -> None:
-    """Best-effort Redis cache + graph cache invalidation after a write."""
+    """Invalidate the affected users' cached personalization rules after a write."""
     try:
-        from deep_agent.aegra.graph import invalidate_graph_cache
         from deep_agent.src.cache.personalization_cache import invalidate
 
         ids_to_invalidate: set[str] = {user_id}
@@ -219,7 +218,6 @@ async def _invalidate_cache(
         for uid in ids_to_invalidate:
             await invalidate(uid)
 
-        invalidate_graph_cache()
     except Exception:
         logger.debug("Cache invalidation failed for %s", user_id, exc_info=True)
 
