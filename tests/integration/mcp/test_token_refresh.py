@@ -97,6 +97,9 @@ class TestSsoTokenRefresh:
         monkeypatch.setattr(agent_auth, "SSO_ISSUER_URL", fake_auth.issuer_url)
         monkeypatch.setattr(agent_auth, "SSO_CLIENT_ID", "sso-test-client")
         monkeypatch.setattr(agent_auth, "SSO_CLIENT_SECRET", "sso-test-secret")
+        # Without this the fake treats sso-test-client as public, so a refresh
+        # that sent no secret at all would still succeed.
+        fake_auth.register_static_client("sso-test-client", "sso-test-secret")
         mcp_config(
             {
                 SSO_MCP: {
@@ -235,6 +238,9 @@ class TestSsoRefreshViaProductionCallers:
         monkeypatch.setattr(agent_auth, "SSO_ISSUER_URL", fake_auth.issuer_url)
         monkeypatch.setattr(agent_auth, "SSO_CLIENT_ID", "sso-test-client")
         monkeypatch.setattr(agent_auth, "SSO_CLIENT_SECRET", "sso-test-secret")
+        # Without this the fake treats sso-test-client as public, so a refresh
+        # that sent no secret at all would still succeed.
+        fake_auth.register_static_client("sso-test-client", "sso-test-secret")
         mcp_config(
             {
                 SSO_MCP: {

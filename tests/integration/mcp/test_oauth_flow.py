@@ -228,6 +228,7 @@ class TestOauth02TokenRefresh:
         ]
         assert len(refreshes) == 1, "no refresh grant was sent"
         assert refreshes[0]["refresh_token"] == original.refresh_token
+        assert refreshes[0]["client_id"] == CLIENT_ID
         assert token and token != original.access_token, "token was not rotated"
         assert fake_auth.is_live(token)
 
