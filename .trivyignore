@@ -47,3 +47,21 @@ CVE-2026-112940
 # task payloads over authenticated gRPC).
 # Revisit when temporalio releases a version that bundles aws-smithy-json >=0.62.7.
 CVE-2026-18140
+
+# CVE-2026-120506 (CRITICAL): orjson out-of-bounds write in the compact
+#   serializer (GHSA-x24x-6cph-g679)
+# CVE-2026-111186 (HIGH): orjson heap buffer overflow when serializing mixed
+#   arrays (GHSA-gxwc-9pfr-x84p)
+# CVE-2026-111182 (HIGH): orjson JSON key substitution through hash
+#   collisions (GHSA-8w9h-qcf8-jg86)
+# No fixed version available as of 2026-12-22: orjson 3.13.0 is the latest
+# release and the advisories cover every version back to 2.0.10 (3.12.0+ for
+# CVE-2026-111186), so neither an upgrade nor a downgrade avoids them.
+# orjson is a required dependency of langgraph-checkpoint-postgres, which Aegra
+# needs; nothing in this repo imports it. It is only used by LangGraph's
+# Postgres store, to serialize search filter values and load stored items,
+# which the agent writes for the authenticated user.
+# Revisit when orjson releases a patched version, then remove these entries.
+CVE-2026-120506
+CVE-2026-111186
+CVE-2026-111182
