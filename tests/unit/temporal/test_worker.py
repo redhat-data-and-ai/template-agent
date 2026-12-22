@@ -38,7 +38,7 @@ class TestStartWorker:
         monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         mock_task = MagicMock()
         mock_task.done.return_value = False
-        worker_mod._worker_task = mock_task
+        monkeypatch.setattr(worker_mod, "_worker_task", mock_task)
         with patch.object(worker_mod, "asyncio") as mock_asyncio:
             worker_mod.start_worker()
             mock_asyncio.create_task.assert_not_called()
@@ -48,7 +48,7 @@ class TestStartWorker:
         monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
         old_task = MagicMock()
         old_task.done.return_value = True
-        worker_mod._worker_task = old_task
+        monkeypatch.setattr(worker_mod, "_worker_task", old_task)
         new_task = MagicMock()
         new_task.done.return_value = False
         with patch.object(worker_mod, "asyncio") as mock_asyncio:
@@ -58,12 +58,12 @@ class TestStartWorker:
 
 
 class TestStopWorker:
-    async def test_cancels_running_task(self):
+    async def test_cancels_running_task(self, monkeypatch):
         async def fake_work():
             await asyncio.sleep(3600)
 
         task = asyncio.get_event_loop().create_task(fake_work())
-        worker_mod._worker_task = task
+        monkeypatch.setattr(worker_mod, "_worker_task", task)
 
         await worker_mod.stop_worker()
         assert worker_mod._worker_task is None
@@ -73,10 +73,10 @@ class TestStopWorker:
         await worker_mod.stop_worker()
         assert worker_mod._worker_task is None
 
-    async def test_noop_when_task_done(self):
+    async def test_noop_when_task_done(self, monkeypatch):
         mock_task = MagicMock()
         mock_task.done.return_value = True
-        worker_mod._worker_task = mock_task
+        monkeypatch.setattr(worker_mod, "_worker_task", mock_task)
 
         await worker_mod.stop_worker()
         assert worker_mod._worker_task is None

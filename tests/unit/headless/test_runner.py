@@ -196,7 +196,8 @@ class TestRun:
         assert result.status == "success"
         assert result.output == "final answer"
         assert client.thread_metadata == {"m": 1}
-        assert beats and beats[0] == ("t1", "r1", 0)
+        assert beats
+        assert beats[0] == ("t1", "r1", 0)
         assert client.patched[-1] == {
             "headless_status": "success",
             "headless_run_id": "r1",
@@ -780,7 +781,8 @@ class TestRecoveryKeepalive:
         beats: list = []
         runner = _runner(client, beats=beats)
         await runner.start(_req(idempotency_key="k1"))
-        assert beats and all(b == ("", "", 0) for b in beats)
+        assert beats
+        assert all(b == ("", "", 0) for b in beats)
 
     async def test_follow_resumes_repeats_last_point(self):
         client = _chain_client({"r3": ["success"]}, {"r3": DONE_STATE})
@@ -810,4 +812,5 @@ class TestRecordNewerRun:
 
         client.latest_run = broken
         await _runner(client).run(_req())
-        assert client.patched and client.patched[-1]["headless_run_id"] == "r1"
+        assert client.patched
+        assert client.patched[-1]["headless_run_id"] == "r1"

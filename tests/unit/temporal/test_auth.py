@@ -8,7 +8,7 @@ import pytest
 from deep_agent.temporal.auth import TemporalAuthProvider
 
 
-@pytest.fixture()
+@pytest.fixture
 def _auth_env(monkeypatch):
     monkeypatch.setenv("AGENT_AUTH_ENABLED", "true")
     monkeypatch.setenv("SSO_TOKEN_URL", "https://sso.example/token")
@@ -22,7 +22,7 @@ def _auth_env(monkeypatch):
     monkeypatch.delenv("TEMPORAL_AUTH_GRANT_TYPE", raising=False)
 
 
-@pytest.fixture()
+@pytest.fixture
 def _no_auth_env(monkeypatch):
     for key in [
         "SSO_TOKEN_URL",

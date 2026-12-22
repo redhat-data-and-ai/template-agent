@@ -411,10 +411,10 @@ def _cleanup_test_artifacts() -> Iterator[None]:
         pass
 
 
-@pytest.fixture()
+@pytest.fixture
 def live_services(
     postgres_uri: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[None]:
+) -> None:
     """Point the agent's Postgres settings at the test database.
 
     Requesting this fixture also means "this test needs real backends", which
@@ -444,15 +444,13 @@ def live_services(
     # this only keeps the env var consistent for anything reading it directly.
     monkeypatch.setenv("REDIS_URL", redis_url)
 
-    yield
-
 
 # --------------------------------------------------------------------------
 # Tokens
 # --------------------------------------------------------------------------
 
 
-@pytest.fixture()
+@pytest.fixture
 def signed_jwt() -> Any:
     """Factory for a signed JWT with a real ``exp``.
 
@@ -484,7 +482,7 @@ def signed_jwt() -> Any:
 # --------------------------------------------------------------------------
 
 
-@pytest.fixture()
+@pytest.fixture
 def fake_mcp() -> Iterator[FakeMcpServer]:
     """An MCP-protocol server on an ephemeral port."""
     server = FakeMcpServer()
@@ -495,7 +493,7 @@ def fake_mcp() -> Iterator[FakeMcpServer]:
         server.stop()
 
 
-@pytest.fixture()
+@pytest.fixture
 def fake_auth() -> Iterator[FakeAuthServer]:
     """An OAuth 2.0 + RFC 7591 authorization server on an ephemeral port."""
     server = FakeAuthServer()
@@ -511,7 +509,7 @@ def fake_auth() -> Iterator[FakeAuthServer]:
 # --------------------------------------------------------------------------
 
 
-@pytest.fixture()
+@pytest.fixture
 def mcp_config(tmp_path: Path) -> Any:
     """Factory that repoints the agent at a temporary ``mcp.json``.
 
@@ -565,7 +563,7 @@ def _json_block(cfg: dict[str, Any]) -> str:
     return json.dumps(cfg, indent=8).replace("\n}", "\n        }")
 
 
-@pytest.fixture()
+@pytest.fixture
 def unique_agent_name() -> str:
     """A fresh agent name per test, so Postgres rows never collide."""
     return f"test-agent-{uuid.uuid4().hex[:8]}"

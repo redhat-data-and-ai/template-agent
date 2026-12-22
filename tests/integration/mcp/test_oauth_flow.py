@@ -35,7 +35,7 @@ USER_ID = "oauth-user-1"
 CLIENT_ID = "preregistered-client"
 
 
-@pytest.fixture()
+@pytest.fixture
 def oauth_config(
     fake_mcp: FakeMcpServer,
     fake_auth: FakeAuthServer,
@@ -70,7 +70,7 @@ def oauth_config(
     return _apply
 
 
-@pytest.fixture()
+@pytest.fixture
 def route_client() -> TestClient:
     from deep_agent.aegra.mcp_routes import router
 
@@ -79,7 +79,7 @@ def route_client() -> TestClient:
     return TestClient(app)
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     from deep_agent.src.settings import settings
 
@@ -229,7 +229,8 @@ class TestOauth02TokenRefresh:
         assert len(refreshes) == 1, "no refresh grant was sent"
         assert refreshes[0]["refresh_token"] == original.refresh_token
         assert refreshes[0]["client_id"] == CLIENT_ID
-        assert token and token != original.access_token, "token was not rotated"
+        assert token, "token was not rotated"
+        assert token != original.access_token, "token was not rotated"
         assert fake_auth.is_live(token)
 
     async def test_the_suite_is_not_silently_on_the_no_redis_lock_path(
@@ -337,7 +338,8 @@ class TestOauth03ScopedAccess:
         assert fake_mcp.seen_authorizations == {f"Bearer {stored.access_token}"}
         names = [t.name for t in tools]
         assert names == ["mcp__oauth_mcp_auth"], names
-        assert "echo" not in names and "add" not in names
+        assert "echo" not in names
+        assert "add" not in names
 
     async def test_a_token_response_without_scope_is_accepted(
         self,
@@ -564,7 +566,8 @@ class TestOauth04CancellationAndDisconnect:
 
         tools = await get_mcp_tools(server_names=[MCP_NAME], user_id=USER_ID)
         names = [t.name for t in tools]
-        assert names and all(n.startswith("mcp__") for n in names), names
+        assert names, names
+        assert all(n.startswith("mcp__") for n in names), names
 
     async def test_a_token_the_server_no_longer_accepts_degrades_cleanly(
         self,

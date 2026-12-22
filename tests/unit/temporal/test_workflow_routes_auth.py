@@ -20,7 +20,7 @@ ALICE = Owner(sub="alice-sub", email="alice@example.com", preferred_username="al
 BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 
 
-@pytest.fixture()
+@pytest.fixture
 def authorizer():
     from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
 
@@ -31,7 +31,7 @@ def authorizer():
     return ScheduleAuthorizer(broker, resolver)
 
 
-@pytest.fixture()
+@pytest.fixture
 def client(authorizer):
     app = FastAPI()
     app.include_router(workflow_routes.router)

@@ -39,7 +39,7 @@ DCR_MCP = "dcr-refresh-mcp"
 USER_ID = "refresh-user-1"
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     from deep_agent.src.settings import settings
 
@@ -48,7 +48,7 @@ def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     return unique_agent_name
 
 
-@pytest.fixture()
+@pytest.fixture
 def route_client() -> TestClient:
     from deep_agent.aegra.mcp_routes import router
 
@@ -273,7 +273,8 @@ class TestSsoRefreshViaProductionCallers:
         assert any(
             r["grant_type"] == "refresh_token" for r in fake_auth.token_requests
         ), "the resolver did not reach the refresh; _resolve_sso was not entered"
-        assert resolved and resolved != stale
+        assert resolved
+        assert resolved != stale
         assert fake_auth.is_live(resolved)
 
     async def test_the_resolver_returns_empty_when_no_token_is_in_context(
@@ -427,7 +428,8 @@ class TestDcrTokenRefresh:
             f"DCR-registered {stored_client.client_id!r}, got "
             f"{refreshes[0].get('client_id')!r}"
         )
-        assert token and fake_auth.is_live(token)
+        assert token
+        assert fake_auth.is_live(token)
 
     async def test_the_refreshed_token_is_written_back_to_the_store(
         self,

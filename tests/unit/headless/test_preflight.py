@@ -20,7 +20,8 @@ class TestUnattendedBlockers:
     def test_names_interactive_servers(self):
         with patch(_SERVERS, return_value=[("jira", {}), ("gdrive", {})]):
             msg = unattended_blockers()
-        assert msg and "jira, gdrive" in msg
+        assert msg
+        assert "jira, gdrive" in msg
 
 
 class TestEnforcement:

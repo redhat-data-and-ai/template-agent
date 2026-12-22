@@ -35,7 +35,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.datastructures import MutableHeaders
 
 from deep_agent.aegra.auth_helpers import authenticated_user_id, check_ldap_role
@@ -45,6 +45,7 @@ from deep_agent.headless.client import (
     LoopbackError,
     NoAuthToken,
     TokenSource,
+    check_path_segment,
 )
 from deep_agent.headless.interrupts import extract_interrupts
 from deep_agent.headless.policy import (
@@ -110,6 +111,13 @@ class InvokeBody(BaseModel):
     # Opt in to ``event: headless`` frames in the sync stream. Off by default
     # so the stream carries only the run's own frames.
     headless_events: bool = False
+
+    @field_validator("thread_id")
+    @classmethod
+    def _thread_id_is_one_segment(cls, value: str | None) -> str | None:
+        """Reject IDs that would escape their URL path segment (422)."""
+        # Empty means "no thread" to the route, so only check real IDs.
+        return check_path_segment(value) if value else value
 
 
 def _stream_mode(body: InvokeBody) -> str | list[str] | None:
