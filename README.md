@@ -368,6 +368,18 @@ Compliance smoke tests:
 .venv/bin/python -m pytest tests/unit/aegra/test_mcp_apps_smoke.py -q
 ```
 
+### Data lineage in chat
+
+Connect the approved [Atlan MCP server](https://docs.atlan.com/product/capabilities/atlan-ai/how-tos/remote-mcp-overview) with per-user OAuth or DCR. Declare its registry key in the orchestrator's `mcps`. If you limit tools, allow the exact discovered traversal tool on the agent that runs it, including any configured prefix. A configured in-process subagent can inherit the server list or use a narrower list. Enable `features.mcp_apps_enabled` in the paired Template UI.
+
+- A successful `traverse_lineage_tool` or `traverse_lineage` call with a declared `ui://` resource preserves the MCP App result, including its `_meta`. Without a resource, `artifact.lineage` preserves Atlan's `base_entity_guid`, `guid_entity_map` and `relations`, or a structured graph with roots, nodes and edges. Plain text remains text.
+- Configured default and compiled subagents return their approved traversal views in `artifact.mcp_apps` on the parent task. The built-in `general-purpose` helper also supports this when enabled and authorized through the parent. Each view retains the child tool call ID, original server tool name, arguments and result. The child transcript stays in the child graph. Remote background agents use a separate protocol.
+- DeepAgents validates middleware exclusions differently for a custom helper. If the active model profile excludes middleware beyond `PatchToolCallsMiddleware` or `SummarizationMiddleware`, the template leaves the built-in helper unchanged. Use direct traversal or a configured subagent for a lineage view in that case.
+- The host includes an opaque `lineageScope` when additional traversals are permitted. Send it alongside `name` and `arguments` in the existing `POST /mcp/{name}/tools/call` body. Keep this field out of logs, widget input and MCP arguments. The agent checks current permissions for the originating agent and server, the authenticated user, deployment, and live app visibility.
+- Every pod must share the existing `MCP_TOKEN_ENCRYPTION_KEY` for these follow-ups. If the key is absent, approval is required, or authorization has changed, use a new chat turn for further traversal. The same applies with OPA or active Guardian checks, which require the chat execution path. The proxy returns HTTP 403 for a missing or invalid scope. Existing results remain viewable. Earlier chats without a scope need a fresh traversal to enable follow-ups.
+
+Run `.venv/bin/python -m pytest tests/unit/aegra/test_lineage.py -q` for scripted model, MCP adapter, checkpoint and proxy tests without live credentials.
+
 ### MCP URL by run mode
 
 | Mode | `url` in `mcp.json` |

@@ -343,9 +343,12 @@ def _subagent_middleware(
     agent_cfg: dict[str, Any] | None = None,
 ) -> list[Any] | None:
     """Build the subagent's auth, policy, and model middleware."""
+    from deep_agent.aegra.lineage import LineageMiddleware, has_lineage_tools
     from deep_agent.aegra.mcp_tool_auth import build_mcp_auth_resume_middleware
 
     middleware: list[Any] = []
+    if has_lineage_tools(resolved_tools):
+        middleware.append(LineageMiddleware(subagent=name))
     agent_cfg = agent_cfg or {}
     auth_resume = build_mcp_auth_resume_middleware(
         agent_cfg.get("mcps", []), agent_cfg.get("tools")

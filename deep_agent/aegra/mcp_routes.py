@@ -331,6 +331,11 @@ async def mcp_tools_call(mcp_name: str, request: Request) -> JSONResponse:
             arguments,
             user_id=user_id,
             sso_token=_sso_bearer_from_request(request),
+            **(
+                {"lineage_scope": body["lineageScope"]}
+                if "lineageScope" in body
+                else {}
+            ),
         )
     except HTTPException as exc:
         as_json = _http_exception_response(exc)

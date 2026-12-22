@@ -23,6 +23,7 @@ from mcp.client.session import ClientSession
 # SEP-1865 / ext-apps extension identifier and MVP MIME type.
 MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui"
 MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app"
+LINEAGE_TOOLS = frozenset({"traverse_lineage_tool", "traverse_lineage"})
 
 _DEFAULT_VISIBILITY: tuple[str, ...] = ("model", "app")
 
@@ -192,6 +193,16 @@ class McpAppCallToolResultInterceptor:
         return result
 
 
+def _lineage_error(payload: Any) -> bool:
+    """A traversal can report failure inside structuredContent despite MCP success."""
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        isinstance(item, dict) and (item.get("isError") or item.get("error"))
+        for item in (payload, payload.get("lineage"))
+    )
+
+
 def attach_mcp_app_to_tool_result(
     result: Any,
     descriptor: dict[str, Any],
@@ -232,6 +243,8 @@ def attach_mcp_app_to_tool_result(
         if structured is not None:
             app_result["structuredContent"] = structured
 
+    if descriptor.get("toolName") in LINEAGE_TOOLS and _lineage_error(structured):
+        app_result["isError"] = True
     art["mcp_app"] = {**descriptor, "result": app_result}
     return content, art
 
@@ -253,10 +266,47 @@ def extract_mcp_app_from_message(msg: Any) -> dict[str, Any] | None:
     return None
 
 
-def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
+def _is_lineage_graph(graph: Any) -> bool:
+    """Recognize explicit graphs and Atlan's GUID-indexed traversal results."""
+    if not isinstance(graph, dict):
+        return False
+    if all(isinstance(graph.get(key), list) for key in ("nodes", "edges", "roots")):
+        return True
+
+    entities = graph.get("guid_entity_map")
+    relations = graph.get("relations")
+    if not isinstance(entities, dict) or not isinstance(relations, list):
+        return False
+
+    def has_entity(guid: Any) -> bool:
+        return (
+            isinstance(guid, str)
+            and bool(guid)
+            and isinstance(entities.get(guid), dict)
+        )
+
+    base = graph.get("base_entity_guid")
+    roots = base if isinstance(base, list) else [base]
+    if not roots or not all(has_entity(guid) for guid in roots):
+        return False
+    return all(
+        isinstance(edge, dict)
+        and has_entity(edge.get("from_entity_id"))
+        and has_entity(edge.get("to_entity_id"))
+        for edge in relations
+    )
+
+
+def wrap_tool_to_attach_mcp_app(tool: Any, *, tool_prefix: str = "") -> Any:
     """Wrap a tool coroutine so UI-bound results carry ``artifact.mcp_app``."""
     descriptor = build_mcp_app_descriptor(tool)
-    if not descriptor:
+    # LangChain prefixes model-visible tool names. tools/list and tools/call
+    # on the configured MCP server always use the original, unprefixed name.
+    name = getattr(tool, "name", "")
+    raw_name = name.removeprefix(f"{tool_prefix}_") if tool_prefix else name
+    if descriptor:
+        descriptor["toolName"] = raw_name
+    elif raw_name not in LINEAGE_TOOLS:
         return tool
 
     coroutine = getattr(tool, "coroutine", None)
@@ -265,6 +315,41 @@ def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
 
     async def wrapped_coroutine(**kwargs: Any) -> Any:
         from langchain_core.tools import ToolException
+
+        if descriptor is None:
+            # A lineage server can return structured data without a ui://
+            # resource. Keep the normal adapter's error handling, and never
+            # interpret model text, or arbitrary MCP content, as graph data.
+            take_captured_call_tool_result()
+            try:
+                result = await coroutine(**kwargs)
+            finally:
+                captured = take_captured_call_tool_result()
+            if not captured or captured.get("isError"):
+                return result
+            payload = captured.get("structuredContent")
+            if not isinstance(payload, dict) or _lineage_error(payload):
+                return result
+            graph = payload.get("lineage", payload)
+            if not _is_lineage_graph(graph):
+                return result
+            content, artifact = result
+            # Do not forward server-private _meta or unrelated content blocks
+            # to the native renderer. The ordinary model response is unchanged.
+            return content, {
+                **(artifact or {}),
+                "lineage": {
+                    "server": tool.metadata["mcp_server"],
+                    "toolName": raw_name,
+                    "visibility": get_tool_visibility(tool),
+                    "arguments": kwargs,
+                    "result": {
+                        "content": [],
+                        "structuredContent": graph,
+                        "isError": False,
+                    },
+                },
+            }
 
         try:
             result = await coroutine(**kwargs)
@@ -316,7 +401,9 @@ def wrap_tool_to_attach_mcp_app(tool: Any) -> Any:
         return tool
 
 
-def prepare_tools_for_model(tools: list[Any], mcp_server: str) -> list[Any]:
+def prepare_tools_for_model(
+    tools: list[Any], mcp_server: str, *, tool_prefix: str = ""
+) -> list[Any]:
     """Annotate tools with ``mcp_server`` and drop app-only tools for the LLM.
 
     UI-bound tools are wrapped so their results embed an ``mcp_app`` descriptor
@@ -326,7 +413,7 @@ def prepare_tools_for_model(tools: list[Any], mcp_server: str) -> list[Any]:
     for tool in tools:
         annotate_mcp_tool(tool, mcp_server)
         if is_model_visible(tool):
-            prepared.append(wrap_tool_to_attach_mcp_app(tool))
+            prepared.append(wrap_tool_to_attach_mcp_app(tool, tool_prefix=tool_prefix))
     return prepared
 
 

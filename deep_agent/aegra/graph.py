@@ -123,8 +123,22 @@ def _graph_fingerprint(
     resource_uris: list[str] | None = None,
     location: str | None = None,
     compaction_threshold: float = 0.85,
+    mcp_tools: list[Any] | None = None,
 ) -> str:
     """Stable fingerprint for graph cache keying."""
+    from deep_agent.aegra.mcp_apps import get_tool_ui_meta, get_tool_visibility
+
+    # Discovery also determines which subagent tools and middleware are
+    # compiled, even when the orchestrator itself has an empty tools list.
+    discovery = sorted(
+        (
+            str((getattr(tool, "metadata", None) or {}).get("mcp_server", "")),
+            str(tool.name),
+            str(get_tool_ui_meta(tool).get("resourceUri", "")),
+            sorted(get_tool_visibility(tool)),
+        )
+        for tool in mcp_tools or []
+    )
     hitl_flag = (
         f"hitl={int(hitl_enabled)}"
         f",mode={hitl_mode}"
@@ -137,6 +151,7 @@ def _graph_fingerprint(
         f"{model_name}\0{system_prompt}\0{','.join(sorted(tool_names))}"
         f"\0{hitl_flag}\0{model_flag}\0{mcp_flag}\0{resources_flag}"
         f"\0compaction_threshold={compaction_threshold}"
+        f"\0discovery={discovery!r}"
     )
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -268,6 +283,11 @@ async def agent(runtime: ServerRuntime) -> Any:
 
     from deepagents import create_deep_agent
 
+    from deep_agent.aegra.lineage import (
+        LineageMiddleware,
+        has_lineage_tools,
+        with_general_purpose_lineage,
+    )
     from deep_agent.aegra.mcp import (
         get_mcp_tools,
         refresh_access_token,
@@ -474,6 +494,7 @@ async def agent(runtime: ServerRuntime) -> Any:
         resource_uris=orchestrator_cfg.get("resources") or None,
         location=orch_location,
         compaction_threshold=resolved_mw.compaction_threshold,
+        mcp_tools=mcp_tools,
     )
     now = time.time()
     graph_ttl = float(agent_config.get_cache_config().graph.ttl)
@@ -499,6 +520,8 @@ async def agent(runtime: ServerRuntime) -> Any:
     )
     if auth_resume:
         middleware.insert(0, auth_resume)
+    if has_lineage_tools(mcp_tools):
+        middleware.insert(0, LineageMiddleware())
     memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
 
     if skill_paths and resolved_mw.skills_enabled:
@@ -528,6 +551,9 @@ async def agent(runtime: ServerRuntime) -> Any:
     from deep_agent.src.agent.clarify import attach_clarify
 
     tools = attach_clarify(tools)
+    subagents = with_general_purpose_lineage(
+        subagents, model=model, tools=tools, middleware=middleware, skills=skills_param
+    )
 
     create_kwargs: dict[str, Any] = {
         "name": agent_name,

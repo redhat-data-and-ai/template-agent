@@ -19,12 +19,14 @@ from cachetools import TTLCache
 from fastapi import HTTPException
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
+from deep_agent.aegra.lineage import allows_lineage_call
 from deep_agent.aegra.mcp import (
     _build_server_config,
     _get_server_configs,
     _resolve_connection_token,
 )
 from deep_agent.aegra.mcp_apps import (
+    LINEAGE_TOOLS,
     ensure_mcp_apps_capability_advertised,
     get_tool_visibility,
     is_app_callable,
@@ -350,6 +352,7 @@ async def call_app_tool(
     *,
     user_id: str,
     sso_token: str | None,
+    lineage_scope: str | None = None,
 ) -> dict[str, Any]:
     r"""Proxy ``tools/call`` for an app-visible tool on *mcp_name*.
 
@@ -358,6 +361,11 @@ async def call_app_tool(
     """
     if not tool_name or not isinstance(tool_name, str):
         raise HTTPException(status_code=400, detail="tool name is required")
+
+    if (
+        tool_name in LINEAGE_TOOLS or lineage_scope is not None
+    ) and not allows_lineage_call(lineage_scope, user_id, mcp_name, tool_name):
+        raise HTTPException(403, {"error": "lineage_action_requires_chat"})
 
     # Defer HTTPException until after mcp_session exits. Raising inside the
     # streamable-HTTP TaskGroup wraps FastAPI errors as ExceptionGroup → 500.

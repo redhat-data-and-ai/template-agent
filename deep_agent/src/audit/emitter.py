@@ -36,6 +36,7 @@ SENSITIVE_KEYS = frozenset(
         "access_token",
         "refreshtoken",
         "refresh_token",
+        "lineagescope",
     }
 )
 
