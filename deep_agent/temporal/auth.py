@@ -52,6 +52,12 @@ class TemporalAuthProvider:
         self._temporal_auth_enabled = os.environ.get(
             "TEMPORAL_AUTH_ENABLED", "false"
         ).lower() in ("true", "1")
+        temporal_issuer = os.environ.get("TEMPORAL_AUTH_ISSUER_URL", "") or sso_issuer
+        self._temporal_token_url = (
+            f"{temporal_issuer}/protocol/openid-connect/token"
+            if temporal_issuer
+            else ""
+        )
         self._temporal_grant_type = os.environ.get(
             "TEMPORAL_AUTH_GRANT_TYPE", "client_credentials"
         )
@@ -172,7 +178,7 @@ class TemporalAuthProvider:
         is_refresh = bool(self._temporal_token)
         logger.info(
             "temporal_token_acquiring",
-            token_url=self._token_url,
+            token_url=self._temporal_token_url,
             grant_type=grant_type,
         )
         ssl_verify = temporal_config.ssl_verify
@@ -189,7 +195,7 @@ class TemporalAuthProvider:
 
         try:
             async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
-                resp = await client.post(self._token_url, data=data)
+                resp = await client.post(self._temporal_token_url, data=data)
                 resp.raise_for_status()
                 token_data = resp.json()
         except Exception as exc:
@@ -213,7 +219,7 @@ class TemporalAuthProvider:
             purpose="temporal_server",
             grant_type=grant_type,
             client_id=self._temporal_client_id,
-            issuer_url=self._token_url,
+            issuer_url=self._temporal_token_url,
             expires_in=token_data.get("expires_in", 300),
             outcome="success",
         )
@@ -245,7 +251,9 @@ class TemporalAuthProvider:
             purpose=purpose,
             grant_type=grant_type,
             client_id=client_id,
-            issuer_url=self._token_url,
+            issuer_url=self._temporal_token_url
+            if purpose == "temporal_server"
+            else self._token_url,
             status_code=status_code,
             error_type=type(exc).__name__,
             outcome="failure",
