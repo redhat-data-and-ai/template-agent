@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from deep_agent.aegra import invoke_routes
-from deep_agent.aegra.invoke_routes import _without_end_frames
+from deep_agent.aegra.invoke_routes import _DriveState, _without_end_frames
 from deep_agent.headless.client import LoopbackError
 from deep_agent.headless.runner import RunEvent, RunResult
 
@@ -49,6 +49,10 @@ class FakeClient:
         self.cancelled: list[str] = []
         self.patched: list[dict] = []
         self.latest: dict | None = None  # newest run on the thread
+        self.state: dict = {}  # thread state returned by get_state
+
+    async def get_state(self, thread_id):
+        return self.state
 
     async def latest_run(self, thread_id):
         return self.latest
@@ -332,12 +336,28 @@ class TestAsync:
 
 
 class TestSync:
-    def test_streams_runs_and_headless_frames(self, env):
+    def test_default_stream_has_only_run_frames(self, env):
+        # Like a plain run's stream: run events, then one end frame.
         r = env.client.post("/invoke", json={"message": "hi", "auto_approve": True})
+        assert r.status_code == 200
+        text = r.text
+        assert "event: headless" not in text
+        assert text.count("event: values") == 2
+        assert text.count("event: end") == 1
+        assert text.rstrip().endswith("event: end\ndata: null")
+
+    def test_streams_runs_and_headless_frames(self, env):
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "auto_approve": True, "headless_events": True},
+        )
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("text/event-stream")
         text = r.text
-        assert "event: end" not in text
+        # One end frame, the last run's, after the result.
+        assert text.count("event: end") == 1
+        assert text.rstrip().endswith("event: end\ndata: null")
+        assert text.index("event: end") > text.rindex("event: headless")
         assert text.count("event: values") == 2
         frames = [f for f in text.split("\n\n") if f.startswith("event: headless")]
         payloads = [json.loads(f.split("data: ", 1)[1]) for f in frames]
@@ -350,6 +370,150 @@ class TestSync:
         assert payloads[1]["type"] == "finished"
         assert payloads[1]["output"] == "ok"
         assert [p["type"] for p in payloads] == ["approved", "finished"]
+
+
+class TestInvokeRequestOptions:
+    """Request options: run settings, ``command`` resumes and async URLs."""
+
+    def test_defaults_to_updates_stream(self, env):
+        env.client.post("/invoke", json={"message": "hi", "async": True})
+        body = env.runner.req.run_body
+        assert body["stream_mode"] == "updates"
+        assert body["assistant_id"] == "agent"
+
+    def test_caller_run_options_are_honoured(self, env):
+        env.client.post(
+            "/invoke",
+            json={
+                "message": "hi",
+                "async": True,
+                "stream_mode": "values",
+                "assistant_id": "other",
+                "config": {"tags": ["t"], "configurable": {"user_id": "spoofed"}},
+            },
+        )
+        body = env.runner.req.run_body
+        assert body["stream_mode"] == "values"
+        assert body["assistant_id"] == "other"
+        assert body["config"]["tags"] == ["t"]
+        assert body["config"]["configurable"]["user_id"] == "alice"
+
+    def test_async_poll_url_is_the_run(self, env):
+        r = env.client.post("/invoke", json={"message": "hi", "async": True})
+        body = r.json()
+        assert body["poll_url"] == "/threads/t1/runs/r1"
+        assert "run_url" not in body
+        assert body["status_url"] == "/threads/t1"
+        assert body["result_url"] == "/threads/t1/state"
+
+    def test_empty_body_names_all_fields(self, env):
+        r = env.client.post("/invoke", json={})
+        assert r.status_code == 400
+        assert r.json()["message"] == (
+            "Send a message or input to start a run, or a thread_id and "
+            "command to resume a paused one."
+        )
+
+    def test_command_needs_thread_id(self, env):
+        r = env.client.post("/invoke", json={"command": {"resume": "ok"}})
+        assert r.status_code == 400
+        assert "thread_id is required" in r.json()["message"]
+        assert env.runner.req is None
+
+    @pytest.mark.parametrize(
+        "extra", [{"message": "hi"}, {"message": ""}, {"input": {}}]
+    )
+    def test_command_and_message_together_rejected(self, env, extra):
+        r = env.client.post(
+            "/invoke",
+            json={"thread_id": "t1", "command": {"resume": "ok"}, **extra},
+        )
+        assert r.status_code == 400
+        assert r.json()["message"].startswith("Send either a command")
+        assert env.runner.req is None
+
+    def test_empty_stream_mode_list_is_kept(self, env):
+        env.client.post("/invoke", json={"message": "hi", "stream_mode": []})
+        assert env.runner.req.run_body["stream_mode"] == []
+
+    @pytest.mark.parametrize("configurable", [[1], "x", 3])
+    def test_non_mapping_configurable_rejected(self, env, configurable):
+        r = env.client.post(
+            "/invoke",
+            json={"message": "hi", "config": {"configurable": configurable}},
+        )
+        assert r.status_code == 422
+        assert "config.configurable" in r.json()["message"]
+        assert env.runner.req is None
+
+    @staticmethod
+    def _pending(*ids):
+        return {"interrupts": [{"id": i, "value": {}} for i in ids]}
+
+    def _resume(self, env, resume, pending):
+        with patch(f"{M}.LoopbackClient") as client_cls:
+            client = FakeClient()
+            client.state = pending
+            client_cls.return_value = client
+            r = env.client.post(
+                "/invoke",
+                json={
+                    "thread_id": "t1",
+                    "command": {"resume": resume},
+                    "async": True,
+                    "auto_approve": True,
+                },
+            )
+        assert r.status_code == 200
+        return env.runner.req
+
+    def test_resume_starts_run_with_command(self, env):
+        req = self._resume(env, {"i1": {"type": "approve"}}, self._pending("i1"))
+        assert req.thread_id == "t1"
+        assert req.run_body["command"] == {"resume": {"i1": {"type": "approve"}}}
+        assert "input" not in req.run_body
+        assert req.auto_approve is True
+        # A resume keeps Aegra's stream default.
+        assert "stream_mode" not in req.run_body
+
+    def test_unkeyed_resume_is_keyed_by_single_pending_interrupt(self, env):
+        decision = {"decisions": [{"type": "approve"}]}
+        req = self._resume(env, decision, self._pending("i1"))
+        assert req.run_body["command"] == {"resume": {"i1": decision}}
+
+    def test_unkeyed_resume_left_alone_when_several_pending(self, env):
+        decision = {"decisions": [{"type": "approve"}]}
+        req = self._resume(env, decision, self._pending("i1", "i2"))
+        assert req.run_body["command"] == {"resume": decision}
+
+    def test_stale_interrupt_id_is_not_retargeted(self, env):
+        # Keyed by an interrupt that is no longer pending: left as sent so the
+        # resume guard answers 409, not re-wrapped under the pending one.
+        stale = "a" * 32
+        resume = {stale: {"type": "approve"}}
+        req = self._resume(env, resume, self._pending("b" * 32))
+        assert req.run_body["command"] == {"resume": resume}
+
+    def test_command_without_resume_is_passed_through(self, env):
+        # e.g. a goto/update-only command: nothing to key, sent as is.
+        with patch(f"{M}.LoopbackClient") as client_cls:
+            client = FakeClient()
+            client.state = self._pending("i1")
+            client_cls.return_value = client
+            r = env.client.post(
+                "/invoke",
+                json={
+                    "thread_id": "t1",
+                    "command": {"goto": "agent"},
+                    "async": True,
+                },
+            )
+        assert r.status_code == 200
+        assert env.runner.req.run_body["command"] == {"goto": "agent"}
+
+    def test_resume_without_pending_interrupt_is_passed_through(self, env):
+        req = self._resume(env, "ok", {})
+        assert req.run_body["command"] == {"resume": "ok"}
 
 
 _ROUTE_PROBE = """
@@ -650,6 +814,8 @@ class TestInvokeCoverage:
         assert b"event: values" in out
         assert b"never" not in out
         assert b'"status": "timeout"' in out
+        # The run's own end never came: a stand-in closes the stream.
+        assert out.rstrip().endswith(b'event: end\ndata: {"status": "timeout"}')
 
     async def test_deadline_while_consumer_is_slow_does_not_cancel_it(self):
         """A slow consumer (Starlette sending to a slow client) is never
@@ -760,7 +926,12 @@ class TestInvokeCoverage:
             [
                 c
                 async for c in _stream(
-                    Runner(), PartialStreamClient(), MagicMock(timeout_s=60), "t1", "r1"
+                    Runner(),
+                    PartialStreamClient(),
+                    MagicMock(timeout_s=60),
+                    "t1",
+                    "r1",
+                    state=_DriveState("r1", headless_events=True),
                 )
             ]
         )
@@ -837,7 +1008,14 @@ class TestSyncAbandon:
                 yield RunEvent("run_started", "r2")  # pragma: no cover
 
         client = FakeClient()
-        gen = _stream(Runner(), client, MagicMock(timeout_s=60), "t1", "r1")
+        gen = _stream(
+            Runner(),
+            client,
+            MagicMock(timeout_s=60),
+            "t1",
+            "r1",
+            state=_DriveState("r1", headless_events=True),
+        )
         first = await gen.__anext__()
         assert b'"type": "approved"' in first
         await gen.aclose()  # caller hung up between approval and run_started
@@ -937,6 +1115,7 @@ class TestSyncAbandon:
                     MagicMock(timeout_s=60),
                     "t1",
                     "r1",
+                    state=_DriveState("r1", headless_events=True),
                 )
             ]
         )
