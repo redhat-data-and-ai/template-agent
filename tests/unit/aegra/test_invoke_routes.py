@@ -72,7 +72,7 @@ class FakeClient:
         yield b"event: end\ndata: null\n\n"
 
 
-@pytest.fixture()
+@pytest.fixture
 def env():
     from aegra_api.main import agent_protocol_exception_handler
     from fastapi import HTTPException
@@ -782,7 +782,8 @@ class TestInvokeCoverage:
         req = MagicMock(timeout_s=0)
         out = b"".join([c async for c in _stream(Runner(), client, req, "t1", "r1")])
         assert b"event: values" not in out  # deadline already passed: not streamed
-        assert b"event: error" in out and b"agent down" in out
+        assert b"event: error" in out
+        assert b"agent down" in out
         await asyncio.gather(*list(invoke_routes._background_tasks))
         assert client.cancelled == ["r1"]
         assert client.patched == [
@@ -871,7 +872,8 @@ class TestInvokeCoverage:
         await asyncio.wait_for(reached.wait(), timeout=1)
         rest = b"".join([c async for c in gen])
         assert b'"status": "timeout"' in rest
-        assert client.cancelled == [] and client.closed
+        assert client.cancelled == []
+        assert client.closed
 
     async def test_abandon_skips_run_the_driver_finished(self):
         from deep_agent.aegra.invoke_routes import _abandon
@@ -881,7 +883,8 @@ class TestInvokeCoverage:
         driver.cancel()
         state.finished = True  # finished while the disconnect was handled
         await _abandon(driver, runner, client, "t1", state, reason)
-        assert client.cancelled == [] and client.patched == []
+        assert client.cancelled == []
+        assert client.patched == []
         assert client.closed
 
     async def test_until_deadline_closes_source(self):
@@ -899,7 +902,8 @@ class TestInvokeCoverage:
 
         loop = asyncio.get_running_loop()
         out = [c async for c in _until_deadline(chunks(), loop.time() + 0.1)]
-        assert out == [b"a"] and closed == [True]
+        assert out == [b"a"]
+        assert closed == [True]
 
     async def test_end_frame_filter_drops_trailing_partial_frame(self):
         async def chunks():

@@ -80,18 +80,18 @@ def _bundle(ttl: float = 300, refresh: str = "rt") -> TokenBundle:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def vault(tmp_path):
     LocalVault.initialize(tmp_path, VAULT_TOKEN)
     return LocalVault(tmp_path, VAULT_TOKEN, NAMESPACE)
 
 
-@pytest.fixture()
+@pytest.fixture
 def cipher():
     return CredentialCipher(Fernet.generate_key().decode())
 
 
-@pytest.fixture()
+@pytest.fixture
 def sso():
     client = MagicMock()
     client.login = AsyncMock(return_value=_bundle())
@@ -99,7 +99,7 @@ def sso():
     return client
 
 
-@pytest.fixture()
+@pytest.fixture
 def broker(vault, cipher, sso):
     return CredentialBroker(
         store=vault,
@@ -700,7 +700,8 @@ class TestDelegationStore:
         ((key, (value, _)),) = redis.data.items()
         assert key == "sched_delegation:" + hashlib.sha256(ticket.encode()).hexdigest()
         assert ticket not in key
-        assert "sa-at" not in value and value.startswith("enc:")
+        assert "sa-at" not in value
+        assert value.startswith("enc:")
 
     async def test_unknown_expired_and_tampered_tickets_rejected(self):
         redis = FakeRedis()
@@ -2151,7 +2152,8 @@ class TestOffEventLoop:
         await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
         await broker.get_token(ALICE, "team-bot")
         await broker.remove("team-bot", ALICE)
-        assert seen and loop_thread not in seen
+        assert seen
+        assert loop_thread not in seen
 
     async def test_rotation_during_login_is_not_cached(self, broker, cipher, sso):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)

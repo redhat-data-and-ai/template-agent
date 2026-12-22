@@ -232,7 +232,7 @@ class TestRejectionCarriesTheCallersTrace:
 
         req = Req()
         with (
-            patch.object(wr, "_check_temporal", lambda: None),
+            patch.object(wr, "_check_temporal", return_value=None),
             patch.object(wr, "emit_audit_event") as emit,
             pytest.raises(fastapi.HTTPException),
         ):

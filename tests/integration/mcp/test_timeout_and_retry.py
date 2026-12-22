@@ -28,7 +28,7 @@ pytestmark = pytest.mark.integration
 MCP_NAME = "slow-mcp"
 
 
-@pytest.fixture()
+@pytest.fixture
 def slow_config(fake_mcp: FakeMcpServer, mcp_config: Any) -> Any:
     def _apply(timeout: float = 1, url: str | None = None) -> None:
         mcp_config(

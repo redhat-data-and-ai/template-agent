@@ -16,6 +16,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -291,6 +292,15 @@ def loopback_base_url() -> str:
     return f"http://127.0.0.1:{settings.AGENT_PORT}"
 
 
+def _thread_path(thread_id: str, *rest: str) -> str:
+    """Build a ``/threads/<id>/...`` path with every segment percent-encoded.
+
+    IDs can come from request bodies; encoding (``safe=""`` also escapes
+    ``/``) stops values like ``../assistants`` from reaching another path.
+    """
+    return "/".join(["/threads", *(quote(seg, safe="") for seg in (thread_id, *rest))])
+
+
 class LoopbackClient:
     """Thin async client for the agent's LangGraph API on ``127.0.0.1``."""
 
@@ -349,7 +359,7 @@ class LoopbackClient:
 
     async def get_thread(self, thread_id: str) -> dict[str, Any]:
         """Return a thread (404 when it doesn't exist or isn't the caller's)."""
-        result: dict[str, Any] = await self._request("GET", f"/threads/{thread_id}")
+        result: dict[str, Any] = await self._request("GET", _thread_path(thread_id))
         return result
 
     async def patch_thread_metadata(
@@ -357,41 +367,43 @@ class LoopbackClient:
     ) -> None:
         """Merge ``metadata`` into a thread's metadata."""
         await self._request(
-            "PATCH", f"/threads/{thread_id}", json={"metadata": metadata}
+            "PATCH", _thread_path(thread_id), json={"metadata": metadata}
         )
 
     async def start_run(self, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Start a background run on a thread."""
         result: dict[str, Any] = await self._request(
-            "POST", f"/threads/{thread_id}/runs", json=body
+            "POST", _thread_path(thread_id, "runs"), json=body
         )
         return result
 
     async def get_run(self, thread_id: str, run_id: str) -> dict[str, Any]:
         """Return one run."""
         result: dict[str, Any] = await self._request(
-            "GET", f"/threads/{thread_id}/runs/{run_id}"
+            "GET", _thread_path(thread_id, "runs", run_id)
         )
         return result
 
     async def latest_run(self, thread_id: str) -> dict[str, Any] | None:
         """Return the newest run on a thread, or None."""
         runs = await self._request(
-            "GET", f"/threads/{thread_id}/runs", params={"limit": 1}
+            "GET", _thread_path(thread_id, "runs"), params={"limit": 1}
         )
         return runs[0] if isinstance(runs, list) and runs else None
 
     async def get_state(self, thread_id: str) -> dict[str, Any]:
         """Return the thread's current state (values, tasks, interrupts)."""
         result: dict[str, Any] = await self._request(
-            "GET", f"/threads/{thread_id}/state"
+            "GET", _thread_path(thread_id, "state")
         )
         return result
 
     async def cancel_run(self, thread_id: str, run_id: str) -> bool:
         """Cancel a run; best-effort. Return whether the agent accepted it."""
         try:
-            await self._request("POST", f"/threads/{thread_id}/runs/{run_id}/cancel")
+            await self._request(
+                "POST", _thread_path(thread_id, "runs", run_id, "cancel")
+            )
         except (LoopbackError, httpx.HTTPError):
             logger.warning("headless_cancel_failed", run_id=run_id)
             return False
@@ -402,7 +414,7 @@ class LoopbackClient:
         headers = {"Accept": "text/event-stream", **await self._tokens.headers()}
         async with self._http.stream(
             "GET",
-            f"{self._base}/threads/{thread_id}/runs/{run_id}/stream",
+            self._base + _thread_path(thread_id, "runs", run_id, "stream"),
             headers=headers,
             timeout=None,
         ) as resp:

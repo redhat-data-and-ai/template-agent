@@ -27,7 +27,7 @@ pytestmark = pytest.mark.integration
 MCP_NAME = "sso-mcp"
 
 
-@pytest.fixture()
+@pytest.fixture
 def sso_servers(fake_mcp: FakeMcpServer, mcp_config: Any) -> None:
     """Register the fake MCP server in mcp.json as an sso-mode server."""
     mcp_config(

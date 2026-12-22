@@ -45,7 +45,7 @@ _REQUIRED_ROW_KEYS = {
 }
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     from deep_agent.src.settings import settings
 
@@ -54,7 +54,7 @@ def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     return unique_agent_name
 
 
-@pytest.fixture()
+@pytest.fixture
 def route_client() -> TestClient:
     from deep_agent.aegra.mcp_routes import router
 
@@ -63,7 +63,7 @@ def route_client() -> TestClient:
     return TestClient(app)
 
 
-@pytest.fixture()
+@pytest.fixture
 def three_mode_config(
     fake_mcp: FakeMcpServer,
     fake_auth: FakeAuthServer,
@@ -228,7 +228,8 @@ class TestConnectionsContract:
 
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert isinstance(body, dict) and isinstance(body.get("connections"), list)
+        assert isinstance(body, dict)
+        assert isinstance(body.get("connections"), list)
         assert body["connections"], "the route returned no rows"
 
         for row in body["connections"]:

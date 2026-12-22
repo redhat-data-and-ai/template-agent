@@ -45,7 +45,7 @@ PLACEHOLDER = "mcp__resume_mcp_auth"
 USER_ID = "resume-user-1"
 
 
-@pytest.fixture()
+@pytest.fixture
 def resume_config(
     fake_mcp: FakeMcpServer,
     fake_auth: FakeAuthServer,
@@ -73,7 +73,7 @@ def resume_config(
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def route_client() -> TestClient:
     from deep_agent.aegra.mcp_routes import router
 
@@ -82,7 +82,7 @@ def route_client() -> TestClient:
     return TestClient(app)
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     from deep_agent.src.settings import settings
 

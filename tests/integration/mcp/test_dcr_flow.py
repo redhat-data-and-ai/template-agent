@@ -37,7 +37,7 @@ MCP_NAME = "dcr-mcp"
 USER_ID = "dcr-user-1"
 
 
-@pytest.fixture()
+@pytest.fixture
 def dcr_config(
     fake_mcp: FakeMcpServer, fake_auth: FakeAuthServer, mcp_config: Any
 ) -> Any:
@@ -61,7 +61,7 @@ def dcr_config(
     return _apply
 
 
-@pytest.fixture()
+@pytest.fixture
 def callback_client() -> TestClient:
     """A TestClient over the real mcp_router, for GET /mcp/oauth/callback."""
     from deep_agent.aegra.mcp_routes import router
@@ -71,7 +71,7 @@ def callback_client() -> TestClient:
     return TestClient(app)
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent_name(unique_agent_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     """Pin agent_deployment_id so Postgres rows are unique per test.
 

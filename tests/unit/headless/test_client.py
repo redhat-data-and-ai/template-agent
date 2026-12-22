@@ -403,6 +403,24 @@ class TestLoopbackClient:
             chunks = [c async for c in client.stream_run("t1", "r1")]
         assert b"".join(chunks).startswith(b"event: values")
 
+    async def test_path_segments_are_encoded(self):
+        # A caller-supplied ID must not be able to reach another API path.
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.raw_path.decode())
+            return httpx.Response(200, json={})
+
+        async with _client(handler) as client:
+            await client.get_thread("../assistants")
+            await client.get_run("a/b", "../../x?y")
+            await client.get_state("t 1#frag")
+        assert seen == [
+            "/threads/..%2Fassistants",
+            "/threads/a%2Fb/runs/..%2F..%2Fx%3Fy",
+            "/threads/t%201%23frag/state",
+        ]
+
 
 class TestClientCoverage:
     async def test_undecodable_token_cannot_be_refreshed(self):
