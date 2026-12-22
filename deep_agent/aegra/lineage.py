@@ -59,6 +59,70 @@ def has_lineage_tools(tools: list[Any]) -> bool:
     return False
 
 
+def _traversal_origin(
+    parent: dict[str, Any], child: str | None, server: str
+) -> dict[str, Any] | None:
+    """Check both server allowlists before accepting an in-process origin."""
+    servers = parent.get("mcps") or []
+    if servers and server not in servers:
+        return None
+    if child is None:
+        return parent
+    children = agent_config.get_all_subagent_configs()
+    if child == _IMPLICIT_GP:
+        return None if "general-purpose" in children else parent
+    origin = children.get(child)
+    if not origin or origin.get("type") == "async":
+        return None
+    servers = origin.get("mcps") or servers
+    if servers and server not in servers:
+        return None
+    return origin
+
+
+def _profiles_allow(spec: ModelSpec, required: set[str], implicit: bool) -> bool:
+    """Enforce tool and built-in helper exclusions across all model profiles."""
+    profiles = agent_config.get_middleware_config().profiles
+    for key in _profile_keys(spec):
+        profile = profiles.get(key)
+        if not profile:
+            continue
+        if required.intersection(profile.excluded_tools):
+            return False
+        if implicit and (
+            profile.general_purpose_subagent.get("enabled") is False
+            or set(profile.excluded_middleware) - _GP_SHARED_HOOKS
+        ):
+            return False
+    return True
+
+
+def _middleware_allows(
+    parent: dict[str, Any], cfg: dict[str, Any], required: set[str], implicit: bool
+) -> bool:
+    """Resolve the same parent and child overrides as the graph."""
+    model = cfg.get("model") or parent.get("model", "gemini-3.1-pro-preview")
+    try:
+        spec = parse_model_config(model)
+    except (TypeError, ValueError):
+        return False
+    overrides = {**(parent.get("middleware") or {}), **(cfg.get("middleware") or {})}
+    policy = agent_config.resolve_agent_middleware(spec.name, overrides)
+    if required.intersection(policy.blocked_tools):
+        return False
+    if not _profiles_allow(spec, required, implicit):
+        return False
+
+    # The stateless proxy cannot mediate an approval interrupt. In that
+    # case, further traversal must go back through an ordinary chat turn.
+    approval = policy.human_approval
+    return not (
+        approval.enabled
+        and approval.mode != "none"
+        and not required.issubset(approval.exclude)
+    )
+
+
 def _allowed(server: str, tool: str, child: str | None) -> bool:
     """Recheck the effective tool name, agent scope and exclusions at click time."""
     entry = agent_config.get_mcp_servers().get(server)
@@ -73,62 +137,41 @@ def _allowed(server: str, tool: str, child: str | None) -> bool:
     prefix = entry.get("tool_prefix")
     name = f"{prefix}_{tool}" if prefix else tool
     parent = agent_config.get_orchestrator_config()
-    servers = parent.get("mcps") or []
-    if servers and server not in servers:
+    origin = _traversal_origin(parent, child, server)
+    if origin is None or not _tool_available(parent, origin, name):
         return False
-    origin = parent
-    if child == _IMPLICIT_GP:
-        if "general-purpose" in agent_config.get_all_subagent_configs():
-            return False
-    elif child is not None:
-        origin = agent_config.get_all_subagent_configs().get(child, {})
-        if not origin or origin.get("type") == "async":
-            return False
-        servers = origin.get("mcps") or servers
-        if servers and server not in servers:
-            return False
-    tools = origin.get("tools")
-    if tools is None and not servers:
+    required = {name, "task"} if child else {name}
+    implicit = child == _IMPLICIT_GP
+    if not _middleware_allows(parent, parent, required, implicit):
         return False
-    if tools is not None and name not in tools:
-        return False
+    return origin is parent or _middleware_allows(parent, origin, {name}, implicit)
 
-    # The stateless proxy cannot mediate an approval interrupt. In that
-    # case, further traversal must go back through an ordinary chat turn.
-    for cfg in (parent, origin) if origin is not parent else (parent,):
-        model = cfg.get("model") or parent.get("model", "gemini-3.1-pro-preview")
-        try:
-            spec = parse_model_config(model)
-        except (TypeError, ValueError):
-            return False
-        overrides = {
-            **(parent.get("middleware") or {}),
-            **(cfg.get("middleware") or {}),
-        }
-        policy = agent_config.resolve_agent_middleware(spec.name, overrides)
-        required = {name, "task"} if child and cfg is parent else {name}
-        if required.intersection(policy.blocked_tools):
-            return False
-        profiles = agent_config.get_middleware_config().profiles
-        for key in _profile_keys(spec):
-            profile = profiles.get(key)
-            if not profile:
-                continue
-            if required.intersection(profile.excluded_tools):
-                return False
-            if child == _IMPLICIT_GP and (
-                profile.general_purpose_subagent.get("enabled") is False
-                or set(profile.excluded_middleware) - _GP_SHARED_HOOKS
-            ):
-                return False
-        approval = policy.human_approval
-        if (
-            approval.enabled
-            and approval.mode != "none"
-            and not required.issubset(approval.exclude)
-        ):
-            return False
-    return True
+
+def _tool_available(parent: dict[str, Any], origin: dict[str, Any], name: str) -> bool:
+    """Without an explicit tool list, require a configured or inherited server."""
+    tools = origin.get("tools")
+    if tools is None:
+        return bool(origin.get("mcps") or parent.get("mcps"))
+    return name in tools
+
+
+def _general_purpose_middleware(middleware: list[Any]) -> list[Any]:
+    """Keep inherited policy hooks without adding parent-only tools or hooks."""
+    inherited = {
+        "FilesystemMiddleware",
+        "SummarizationMiddleware",
+        "PatchToolCallsMiddleware",
+        "SkillsMiddleware",
+        "OPAMiddleware",
+        "ToolAccessMiddleware",
+    }
+    hooks: list[Any] = [LineageMiddleware(subagent=_IMPLICIT_GP)]
+    for item in middleware:
+        if isinstance(item, AuditMiddleware):
+            hooks.append(item.for_agent("general-purpose"))
+        elif item.name in inherited:
+            hooks.append(item)
+    return hooks
 
 
 def with_general_purpose_lineage(
@@ -170,24 +213,7 @@ def with_general_purpose_lineage(
         spec["system_prompt"] = gp.system_prompt
     if skills:
         spec["skills"] = skills
-    # Preserve built-in overrides and the parent's policy stack without
-    # introducing parent-only tools (such as background task launchers)
-    # or running custom orchestrator hooks again inside the child.
-    inherited = {
-        "FilesystemMiddleware",
-        "SummarizationMiddleware",
-        "PatchToolCallsMiddleware",
-        "SkillsMiddleware",
-        "OPAMiddleware",
-        "ToolAccessMiddleware",
-    }
-    hooks: list[Any] = [LineageMiddleware(subagent=_IMPLICIT_GP)]
-    for item in middleware:
-        if isinstance(item, AuditMiddleware):
-            hooks.append(item.for_agent("general-purpose"))
-        elif item.name in inherited:
-            hooks.append(item)
-    spec["middleware"] = hooks
+    spec["middleware"] = _general_purpose_middleware(middleware)
     return [spec, *(subagents or [])]
 
 

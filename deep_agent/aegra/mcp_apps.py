@@ -203,6 +203,29 @@ def _lineage_error(payload: Any) -> bool:
     )
 
 
+def _app_result(
+    content: Any, artifact: dict[str, Any], mcp_result: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Prefer the captured MCP response, falling back to LangChain's artifact."""
+    if mcp_result is not None:
+        payload: dict[str, Any] = {
+            "content": list(mcp_result.get("content") or []),
+            "isError": bool(mcp_result.get("isError")),
+        }
+        for key in ("structuredContent", "_meta"):
+            if mcp_result.get(key) is not None:
+                payload[key] = mcp_result[key]
+        return payload
+
+    structured = artifact.get("structured_content")
+    if structured is None:
+        structured = artifact.get("structuredContent")
+    payload = {"content": _as_content_blocks(content), "isError": False}
+    if structured is not None:
+        payload["structuredContent"] = structured
+    return payload
+
+
 def attach_mcp_app_to_tool_result(
     result: Any,
     descriptor: dict[str, Any],
@@ -221,28 +244,8 @@ def attach_mcp_app_to_tool_result(
 
     art: dict[str, Any] = dict(artifact) if isinstance(artifact, dict) else {}
 
-    if mcp_result is not None:
-        app_result: dict[str, Any] = {
-            "content": list(mcp_result.get("content") or []),
-            "isError": bool(mcp_result.get("isError")),
-        }
-        structured = mcp_result.get("structuredContent")
-        if structured is not None:
-            app_result["structuredContent"] = structured
-        meta = mcp_result.get("_meta")
-        if meta is not None:
-            app_result["_meta"] = meta
-    else:
-        structured = art.get("structured_content")
-        if structured is None:
-            structured = art.get("structuredContent")
-        app_result = {
-            "content": _as_content_blocks(content),
-            "isError": False,
-        }
-        if structured is not None:
-            app_result["structuredContent"] = structured
-
+    app_result = _app_result(content, art, mcp_result)
+    structured = app_result.get("structuredContent")
     if descriptor.get("toolName") in LINEAGE_TOOLS and _lineage_error(structured):
         app_result["isError"] = True
     art["mcp_app"] = {**descriptor, "result": app_result}
@@ -297,6 +300,92 @@ def _is_lineage_graph(graph: Any) -> bool:
     )
 
 
+async def _call_lineage_tool(
+    tool: Any, raw_name: str, coroutine: Any, kwargs: dict[str, Any]
+) -> Any:
+    """Preserve graph data when a lineage tool has no declared app resource."""
+    # A lineage server can return structured data without a ui://
+    # resource. Keep the normal adapter's error handling, and never
+    # interpret model text, or arbitrary MCP content, as graph data.
+    take_captured_call_tool_result()
+    try:
+        result = await coroutine(**kwargs)
+    finally:
+        captured = take_captured_call_tool_result()
+    if not captured or captured.get("isError"):
+        return result
+    payload = captured.get("structuredContent")
+    if not isinstance(payload, dict) or _lineage_error(payload):
+        return result
+    graph = payload.get("lineage", payload)
+    if not _is_lineage_graph(graph):
+        return result
+    content, artifact = result
+    # Do not forward server-private _meta or unrelated content blocks
+    # to the native renderer. The ordinary model response is unchanged.
+    return content, {
+        **(artifact or {}),
+        "lineage": {
+            "server": tool.metadata["mcp_server"],
+            "toolName": raw_name,
+            "visibility": get_tool_visibility(tool),
+            "arguments": kwargs,
+            "result": {
+                "content": [],
+                "structuredContent": graph,
+                "isError": False,
+            },
+        },
+    }
+
+
+def _fallback_text(captured: dict[str, Any], exc: Exception) -> str:
+    """Keep app content available when the adapter cannot convert it for the model."""
+    from langchain_core.tools import ToolException
+
+    text_parts: list[str] = []
+    for block in captured.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+    if text_parts:
+        return "\n".join(text_parts)
+    if isinstance(exc, ToolException):
+        return str(exc)
+    return (
+        "Tool returned content the model path cannot convert "
+        f"({type(exc).__name__}); see the interactive UI."
+    )
+
+
+async def _call_app_tool(
+    coroutine: Any, descriptor: dict[str, Any], kwargs: dict[str, Any]
+) -> Any:
+    """Attach the raw MCP result even when LangChain cannot process its content."""
+    from langchain_core.tools import ToolException
+
+    try:
+        result = await coroutine(**kwargs)
+    except Exception as exc:
+        captured = take_captured_call_tool_result()
+        if captured is None:
+            if not isinstance(exc, ToolException):
+                raise
+            captured = {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        result = ([{"type": "text", "text": _fallback_text(captured, exc)}], None)
+    else:
+        captured = take_captured_call_tool_result()
+    return attach_mcp_app_to_tool_result(
+        result,
+        {**descriptor, "arguments": kwargs},
+        mcp_result=captured,
+    )
+
+
 def wrap_tool_to_attach_mcp_app(tool: Any, *, tool_prefix: str = "") -> Any:
     """Wrap a tool coroutine so UI-bound results carry ``artifact.mcp_app``."""
     descriptor = build_mcp_app_descriptor(tool)
@@ -314,85 +403,9 @@ def wrap_tool_to_attach_mcp_app(tool: Any, *, tool_prefix: str = "") -> Any:
         return tool
 
     async def wrapped_coroutine(**kwargs: Any) -> Any:
-        from langchain_core.tools import ToolException
-
         if descriptor is None:
-            # A lineage server can return structured data without a ui://
-            # resource. Keep the normal adapter's error handling, and never
-            # interpret model text, or arbitrary MCP content, as graph data.
-            take_captured_call_tool_result()
-            try:
-                result = await coroutine(**kwargs)
-            finally:
-                captured = take_captured_call_tool_result()
-            if not captured or captured.get("isError"):
-                return result
-            payload = captured.get("structuredContent")
-            if not isinstance(payload, dict) or _lineage_error(payload):
-                return result
-            graph = payload.get("lineage", payload)
-            if not _is_lineage_graph(graph):
-                return result
-            content, artifact = result
-            # Do not forward server-private _meta or unrelated content blocks
-            # to the native renderer. The ordinary model response is unchanged.
-            return content, {
-                **(artifact or {}),
-                "lineage": {
-                    "server": tool.metadata["mcp_server"],
-                    "toolName": raw_name,
-                    "visibility": get_tool_visibility(tool),
-                    "arguments": kwargs,
-                    "result": {
-                        "content": [],
-                        "structuredContent": graph,
-                        "isError": False,
-                    },
-                },
-            }
-
-        try:
-            result = await coroutine(**kwargs)
-        except Exception as exc:
-            # ToolException: adapters raise when CallToolResult.isError is true.
-            # NotImplementedError (etc.): adapters fail converting AudioContent /
-            # other blocks to LangChain — interceptor already captured the raw MCP
-            # result; keep the App mountable with a text stub for the model.
-            captured = take_captured_call_tool_result()
-            if captured is None:
-                if not isinstance(exc, ToolException):
-                    raise
-                captured = {
-                    "content": [{"type": "text", "text": str(exc)}],
-                    "isError": True,
-                }
-            text_parts: list[str] = []
-            for block in captured.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text")
-                    if isinstance(text, str) and text:
-                        text_parts.append(text)
-            if text_parts:
-                fallback = "\n".join(text_parts)
-            elif isinstance(exc, ToolException):
-                fallback = str(exc)
-            else:
-                fallback = (
-                    "Tool returned content the model path cannot convert "
-                    f"({type(exc).__name__}); see the interactive UI."
-                )
-            return attach_mcp_app_to_tool_result(
-                ([{"type": "text", "text": fallback}], None),
-                {**descriptor, "arguments": kwargs},
-                mcp_result=captured,
-            )
-
-        captured = take_captured_call_tool_result()
-        return attach_mcp_app_to_tool_result(
-            result,
-            {**descriptor, "arguments": kwargs},
-            mcp_result=captured,
-        )
+            return await _call_lineage_tool(tool, raw_name, coroutine, kwargs)
+        return await _call_app_tool(coroutine, descriptor, kwargs)
 
     try:
         return tool.model_copy(update={"coroutine": wrapped_coroutine})

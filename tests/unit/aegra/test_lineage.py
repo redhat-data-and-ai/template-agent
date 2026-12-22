@@ -10,6 +10,7 @@ from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, create_dee
 from fastapi import HTTPException
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import ToolException
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from langgraph.checkpoint.memory import InMemorySaver
 from mcp import types
@@ -24,6 +25,7 @@ from deep_agent.aegra.lineage import (
 )
 from deep_agent.aegra.mcp_apps import (
     McpAppCallToolResultInterceptor,
+    capture_call_tool_result_for_app,
     prepare_tools_for_model,
 )
 from deep_agent.aegra.mcp_crypto import reset_mcp_crypto_cache
@@ -361,6 +363,51 @@ async def test_no_view_on_tool_error_or_text_only(config):
     assert not (await _direct(graph=None)).artifact
     unrecognized = await _direct(graph={"results": [{"name": "x"}]})
     assert "lineage" not in unrecognized.artifact
+
+
+@pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize("failure", [ToolException, NotImplementedError])
+async def test_widget_fallback_when_adapter_cannot_return_text(captured, failure):
+    async def run(**kwargs):
+        if captured:
+            capture_call_tool_result_for_app(
+                types.CallToolResult(
+                    content=[],
+                    structuredContent=ATLAN_GRAPH,
+                    isError=failure is ToolException,
+                )
+            )
+        raise failure("adapter failure")
+
+    tool = SimpleNamespace(
+        name=TOOL,
+        coroutine=run,
+        metadata={"_meta": {"ui": {"resourceUri": "ui://catalog/graph.html"}}},
+    )
+    [wrapped] = prepare_tools_for_model([tool], SERVER)
+    if not captured and failure is NotImplementedError:
+        with pytest.raises(NotImplementedError, match="adapter failure"):
+            await wrapped.coroutine(**ARGS)
+        return
+    content, artifact = await wrapped.coroutine(**ARGS)
+    result = artifact["mcp_app"]["result"]
+    assert result["isError"] is (failure is ToolException)
+    if captured:
+        assert result["structuredContent"] == ATLAN_GRAPH
+    if failure is ToolException:
+        assert content[0]["text"] == "adapter failure"
+    else:
+        assert "NotImplementedError" in content[0]["text"]
+
+
+async def test_unintercepted_lineage_cannot_reuse_a_previous_capture():
+    result = ("text", {"structured_content": ATLAN_GRAPH})
+    tool = SimpleNamespace(name=TOOL, coroutine=AsyncMock(return_value=result))
+    [wrapped] = prepare_tools_for_model([tool], SERVER)
+    capture_call_tool_result_for_app(
+        types.CallToolResult(content=[], structuredContent=GRAPH)
+    )
+    assert await wrapped.coroutine(**ARGS) == result
 
 
 @pytest.mark.parametrize("blocked", [False, True])
