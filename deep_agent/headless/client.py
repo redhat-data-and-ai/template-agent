@@ -292,13 +292,31 @@ def loopback_base_url() -> str:
     return f"http://127.0.0.1:{settings.AGENT_PORT}"
 
 
-def _thread_path(thread_id: str, *rest: str) -> str:
-    """Build a ``/threads/<id>/...`` path with every segment percent-encoded.
+def check_path_segment(value: str) -> str:
+    """Return ``value`` if it is safe as one URL path segment, else raise.
 
-    IDs can come from request bodies; encoding (``safe=""`` also escapes
-    ``/``) stops values like ``../assistants`` from reaching another path.
+    Percent-encoding alone is not enough: ASGI servers decode ``%2F`` before
+    routing, and httpx drops ``.``/``..`` segments, so either could reach
+    another route.
+
+    Raises:
+        ValueError: ``value`` is empty, ``.``/``..``, or contains ``/``.
     """
-    return "/".join(["/threads", *(quote(seg, safe="") for seg in (thread_id, *rest))])
+    if not value or value in {".", ".."} or "/" in value:
+        raise ValueError("must be a non-empty ID without '/' and not '.' or '..'")
+    return value
+
+
+def _thread_path(thread_id: str, *rest: str) -> str:
+    """Build a ``/threads/<id>/...`` path from validated, encoded segments.
+
+    Each segment is checked with :func:`check_path_segment` and then
+    percent-encoded for the remaining reserved characters (``?``, ``#``, ...).
+    """
+    segments = (thread_id, *rest)
+    return "/".join(
+        ["/threads", *(quote(check_path_segment(seg), safe="") for seg in segments)]
+    )
 
 
 class LoopbackClient:

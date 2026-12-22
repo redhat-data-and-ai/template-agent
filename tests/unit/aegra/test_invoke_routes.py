@@ -128,6 +128,13 @@ class TestGuards:
         r = env.client.post("/invoke", json={"message": "hi", "max_approvals": 0})
         assert r.status_code == 422
 
+    @pytest.mark.parametrize("thread_id", ["x/runs", "../assistants", "..", "."])
+    def test_thread_id_outside_one_path_segment_is_422(self, env, thread_id):
+        # ASGI decodes %2F before routing, so encoding alone cannot confine it.
+        r = env.client.post("/invoke", json={"message": "hi", "thread_id": thread_id})
+        assert r.status_code == 422
+        assert env.runner.req is None  # no thread or run was started
+
     @pytest.mark.parametrize(
         "metadata",
         [{"nested": {"a": 1}}, {"bad key!": "x"}, {"long": "x" * 513}],

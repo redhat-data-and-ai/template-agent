@@ -412,14 +412,29 @@ class TestLoopbackClient:
             return httpx.Response(200, json={})
 
         async with _client(handler) as client:
-            await client.get_thread("../assistants")
-            await client.get_run("a/b", "../../x?y")
+            await client.get_run("t:1", "r?y")
             await client.get_state("t 1#frag")
         assert seen == [
-            "/threads/..%2Fassistants",
-            "/threads/a%2Fb/runs/..%2F..%2Fx%3Fy",
+            "/threads/t%3A1/runs/r%3Fy",
             "/threads/t%201%23frag/state",
         ]
+
+    @pytest.mark.parametrize("bad", ["x/runs", "../assistants", "..", ".", ""])
+    async def test_ids_that_leave_their_segment_are_rejected(self, bad):
+        # ASGI servers decode %2F before routing and httpx drops dot
+        # segments, so these must never be sent at all.
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.raw_path)
+            return httpx.Response(200, json={})
+
+        async with _client(handler) as client:
+            with pytest.raises(ValueError):
+                await client.get_thread(bad)
+            with pytest.raises(ValueError):
+                await client.get_run("t1", bad)
+        assert seen == []
 
 
 class TestClientCoverage:
