@@ -1763,7 +1763,7 @@ class TestExecutionLifecycleEvents:
             patch.object(activities.activity, "info", return_value=info),
             patch.object(activities, "_RunTokens", return_value=tokens),
             patch("deep_agent.headless.client.LoopbackClient", fake_client),
-            patch("deep_agent.headless.runner.HeadlessRunner", lambda *a, **k: runner),
+            patch("deep_agent.headless.runner.HeadlessRunner", return_value=runner),
             patch.object(activities, "emit_audit_event") as emit,
         ):
             resp = await activities.run_agent_headless(self._call())
