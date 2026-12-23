@@ -44,6 +44,25 @@ class TestPersonalizationUid:
         assert _personalization_uid(runtime, runtime.user) == "alice"
 
 
+class TestPersonalizationUidDevBypass:
+    def test_dev_bypass_uses_bound_x_user_id_like_rest(self):
+        """Auth off: rules saved via REST under X-User-ID must load in chat."""
+        from deep_agent.utils.pylogger import _user_id_var
+
+        user = MagicMock()
+        user.identity = "dev-user"
+        user.auth_bypass = True
+        runtime = MagicMock()
+        runtime.server_info = None
+        runtime.user = user
+        runtime.config = {}
+        token = _user_id_var.set("alice")
+        try:
+            assert _personalization_uid(runtime, user) == "alice"
+        finally:
+            _user_id_var.reset(token)
+
+
 class TestActiveRuleContents:
     @pytest.mark.asyncio
     async def test_empty_ids(self):

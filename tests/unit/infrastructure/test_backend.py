@@ -241,6 +241,43 @@ class TestSafeNamespaceUser:
         ctx = _make_ctx(server_info=si, config={})
         assert _safe_namespace_user(ctx) == ("asst-1", "dev-user")
 
+    def test_dev_bypass_user_prefers_bound_x_user_id_over_identity(self):
+        """Auth off: Store owner must match Settings REST (X-User-ID first)."""
+        from deep_agent.utils.pylogger import _user_id_var
+
+        si = _make_server_info(assistant_id="asst-1", user_identity="dev-user")
+        si.user.auth_bypass = True
+        ctx = _make_ctx(server_info=si, config={})
+        token = _user_id_var.set("alice")
+        try:
+            assert _safe_namespace_user(ctx) == ("asst-1", "alice")
+        finally:
+            _user_id_var.reset(token)
+
+    def test_dev_bypass_run_user_id_wins_over_bound_header(self):
+        from deep_agent.utils.pylogger import _user_id_var
+
+        si = _make_server_info(assistant_id="asst-1", user_identity="dev-user")
+        si.user.auth_bypass = True
+        ctx = _make_ctx(server_info=si, config={"metadata": {"user_id": "johnwick"}})
+        token = _user_id_var.set("alice")
+        try:
+            assert _safe_namespace_user(ctx) == ("asst-1", "johnwick")
+        finally:
+            _user_id_var.reset(token)
+
+    def test_authenticated_user_ignores_bound_x_user_id(self):
+        from deep_agent.utils.pylogger import _user_id_var
+
+        si = _make_server_info(assistant_id="asst-1", user_identity="alice-sub")
+        si.user.memory_user_id = "alice"
+        ctx = _make_ctx(server_info=si, config={})
+        token = _user_id_var.set("bob")
+        try:
+            assert _safe_namespace_user(ctx) == ("asst-1", "alice")
+        finally:
+            _user_id_var.reset(token)
+
     def test_works_with_real_aegra_user_model(self):
         from aegra_api.models.auth import User
 

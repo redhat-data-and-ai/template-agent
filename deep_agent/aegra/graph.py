@@ -155,16 +155,14 @@ def _personalization_uid(runtime: Any, user: Any) -> str | None:
     """Memory-prefs / Custom Rules owner key — same id as the Store namespace.
 
     Delegates to :func:`resolve_memory_user_id`: the verified auth-time
-    username when authenticated (client run config is ignored), the BFF run
-    ``user_id`` only under the local auth bypass.
+    username when authenticated (client run config and ``X-User-ID`` are
+    ignored); under the local auth bypass, the run ``user_id`` or bound
+    ``X-User-ID`` ahead of the dev identity, matching Settings REST.
     """
     from deep_agent.src.infrastructure.backend import resolve_memory_user_id
-    from deep_agent.utils.pylogger import _user_id_var
 
-    return (
-        resolve_memory_user_id(runtime)
-        or _user_id_var.get()
-        or (getattr(user, "identity", None) if user else None)
+    return resolve_memory_user_id(runtime) or (
+        getattr(user, "identity", None) if user else None
     )
 
 

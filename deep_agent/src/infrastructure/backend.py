@@ -547,7 +547,7 @@ def _str_attr(obj: Any, name: str) -> str | None:
 def resolve_memory_user_id(runtime: Any) -> str | None:
     """Owner key for per-user Store data, memory prefs and Custom Rules.
 
-    Security boundary (audit AG-SEC-01): when the request was authenticated,
+    Security boundary: when the request was authenticated,
     the key comes only from the identity verified by the Aegra auth handler,
     never from the run body. ``config.configurable.user_id`` and
     ``config.metadata.user_id`` are client-controlled (Aegra only
@@ -559,9 +559,13 @@ def resolve_memory_user_id(runtime: Any) -> str | None:
     1. Authenticated user (not the dev bypass user): ``memory_user_id`` set
        at auth time (verified ``preferred_username``, else ``sub``), falling
        back to ``identity``. A client-supplied ``user_id`` is ignored.
-    2. Auth bypass (local dev) or no server user: run ``user_id`` (the BFF's
-       ``X-User-ID``), then ``identity``.
+    2. Auth bypass (local dev) or no server user: run ``user_id``, then the
+       request-bound ``X-User-ID`` (as Settings REST uses), then ``identity``.
+       The header is never consulted for authenticated users: a direct
+       Aegra caller controls it.
     """
+    from deep_agent.utils.pylogger import _user_id_var
+
     user = _runtime_auth_user(runtime)
     if user is not None and getattr(user, "auth_bypass", False) is not True:
         identity = _str_attr(user, "identity")
@@ -575,8 +579,11 @@ def resolve_memory_user_id(runtime: Any) -> str | None:
             )
         return verified
 
-    return _get_user_id_from_runtime(runtime) or (
-        _str_attr(user, "identity") if user is not None else None
+    bound = (_user_id_var.get() or "").strip() or None
+    return (
+        _get_user_id_from_runtime(runtime)
+        or bound
+        or (_str_attr(user, "identity") if user is not None else None)
     )
 
 
