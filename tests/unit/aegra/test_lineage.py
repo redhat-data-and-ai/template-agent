@@ -18,6 +18,7 @@ from mcp import types
 from deep_agent.aegra import mcp, mcp_host, mcp_routes
 from deep_agent.aegra.graph import _graph_fingerprint
 from deep_agent.aegra.lineage import (
+    LineageHistoryMiddleware,
     LineageMiddleware,
     allows_lineage_call,
     has_lineage_tools,
@@ -228,6 +229,93 @@ async def test_direct_and_serialized_lineage(config, widget, graph):
     else:
         assert "resourceUri" not in view
         assert "_meta" not in view["result"]
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_history_after_catalog_disconnect(config, delegated):
+    message = await _direct(widget=True)
+    call = _call()
+    if delegated:
+        call = _call(
+            "task", {"subagent_type": "analyst", "description": "read"}, "task-1"
+        )
+        message = ToolMessage(
+            content="done",
+            tool_call_id=call["id"],
+            artifact={"mcp_apps": [message.artifact["mcp_app"]]},
+        )
+    saved = deserialize_message(serialize_message(message))
+    assert "lineageScope" in str(saved)
+    graph = create_deep_agent(
+        model=ScriptedModel(responses=[AIMessage(content="continued")]),
+        tools=[],
+        middleware=[LineageHistoryMiddleware()],
+    )
+    # ScriptedModel rejects host-only scopes and delegated views in its inputs.
+    state = await graph.ainvoke(
+        {
+            "messages": [
+                ("user", "show"),
+                AIMessage(content="", tool_calls=[call]),
+                saved,
+                AIMessage(content="done"),
+                ("user", "continue"),
+            ]
+        }
+    )
+    assert state["messages"][-1].content == "continued"
+    assert "lineageScope" in str(state["messages"][2])
+
+
+async def test_ordinary_history_passes_through_unchanged():
+    request = SimpleNamespace(
+        messages=[
+            ToolMessage(
+                content="result",
+                tool_call_id="other",
+                artifact={
+                    "lineage": "ordinary metadata",
+                    "mcp_app": {"toolName": "search"},
+                },
+            )
+        ]
+    )
+    handler = AsyncMock()
+    await LineageHistoryMiddleware().awrap_model_call(request, handler)
+    assert handler.await_args.args[0] is request
+
+
+async def test_legacy_view_metadata_is_removed_only_for_inference(config):
+    message = await _direct(widget=True)
+    app = message.artifact["mcp_app"]
+    message = message.model_copy(
+        update={
+            "artifact": None,
+            "response_metadata": {"mcpApp": app, "status": "ok"},
+            "additional_kwargs": {"other": "kept"},
+        }
+    )
+    request = SimpleNamespace(messages=[message], override=SimpleNamespace)
+    handler = AsyncMock()
+    await LineageHistoryMiddleware().awrap_model_call(request, handler)
+    [clean] = handler.await_args.args[0].messages
+    assert clean.response_metadata == {"status": "ok"}
+    assert clean.additional_kwargs == message.additional_kwargs
+    assert message.response_metadata["mcpApp"] == app
+
+
+@pytest.mark.parametrize("name", [MODEL_TOOL, "catalog_traverse_lineage"])
+async def test_legacy_prefixed_widget_is_filtered_only_on_replay(config, name):
+    message = await _direct(widget=True)
+    view = {**message.artifact["mcp_app"], "toolName": name}
+    saved = message.model_copy(update={"artifact": {"mcp_app": view}})
+    request = SimpleNamespace(messages=[saved], override=SimpleNamespace)
+    handler = AsyncMock()
+    await LineageHistoryMiddleware().awrap_model_call(request, handler)
+    assert handler.await_args.args[0].messages[0].artifact is None
+    assert not allows_lineage_call(view["lineageScope"], "alice", SERVER, name)
+    child = LineageMiddleware(subagent="analyst")
+    assert child.after_agent({"messages": [saved]}, None) is None
 
 
 async def test_atlan_graph_preserves_multiple_roots(config):
@@ -475,6 +563,8 @@ async def test_generated_helper_inherits_parent_permissions(
         ):
             for profile in (
                 ProfileConfig(general_purpose_subagent={"enabled": False}),
+                ProfileConfig(general_purpose_subagent={"enabled": "false"}),
+                ProfileConfig(general_purpose_subagent={"enabled": 0}),
                 ProfileConfig(excluded_tools=["task"]),
                 ProfileConfig(excluded_tools=[MODEL_TOOL]),
                 ProfileConfig(excluded_middleware=["UnsupportedContentMiddleware"]),

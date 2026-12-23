@@ -118,16 +118,21 @@ class TestAgentFactory:
                 return_value=None,
             ),
             patch("deep_agent.aegra.graph._ensure_startup", new_callable=AsyncMock),
-            patch("deepagents.create_deep_agent", return_value=mock_compiled),
+            patch("deepagents.create_deep_agent", return_value=mock_compiled) as create,
             patch(
                 "deep_agent.src.settings.settings.LIFECYCLE_PERSISTENCE_ENABLED",
                 False,
             ),
         ):
             from deep_agent.aegra.graph import agent
+            from deep_agent.aegra.lineage import LineageHistoryMiddleware
 
             result = await agent(mock_runtime)
             assert result is mock_compiled
+            # The catalog may have been connected on an earlier turn.
+            assert isinstance(
+                create.call_args.kwargs["middleware"][0], LineageHistoryMiddleware
+            )
 
     @pytest.mark.asyncio
     async def test_builds_agent_with_sso_token(self):

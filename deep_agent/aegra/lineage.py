@@ -12,10 +12,11 @@ from langchain.agents.middleware.types import OmitFromInput
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command, TracePolicy, omit_payload
 
-from deep_agent.aegra.mcp_apps import LINEAGE_TOOLS
+from deep_agent.aegra.mcp_apps import LINEAGE_TOOLS, extract_mcp_app_from_message
 from deep_agent.aegra.mcp_crypto import decrypt_secret, encrypt_secret
 from deep_agent.src.agent.config import agent_config
 from deep_agent.src.agent.config.model import ModelSpec, Provider, parse_model_config
+from deep_agent.src.agent.config.providers import GeneralPurposeSubagentConfig
 from deep_agent.src.agent.llm import CLAUDE_MODELS
 from deep_agent.src.audit.middleware import AuditMiddleware
 from deep_agent.src.opa.config import is_opa_enabled
@@ -90,7 +91,9 @@ def _profiles_allow(spec: ModelSpec, required: set[str], implicit: bool) -> bool
         if required.intersection(profile.excluded_tools):
             return False
         if implicit and (
-            profile.general_purpose_subagent.get("enabled") is False
+            not GeneralPurposeSubagentConfig.model_validate(
+                profile.general_purpose_subagent
+            ).enabled
             or set(profile.excluded_middleware) - _GP_SHARED_HOOKS
         ):
             return False
@@ -278,37 +281,70 @@ class _LineageState(AgentState[Any]):
     lineage_views: Annotated[list[dict[str, Any]], OmitFromInput]
 
 
-class LineageMiddleware(AgentMiddleware[_LineageState]):
-    """Keep graphs on ToolMessage.artifact, separate from the assistant's text."""
+# Older widget snapshots used LangChain's prefixed tool name. Only history
+# filtering recognizes suffixes. Dispatch and delegation require exact names.
+_LEGACY_LINEAGE_SUFFIXES = tuple(f"_{name}" for name in LINEAGE_TOOLS)
 
-    state_schema = _LineageState
+
+def _is_lineage_history(view: Any) -> bool:
+    name = view.get("toolName") if isinstance(view, dict) else None
+    return isinstance(name, str) and (
+        name in LINEAGE_TOOLS or name.endswith(_LEGACY_LINEAGE_SUFFIXES)
+    )
+
+
+def _has_lineage_view(message: ToolMessage) -> bool:
+    artifact = message.artifact
+    if isinstance(artifact, dict):
+        if _is_lineage_history(artifact.get("lineage")):
+            return True
+        views = artifact.get("mcp_apps")
+        if isinstance(views, list) and any(map(_is_lineage_history, views)):
+            return True
+    return _is_lineage_history(extract_mcp_app_from_message(message))
+
+
+def _without_app(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in data.items() if key not in {"mcpApp", "mcp_app"}
+    }
+
+
+class LineageHistoryMiddleware(AgentMiddleware[_LineageState]):
+    """Protect replayed views even after the catalog is disconnected."""
+
     trace_policy = TracePolicy(
         process_inputs=omit_payload, process_outputs=omit_payload
     )
 
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        """Keep host-only capabilities and delegated tool data out of model requests."""
+        messages = None
+        for index, message in enumerate(request.messages):
+            if not isinstance(message, ToolMessage) or not _has_lineage_view(message):
+                continue
+            if messages is None:
+                messages = list(request.messages)
+            messages[index] = message.model_copy(
+                update={
+                    "artifact": None,
+                    "additional_kwargs": _without_app(message.additional_kwargs),
+                    "response_metadata": _without_app(message.response_metadata),
+                }
+            )
+        if messages is not None:
+            request = request.override(messages=messages)
+        return await handler(request)
+
+
+class LineageMiddleware(LineageHistoryMiddleware):
+    """Keep graphs on ToolMessage.artifact, separate from the assistant's text."""
+
+    state_schema = _LineageState
+
     def __init__(self, subagent: str | None = None) -> None:
         """Bind the configured child name, or None for the orchestrator."""
         self.subagent = subagent
-
-    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-        """Keep host-only capabilities and delegated tool data out of model requests."""
-        messages = []
-        for message in request.messages:
-            if isinstance(message, ToolMessage) and isinstance(message.artifact, dict):
-                app = message.artifact.get("mcp_app")
-                if (
-                    "mcp_apps" in message.artifact
-                    or "lineage" in message.artifact
-                    or (isinstance(app, dict) and app.get("toolName") in LINEAGE_TOOLS)
-                ):
-                    kwargs = dict(message.additional_kwargs)
-                    kwargs.pop("mcpApp", None)
-                    kwargs.pop("mcp_app", None)
-                    message = message.model_copy(
-                        update={"artifact": None, "additional_kwargs": kwargs}
-                    )
-            messages.append(message)
-        return await handler(request.override(messages=messages))
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         """Only observe the final response after the tool and policy checks."""

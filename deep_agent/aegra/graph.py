@@ -284,6 +284,7 @@ async def agent(runtime: ServerRuntime) -> Any:
     from deepagents import create_deep_agent
 
     from deep_agent.aegra.lineage import (
+        LineageHistoryMiddleware,
         LineageMiddleware,
         has_lineage_tools,
         with_general_purpose_lineage,
@@ -522,6 +523,9 @@ async def agent(runtime: ServerRuntime) -> Any:
         middleware.insert(0, auth_resume)
     if has_lineage_tools(mcp_tools):
         middleware.insert(0, LineageMiddleware())
+    else:
+        # A previous turn may still carry a view after discovery changes.
+        middleware.insert(0, LineageHistoryMiddleware())
     memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
 
     if skill_paths and resolved_mw.skills_enabled:
