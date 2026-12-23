@@ -69,6 +69,9 @@ class TestBuildDevUser:
         user = _build_dev_user()
         assert user["ldap_role"] is None
 
+    def test_dev_user_is_marked_auth_bypass(self):
+        assert _build_dev_user()["auth_bypass"] is True
+
 
 class TestCheckLdapAccess:
     """Tests the chat-access gate from the behavior matrix.
@@ -385,6 +388,15 @@ class TestMakeUser:
         payload = {"sub": "user-3", "preferred_username": "jdoe"}
         result = _make_user(payload, "at", "rt")
         assert result["display_name"] == "jdoe"
+
+    def test_memory_user_id_is_verified_preferred_username(self):
+        result = _make_user({"sub": "user-3", "preferred_username": "jdoe"}, "at", "rt")
+        assert result["memory_user_id"] == "jdoe"
+        assert "auth_bypass" not in result
+
+    def test_memory_user_id_falls_back_to_sub(self):
+        result = _make_user({"sub": "user-4"}, "at", "rt")
+        assert result["memory_user_id"] == "user-4"
 
 
 class TestAuthenticate:

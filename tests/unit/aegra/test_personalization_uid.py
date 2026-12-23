@@ -9,36 +9,52 @@ if "langgraph_sdk.runtime" not in sys.modules:
 from deep_agent.aegra.graph import _personalization_uid, _rule_lookup_ids
 
 
-def test_local_uses_run_metadata_when_no_jwt():
+def _runtime(config, user=None):
     runtime = MagicMock()
-    runtime.config = {"metadata": {"user_id": "johnwick"}}
-    assert _personalization_uid(runtime, None, None) == "johnwick"
+    runtime.server_info = None
+    runtime.user = user
+    runtime.config = config
+    return runtime
 
 
-def test_jwt_preferred_username_wins_over_metadata():
-    runtime = MagicMock()
-    runtime.config = {"metadata": {"user_id": "johnwick"}}
+def _no_request_user():
+    var = patch("deep_agent.utils.pylogger._user_id_var")
+    return var
+
+
+def test_local_uses_run_metadata_when_no_server_user():
+    runtime = _runtime({"metadata": {"user_id": "johnwick"}})
+    assert _personalization_uid(runtime, None) == "johnwick"
+
+
+def test_dev_bypass_user_uses_run_metadata():
+    user = MagicMock()
+    user.identity = "dev-user"
+    user.auth_bypass = True
+    runtime = _runtime({"metadata": {"user_id": "johnwick"}}, user)
+    assert _personalization_uid(runtime, user) == "johnwick"
+
+
+def test_verified_username_wins_over_metadata():
     user = MagicMock()
     user.identity = "uuid-1"
-    with patch(
-        "deep_agent.aegra.graph._resolve_personalization_uid",
-        return_value="dpundir",
-    ):
-        assert _personalization_uid(runtime, user, "sso") == "dpundir"
+    user.memory_user_id = "dpundir"
+    runtime = _runtime({"metadata": {"user_id": "johnwick"}}, user)
+    assert _personalization_uid(runtime, user) == "dpundir"
 
 
-def test_falls_back_to_user_identity():
-    runtime = MagicMock()
-    runtime.config = {}
+def test_authenticated_user_without_memory_user_id_uses_identity():
     user = MagicMock()
     user.identity = "uuid-1"
-    assert _personalization_uid(runtime, user, None) == "uuid-1"
+    runtime = _runtime({"configurable": {"user_id": "johnwick"}}, user)
+    assert _personalization_uid(runtime, user) == "uuid-1"
 
 
 def test_none_when_no_identity_sources():
-    runtime = MagicMock()
-    runtime.config = {}
-    assert _personalization_uid(runtime, None, None) is None
+    runtime = _runtime({})
+    with _no_request_user() as var:
+        var.get.return_value = None
+        assert _personalization_uid(runtime, None) is None
 
 
 def test_rule_lookup_uses_username_not_jwt_sub():

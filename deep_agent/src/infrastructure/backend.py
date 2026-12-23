@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import json
 import os
 import re
 import shutil
@@ -525,59 +524,78 @@ def _get_user_id_from_runtime(runtime: Any) -> str | None:
     return None
 
 
-def _preferred_username_from_runtime(runtime: Any) -> str | None:
-    """Read ``preferred_username`` from the access token on the runtime user."""
-    candidates = [getattr(runtime, "user", None)]
+def _runtime_auth_user(runtime: Any) -> Any:
+    """The Aegra-authenticated user for this run, or ``None`` outside a server."""
     si = getattr(runtime, "server_info", None)
-    if si is not None:
-        candidates.append(getattr(si, "user", None))
-    for user in candidates:
-        token = getattr(user, "access_token", None) if user is not None else None
-        if not isinstance(token, str) or token.count(".") < 2:
-            continue
-        try:
-            import base64
+    user = getattr(si, "user", None) if si is not None else None
+    if user is None:
+        user = getattr(runtime, "user", None)
+    return user
 
-            payload_b64 = token.split(".")[1]
-            payload_b64 += "=" * (-len(payload_b64) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload_b64))
-            username = claims.get("preferred_username")
-            if username:
-                return str(username)
-        except Exception:
-            continue
+
+def _str_attr(obj: Any, name: str) -> str | None:
+    """Non-empty stripped string attribute, else ``None`` (safe on User/mocks)."""
+    try:
+        value = getattr(obj, name, None)
+    except Exception:
+        return None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return None
+
+
+def resolve_memory_user_id(runtime: Any) -> str | None:
+    """Owner key for per-user Store data, memory prefs and Custom Rules.
+
+    Security boundary (audit AG-SEC-01): when the request was authenticated,
+    the key comes only from the identity verified by the Aegra auth handler,
+    never from the run body. ``config.configurable.user_id`` and
+    ``config.metadata.user_id`` are client-controlled (Aegra only
+    ``setdefault``s them and the BFF pass-through forwards bodies verbatim).
+    deepagents 0.7 passes a config-less ``Runtime`` here, but any caller that
+    passes a config-bearing runtime (e.g. ``ToolRuntime``) must not be able
+    to pick another user's namespace.
+
+    1. Authenticated user (not the dev bypass user): ``memory_user_id`` set
+       at auth time (verified ``preferred_username``, else ``sub``), falling
+       back to ``identity``. A client-supplied ``user_id`` is ignored.
+    2. Auth bypass (local dev) or no server user: run ``user_id`` (the BFF's
+       ``X-User-ID``), then ``identity``.
+    """
+    user = _runtime_auth_user(runtime)
+    if user is not None and getattr(user, "auth_bypass", False) is not True:
+        identity = _str_attr(user, "identity")
+        verified = _str_attr(user, "memory_user_id") or identity
+        claimed = _get_user_id_from_runtime(runtime)
+        # Aegra setdefaults configurable.user_id to identity (sub); that's fine.
+        if claimed and verified and claimed not in (verified, identity):
+            logger.warning(
+                "Ignoring client-supplied user_id for Store namespace "
+                "(does not match authenticated user)"
+            )
+        return verified
+
+    return _get_user_id_from_runtime(runtime) or (
+        _str_attr(user, "identity") if user is not None else None
+    )
 
 
 def _safe_namespace_user(ctx: Any) -> tuple[str, ...]:
     """User-scoped Store namespace: (assistant_id, memory_user_id).
 
-    Memories are keyed by the BFF user id (``X-User-ID`` /
-    ``preferred_username``), not JWT ``sub``. That matches Settings REST
-    (:func:`memory_user_id`) and run ``metadata.user_id``.
-
-    Resolution for the user component:
-    1. Run metadata / configurable ``user_id`` (BFF)
-    2. ``preferred_username`` on the access token
-    3. ``server_info.user.identity`` (JWT ``sub``) as last resort
+    The user component comes from :func:`resolve_memory_user_id`, so it
+    matches Settings REST (:func:`memory_user_id`) and can't be spoofed via
+    run config when auth is on.
     """
     runtime = _as_runtime(ctx)
     si: Any = getattr(runtime, "server_info", None)
-    meta_user = _get_user_id_from_runtime(runtime)
-    jwt_username = _preferred_username_from_runtime(runtime)
-    identity: str | None = None
-    if si is not None:
-        user: Any = getattr(si, "user", None)
-        raw_identity = getattr(user, "identity", None) if user is not None else None
-        if raw_identity:
-            identity = str(raw_identity)
 
     if si is not None and getattr(si, "assistant_id", None):
         assistant = str(si.assistant_id)
     else:
         assistant = _get_assistant_id_from_config(ctx)
 
-    user_part = meta_user or jwt_username or identity
+    user_part = resolve_memory_user_id(runtime)
     if user_part:
         return (assistant, user_part)
     return (assistant,)
@@ -592,9 +610,17 @@ def _safe_namespace_assistant(ctx: Any) -> tuple[str, ...]:
 
 
 def _safe_namespace_org(ctx: Any) -> tuple[str, ...]:
-    """Org-scoped namespace: (org_id,)."""
-    runtime = _as_runtime(ctx)
-    return (runtime.context.org_id,)
+    """Org-scoped namespace: (org_id,).
+
+    ``org_id`` comes from the authenticated user (set by the auth handler)
+    or the ``STORE_ORG_ID`` env var, never from the client-supplied run
+    ``context``.
+    """
+    user = _runtime_auth_user(_as_runtime(ctx))
+    org_id = (_str_attr(user, "org_id") if user is not None else None) or (
+        os.environ.get("STORE_ORG_ID", "").strip() or "default"
+    )
+    return (org_id,)
 
 
 _STORE_NAMESPACE_FACTORIES: dict[str, Any] = {
