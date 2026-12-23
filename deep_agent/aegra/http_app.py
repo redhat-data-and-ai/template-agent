@@ -29,6 +29,7 @@ from deep_agent.aegra.security_middleware import (
     SecurityHeadersMiddleware,
     StreamingBodyLimitMiddleware,
 )
+from deep_agent.aegra.subagent_transcripts import router as subagent_transcripts_router
 from deep_agent.aegra.thread_cleanup import thread_cleanup_router
 from deep_agent.aegra.upload_routes import upload_router
 from deep_agent.src.agent.config import agent_config
@@ -261,6 +262,7 @@ app.include_router(feedback_router)
 app.include_router(eval_router)
 app.include_router(eval_mgmt_router)
 app.include_router(upload_router)
+app.include_router(subagent_transcripts_router)
 
 from deep_agent.temporal.config import temporal_config as _temporal_cfg  # noqa: E402
 
