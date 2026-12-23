@@ -517,34 +517,37 @@ class TestGetStore:
 
 class TestInvalidateCache:
     @pytest.mark.asyncio
-    async def test_invalidates_header_and_identity(self):
+    async def test_invalidates_header_and_identity_without_evicting_graphs(self):
         from deep_agent.aegra.personalization_routes import _invalidate_cache
 
         request = MagicMock()
         request.headers = {"x-user-id": "header-user"}
         request.state.user = SimpleNamespace(identity="aegra-user")
+        cached_graph = object()
+        shared_graphs = {"other-user": cached_graph}
         with (
             patch(
                 "deep_agent.src.cache.personalization_cache.invalidate",
                 new_callable=AsyncMock,
             ) as inv,
-            patch("deep_agent.aegra.graph.invalidate_graph_cache") as gcache,
+            patch("deep_agent.aegra.graph._graph_cache", shared_graphs),
         ):
             await _invalidate_cache("u1", request)
-        assert inv.await_count == 3
-        gcache.assert_called_once()
+        assert {call.args[0] for call in inv.await_args_list} == {
+            "u1",
+            "header-user",
+            "aegra-user",
+        }
+        assert shared_graphs == {"other-user": cached_graph}
 
     @pytest.mark.asyncio
     async def test_invalidates_extra_ids(self):
         from deep_agent.aegra.personalization_routes import _invalidate_cache
 
-        with (
-            patch(
-                "deep_agent.src.cache.personalization_cache.invalidate",
-                new_callable=AsyncMock,
-            ) as inv,
-            patch("deep_agent.aegra.graph.invalidate_graph_cache"),
-        ):
+        with patch(
+            "deep_agent.src.cache.personalization_cache.invalidate",
+            new_callable=AsyncMock,
+        ) as inv:
             await _invalidate_cache("u1", extra_ids=["u2", ""])
         invalidated = {call.args[0] for call in inv.await_args_list}
         assert invalidated == {"u1", "u2"}

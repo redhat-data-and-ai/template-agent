@@ -226,7 +226,6 @@ class TestHandleMcpOauthCallback:
                 "deep_agent.aegra.mcp_oauth_handlers.get_mcp_credential_resolver",
             ) as mock_resolver,
             patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache"),
-            patch("deep_agent.aegra.graph.invalidate_graph_cache"),
             patch("deep_agent.aegra.mcp_oauth_handlers.cache_sadd") as mock_sadd,
         ):
             mock_settings.oauth_callback_url = (
@@ -372,7 +371,6 @@ class TestHandleMcpOauthCallback:
                 "deep_agent.aegra.mcp_oauth_handlers.get_mcp_credential_resolver",
             ) as mock_resolver,
             patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache"),
-            patch("deep_agent.aegra.graph.invalidate_graph_cache"),
         ):
             mock_settings.oauth_callback_url = (
                 "https://agent.example.com/mcp/oauth/callback"
@@ -457,8 +455,8 @@ class TestHandleMcpOauthCallback:
         assert response.status_code == 502
         assert b"missing access_token" in response.body
 
-    async def test_graph_cache_invalidation_failure_still_succeeds(self, caplog):
-        """OAuth callback succeeds even if graph cache invalidation fails."""
+    async def test_callback_refreshes_user_mcp_cache_and_preserves_shared_graphs(self):
+        """Signing in refreshes only the current user's MCP tool cache."""
         state_payload = json.dumps(
             {
                 "user_id": "user-1",
@@ -487,14 +485,21 @@ class TestHandleMcpOauthCallback:
         mock_store = MagicMock()
         mock_store.upsert_token = AsyncMock()
 
-        import logging
+        compiled_graphs = {"before-sign-in": object(), "other-user": object()}
+        graph_cache = compiled_graphs.copy()
+        graph_timestamps = {key: 1.0 for key in compiled_graphs}
+        other_user_tools = [object()]
+        tool_cache = {
+            "user-1:oauth-mcp": [object()],
+            "user-2:oauth-mcp": other_user_tools,
+        }
 
         with (
-            caplog.at_level(logging.WARNING),
             patch(
                 "deep_agent.aegra.mcp_oauth_handlers.cache_get",
                 return_value=state_payload,
             ),
+            patch("deep_agent.aegra.mcp_oauth_handlers.cache_sadd"),
             patch(
                 "deep_agent.aegra.mcp_oauth_handlers._get_mcp_server_config",
                 return_value=server_cfg,
@@ -518,11 +523,9 @@ class TestHandleMcpOauthCallback:
             patch(
                 "deep_agent.aegra.mcp_oauth_handlers.get_mcp_credential_resolver",
             ) as mock_resolver,
-            patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache"),
-            patch(
-                "deep_agent.aegra.graph.invalidate_graph_cache",
-                side_effect=RuntimeError("graph cache boom"),
-            ),
+            patch("deep_agent.aegra.mcp._cached_tools", tool_cache),
+            patch("deep_agent.aegra.graph._graph_cache", graph_cache),
+            patch("deep_agent.aegra.graph._graph_cache_ts", graph_timestamps),
         ):
             mock_settings.oauth_callback_url = (
                 "https://agent.example.com/mcp/oauth/callback"
@@ -539,17 +542,14 @@ class TestHandleMcpOauthCallback:
                 code="auth-code", state="valid-state", request=_mock_request()
             )
 
-        # Callback still succeeds despite graph cache invalidation failure
         assert response.status_code == 200
         assert b"Connected" in response.body
-        # Verify the warning was emitted at the correct level
-        warning_records = [
-            r
-            for r in caplog.records
-            if r.levelno == logging.WARNING
-            and "Graph cache invalidation failed" in r.message
-        ]
-        assert len(warning_records) == 1
+        mock_resolver.return_value.invalidate_cache.assert_called_once_with(
+            "user-1", "oauth-mcp"
+        )
+        assert tool_cache == {"user-2:oauth-mcp": other_user_tools}
+        assert graph_cache == compiled_graphs
+        assert graph_timestamps == {key: 1.0 for key in compiled_graphs}
 
 
 class TestMcpOauthCallbackRoute:
@@ -747,6 +747,8 @@ class TestHandleMcpDisconnect:
             "auth_mode": "oauth",
             "oauth": {"grant_type": "authorization_code"},
         }
+        cached_graph = object()
+        shared_graphs = {"other-user": cached_graph}
 
         with (
             patch(
@@ -763,7 +765,7 @@ class TestHandleMcpDisconnect:
                 return_value=resolver,
             ),
             patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache") as mock_tools,
-            patch("deep_agent.aegra.graph.invalidate_graph_cache") as mock_graph,
+            patch("deep_agent.aegra.graph._graph_cache", shared_graphs),
             patch("deep_agent.aegra.mcp_oauth_handlers.cache_srem") as mock_srem,
         ):
             mock_settings.database_uri = "postgresql://test"
@@ -775,46 +777,7 @@ class TestHandleMcpDisconnect:
         mock_srem.assert_called_once_with("mcp_auth_set:test-agent:user-1", "oauth-mcp")
         resolver.invalidate_cache.assert_called_once_with("user-1", "oauth-mcp")
         mock_tools.assert_called_once_with(user_id="user-1")
-        mock_graph.assert_called_once_with()
-
-    async def test_disconnect_succeeds_when_graph_cache_invalidation_fails(self):
-        store = MagicMock()
-        store.delete_token = AsyncMock(return_value=True)
-        resolver = MagicMock()
-        resolver.invalidate_cache = MagicMock()
-        server_cfg = {
-            "enabled": True,
-            "auth_mode": "oauth",
-            "oauth": {"grant_type": "authorization_code"},
-        }
-
-        with (
-            patch(
-                "deep_agent.aegra.mcp_oauth_handlers._get_mcp_server_config",
-                return_value=server_cfg,
-            ),
-            patch("deep_agent.aegra.mcp_oauth_handlers.settings") as mock_settings,
-            patch(
-                "deep_agent.aegra.mcp_oauth_handlers.McpTokenStore",
-                return_value=store,
-            ),
-            patch(
-                "deep_agent.aegra.mcp_oauth_handlers.get_mcp_credential_resolver",
-                return_value=resolver,
-            ),
-            patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache"),
-            patch(
-                "deep_agent.aegra.graph.invalidate_graph_cache",
-                side_effect=RuntimeError("cache down"),
-            ),
-        ):
-            mock_settings.database_uri = "postgresql://test"
-            mock_settings.agent_deployment_id = "test-agent"
-            result = await handle_mcp_disconnect("user-1", "oauth-mcp")
-
-        assert result == {"mcp_name": "oauth-mcp", "connected": False}
-        store.delete_token.assert_awaited_once_with("test-agent", "user-1", "oauth-mcp")
-        resolver.invalidate_cache.assert_called_once_with("user-1", "oauth-mcp")
+        assert shared_graphs == {"other-user": cached_graph}
 
     async def test_rejects_dcr_when_feature_disabled(self):
         store = MagicMock()
@@ -876,7 +839,6 @@ class TestHandleMcpDisconnect:
                 return_value=resolver,
             ),
             patch("deep_agent.aegra.mcp.invalidate_mcp_tool_cache"),
-            patch("deep_agent.aegra.graph.invalidate_graph_cache"),
         ):
             mock_settings.MCP_DCR_ENABLED = True
             mock_settings.database_uri = "postgresql://test"

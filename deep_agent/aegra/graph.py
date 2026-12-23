@@ -37,12 +37,15 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph_sdk.runtime import ServerRuntime
 
 from deep_agent.src.settings import settings
 from deep_agent.utils.pylogger import get_python_logger
+
+if TYPE_CHECKING:
+    from deep_agent.src.agent.config.middleware import HumanApprovalConfig
 
 logger = get_python_logger()
 
@@ -103,32 +106,25 @@ def _append_memory_instructions(system_prompt: str) -> str:
     return append_memory_instructions(system_prompt)
 
 
-def invalidate_graph_cache() -> None:
-    """Clear the compiled graph cache (e.g. after MCP OAuth connect)."""
-    global _graph_cache, _graph_cache_ts  # noqa: PLW0603
-    _graph_cache.clear()
-    _graph_cache_ts.clear()
-
-
 def _graph_fingerprint(
     model_name: str,
     system_prompt: str,
     tool_names: list[str],
-    hitl_enabled: bool = False,
-    hitl_mode: str = "all",
-    hitl_exclude: list[str] | None = None,
+    hitl: "HumanApprovalConfig | None" = None,
     temperature: float = 0.0,
     max_tokens: int | None = None,
     mcp_names: list[str] | None = None,
     resource_uris: list[str] | None = None,
     location: str | None = None,
     compaction_threshold: float = 0.85,
+    memory: list[str] | None = None,
+    mcp_tool_keys: list[tuple[str, str, bool]] | None = None,
 ) -> str:
     """Stable fingerprint for graph cache keying."""
     hitl_flag = (
-        f"hitl={int(hitl_enabled)}"
-        f",mode={hitl_mode}"
-        f",exclude={','.join(sorted(hitl_exclude or []))}"
+        f"hitl={int(hitl.enabled)},mode={hitl.mode},exclude={','.join(sorted(hitl.exclude))}"
+        if hitl is not None
+        else "hitl=0,mode=,exclude="
     )
     model_flag = f"temp={temperature},max_tokens={max_tokens},location={location}"
     mcp_flag = ",".join(sorted(mcp_names or []))
@@ -136,7 +132,8 @@ def _graph_fingerprint(
     raw = (
         f"{model_name}\0{system_prompt}\0{','.join(sorted(tool_names))}"
         f"\0{hitl_flag}\0{model_flag}\0{mcp_flag}\0{resources_flag}"
-        f"\0compaction_threshold={compaction_threshold}"
+        f"\0compaction_threshold={compaction_threshold}\0{json.dumps(memory)}"
+        f"\0{json.dumps(sorted(mcp_tool_keys or []))}"
     )
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -269,6 +266,7 @@ async def agent(runtime: ServerRuntime) -> Any:
     from deepagents import create_deep_agent
 
     from deep_agent.aegra.mcp import (
+        McpAuthPlaceholderTool,
         get_mcp_tools,
         refresh_access_token,
         set_mcp_auth_context,
@@ -459,21 +457,33 @@ async def agent(runtime: ServerRuntime) -> Any:
     if user_memory_enabled:
         system_prompt = _append_memory_instructions(system_prompt)
 
+    memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
+    mcp_tool_keys = []
+    for tool in mcp_tools:
+        metadata = getattr(tool, "metadata", None)
+        server = metadata.get("mcp_server") if isinstance(metadata, dict) else None
+        mcp_tool_keys.append(
+            (
+                tool.name,
+                server if isinstance(server, str) else "",
+                isinstance(tool, McpAuthPlaceholderTool),
+            )
+        )
     hitl = getattr(resolved_mw, "human_approval", None)
 
     cache_key = _graph_fingerprint(
         model_name,
         system_prompt,
         [t.name for t in tools],
-        hitl_enabled=hitl.enabled if hitl else False,
-        hitl_mode=hitl.mode if hitl else "",
-        hitl_exclude=hitl.exclude if hitl else [],
+        hitl=hitl,
         temperature=float(orch_temperature),
         max_tokens=int(orch_max_tokens) if orch_max_tokens else None,
         mcp_names=mcp_server_names or None,
         resource_uris=orchestrator_cfg.get("resources") or None,
         location=orch_location,
         compaction_threshold=resolved_mw.compaction_threshold,
+        memory=memory,
+        mcp_tool_keys=mcp_tool_keys,
     )
     now = time.time()
     graph_ttl = float(agent_config.get_cache_config().graph.ttl)
@@ -499,8 +509,6 @@ async def agent(runtime: ServerRuntime) -> Any:
     )
     if auth_resume:
         middleware.insert(0, auth_resume)
-    memory = resolve_memory_param(resolved_mw) if user_memory_enabled else None
-
     if skill_paths and resolved_mw.skills_enabled:
         from deep_agent.src.agent.config.resolver import to_virtual_skill_paths
 
