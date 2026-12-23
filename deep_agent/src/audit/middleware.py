@@ -124,6 +124,10 @@ class AuditMiddleware(AgentMiddleware):
         self._mcp_tool_names = mcp_tool_names or frozenset()
         self._agent = agent or subagent or _ORCHESTRATOR_AGENT
 
+    def for_agent(self, agent: str) -> AuditMiddleware:
+        """Create an independent audit hook for a helper inheriting these tools."""
+        return AuditMiddleware(mcp_tool_names=self._mcp_tool_names, agent=agent)
+
     def _base_details(self) -> dict[str, Any]:
         return {"agent": self._agent}
 
