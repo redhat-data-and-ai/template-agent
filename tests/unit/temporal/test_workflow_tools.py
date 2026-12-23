@@ -122,7 +122,7 @@ class TestHelpers:
         assert result == {}
 
 
-@pytest.fixture()
+@pytest.fixture
 def mock_client():
     client = AsyncMock()
     # get_schedule_handle is SYNC — returns a handle object, not a coroutine

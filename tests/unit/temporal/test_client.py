@@ -56,7 +56,7 @@ class TestGetTemporalClient:
     async def test_returns_cached_client(self, monkeypatch):
         mock_client = MagicMock()
         mock_client.rpc_metadata = {}
-        client_mod._client = mock_client
+        monkeypatch.setattr(client_mod, "_client", mock_client)
 
         with patch.object(
             TemporalAuthProvider,
@@ -71,7 +71,7 @@ class TestGetTemporalClient:
     async def test_refreshes_metadata_on_cached_client(self, monkeypatch):
         mock_client = MagicMock()
         mock_client.rpc_metadata = {"old": "meta"}
-        client_mod._client = mock_client
+        monkeypatch.setattr(client_mod, "_client", mock_client)
 
         new_meta = {"authorization": "Bearer refreshed"}
         with patch.object(
@@ -142,8 +142,8 @@ class TestEnsureNamespace:
 
 
 class TestCloseTemporalClient:
-    async def test_clears_singleton(self):
-        client_mod._client = MagicMock()
+    async def test_clears_singleton(self, monkeypatch):
+        monkeypatch.setattr(client_mod, "_client", MagicMock())
         await client_mod.close_temporal_client()
         assert client_mod._client is None
 

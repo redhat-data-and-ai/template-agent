@@ -78,6 +78,20 @@ dev = [
     "mypy==1.16.1",
     "pre-commit==4.6.2",
     "httpx==0.28.1",
+    # Imported at module scope by the MCP integration harness
+    # (fake_mcp_server, fake_auth_server, run_mcp_api_server, TestClient).
+    #
+    # Honest caveat: these floors bind nothing today. Production already
+    # pulls both transitively and more tightly (aegra-api requires
+    # uvicorn>=0.36, langgraph-api requires starlette>=1.0.1; installed are
+    # 0.54 and 1.7), and `deep_agent` imports them directly too
+    # (entrypoint.py, http_app.py, security_middleware.py). They are declared
+    # here so the test harness states its own direct imports rather than
+    # relying on another package's requirements, not because they constrain
+    # resolution. If the runtime dependency is ever meant to be explicit, the
+    # right home is `[project.dependencies]`, not this extra.
+    "uvicorn>=0.30",
+    "starlette>=0.40",
 ]
 
 [project.urls]

@@ -15,7 +15,7 @@ import pytest
 from deep_agent.temporal.auth import TemporalAuthProvider
 
 
-@pytest.fixture()
+@pytest.fixture
 def _auth_env(monkeypatch):
     monkeypatch.setenv("AGENT_AUTH_ENABLED", "true")
     monkeypatch.setenv("AGENT_AUTH_GRANT_TYPE", "password")
@@ -783,9 +783,9 @@ class TestWorkerLifecycleEvents:
         calls: list[tuple[str, str | None]] = []
         with (
             patch.object(w, "_TOKEN_REFRESH_INTERVAL_S", 0),
-            patch.object(w, "agent_task_queue", lambda: "q"),
+            patch.object(w, "agent_task_queue", return_value="q"),
             patch.object(w, "get_temporal_client", client),
-            patch.object(w, "Worker", lambda *a, **k: _Worker()),
+            patch.object(w, "Worker", return_value=_Worker()),
             patch.object(
                 w,
                 "emit_audit_event",
@@ -965,7 +965,8 @@ class TestOneActorFieldEverywhere:
         # has nothing to say about the expression.
         bind = src.rfind("_bind_caller(")
         check = src.find("_resolve_ldap_role")
-        assert bind != -1 and check != -1, src
+        assert bind != -1, src
+        assert check != -1, src
         assert bind < check, "caller must be bound before the LDAP role check"
 
     async def test_a_blank_username_falls_back_to_the_sub(self):
@@ -1558,9 +1559,7 @@ class TestExecutionLifecycleEvents:
         call = self._call()
         with (
             patch.object(activities.activity, "info", return_value=info),
-            patch.object(
-                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
-            ),
+            patch.object(activities, "_RunTokens", side_effect=_Stop()),
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
@@ -1600,9 +1599,7 @@ class TestExecutionLifecycleEvents:
         call = self._call()
         with (
             patch.object(activities.activity, "info", return_value=info),
-            patch.object(
-                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
-            ),
+            patch.object(activities, "_RunTokens", side_effect=_Stop()),
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
@@ -1671,9 +1668,7 @@ class TestExecutionLifecycleEvents:
         call = self._call(message=secret)
         with (
             patch.object(activities.activity, "info", return_value=info),
-            patch.object(
-                activities, "_RunTokens", lambda _a: (_ for _ in ()).throw(_Stop())
-            ),
+            patch.object(activities, "_RunTokens", side_effect=_Stop()),
             patch.object(activities, "emit_audit_event") as emit,
             pytest.raises(_Stop),
         ):
@@ -1766,9 +1761,9 @@ class TestExecutionLifecycleEvents:
         info = MM(workflow_id="wf-1", workflow_run_id="run-1", attempt=1)
         with (
             patch.object(activities.activity, "info", return_value=info),
-            patch.object(activities, "_RunTokens", lambda _a: tokens),
+            patch.object(activities, "_RunTokens", return_value=tokens),
             patch("deep_agent.headless.client.LoopbackClient", fake_client),
-            patch("deep_agent.headless.runner.HeadlessRunner", lambda *a, **k: runner),
+            patch("deep_agent.headless.runner.HeadlessRunner", return_value=runner),
             patch.object(activities, "emit_audit_event") as emit,
         ):
             resp = await activities.run_agent_headless(self._call())

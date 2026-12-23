@@ -403,6 +403,39 @@ class TestLoopbackClient:
             chunks = [c async for c in client.stream_run("t1", "r1")]
         assert b"".join(chunks).startswith(b"event: values")
 
+    async def test_path_segments_are_encoded(self):
+        # A caller-supplied ID must not be able to reach another API path.
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.raw_path.decode())
+            return httpx.Response(200, json={})
+
+        async with _client(handler) as client:
+            await client.get_run("t:1", "r?y")
+            await client.get_state("t 1#frag")
+        assert seen == [
+            "/threads/t%3A1/runs/r%3Fy",
+            "/threads/t%201%23frag/state",
+        ]
+
+    @pytest.mark.parametrize("bad", ["x/runs", "../assistants", "..", ".", ""])
+    async def test_ids_that_leave_their_segment_are_rejected(self, bad):
+        # ASGI servers decode %2F before routing and httpx drops dot
+        # segments, so these must never be sent at all.
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.raw_path)
+            return httpx.Response(200, json={})
+
+        async with _client(handler) as client:
+            with pytest.raises(ValueError):
+                await client.get_thread(bad)
+            with pytest.raises(ValueError):
+                await client.get_run("t1", bad)
+        assert seen == []
+
 
 class TestClientCoverage:
     async def test_undecodable_token_cannot_be_refreshed(self):

@@ -1,0 +1,47 @@
+{
+    "mcpServers": {
+        "live-oauth-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "oauth",
+            "display_name": "Live OAuth Service",
+            "description": "OAuth service for the live e2e suite",
+            "ssl_verify": false,
+            "timeout": 5,
+            "oauth": {
+                "client_id": "live-client",
+                "authorization_endpoint": "http://127.0.0.1:1/authorize",
+                "token_endpoint": "http://127.0.0.1:1/token"
+            }
+        },
+        "live-dcr-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "dcr",
+            "display_name": "Live DCR Service",
+            "description": "DCR service for the live e2e suite",
+            "ssl_verify": false,
+            "timeout": 5,
+            "oauth": {
+                "authorization_endpoint": "http://127.0.0.1:1/authorize",
+                "token_endpoint": "http://127.0.0.1:1/token",
+                "registration_endpoint": "http://127.0.0.1:1/register"
+            }
+        },
+        "live-sso-mcp": {
+            "url": "http://127.0.0.1:1/mcp/",
+            "transport": "streamable_http",
+            "enabled": true,
+            "auth": true,
+            "auth_mode": "sso",
+            "display_name": "Live SSO Service",
+            "description": "Must never appear in /mcp/oauth/connections",
+            "ssl_verify": false,
+            "timeout": 5
+        }
+    }
+}

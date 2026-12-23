@@ -141,8 +141,8 @@ class TestSetupToolCallLogging:
         args = mock_lc_context.register_configure_hook.call_args.args
         assert ToolCallLoggingCallbackHandler in args
 
-    def test_idempotent_skips_all_calls(self):
-        telemetry._tool_call_logging_initialized = True
+    def test_idempotent_skips_all_calls(self, monkeypatch):
+        monkeypatch.setattr(telemetry, "_tool_call_logging_initialized", True)
         mock_lc_context = self._register(guardrails_enabled=False)
         mock_lc_context.register_configure_hook.assert_not_called()
 

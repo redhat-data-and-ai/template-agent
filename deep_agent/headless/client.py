@@ -16,6 +16,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -291,6 +292,33 @@ def loopback_base_url() -> str:
     return f"http://127.0.0.1:{settings.AGENT_PORT}"
 
 
+def check_path_segment(value: str) -> str:
+    """Return ``value`` if it is safe as one URL path segment, else raise.
+
+    Percent-encoding alone is not enough: ASGI servers decode ``%2F`` before
+    routing, and httpx drops ``.``/``..`` segments, so either could reach
+    another route.
+
+    Raises:
+        ValueError: ``value`` is empty, ``.``/``..``, or contains ``/``.
+    """
+    if not value or value in {".", ".."} or "/" in value:
+        raise ValueError("must be a non-empty ID without '/' and not '.' or '..'")
+    return value
+
+
+def _thread_path(thread_id: str, *rest: str) -> str:
+    """Build a ``/threads/<id>/...`` path from validated, encoded segments.
+
+    Each segment is checked with :func:`check_path_segment` and then
+    percent-encoded for the remaining reserved characters (``?``, ``#``, ...).
+    """
+    segments = (thread_id, *rest)
+    return "/".join(
+        ["/threads", *(quote(check_path_segment(seg), safe="") for seg in segments)]
+    )
+
+
 class LoopbackClient:
     """Thin async client for the agent's LangGraph API on ``127.0.0.1``."""
 
@@ -349,7 +377,7 @@ class LoopbackClient:
 
     async def get_thread(self, thread_id: str) -> dict[str, Any]:
         """Return a thread (404 when it doesn't exist or isn't the caller's)."""
-        result: dict[str, Any] = await self._request("GET", f"/threads/{thread_id}")
+        result: dict[str, Any] = await self._request("GET", _thread_path(thread_id))
         return result
 
     async def patch_thread_metadata(
@@ -357,41 +385,43 @@ class LoopbackClient:
     ) -> None:
         """Merge ``metadata`` into a thread's metadata."""
         await self._request(
-            "PATCH", f"/threads/{thread_id}", json={"metadata": metadata}
+            "PATCH", _thread_path(thread_id), json={"metadata": metadata}
         )
 
     async def start_run(self, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Start a background run on a thread."""
         result: dict[str, Any] = await self._request(
-            "POST", f"/threads/{thread_id}/runs", json=body
+            "POST", _thread_path(thread_id, "runs"), json=body
         )
         return result
 
     async def get_run(self, thread_id: str, run_id: str) -> dict[str, Any]:
         """Return one run."""
         result: dict[str, Any] = await self._request(
-            "GET", f"/threads/{thread_id}/runs/{run_id}"
+            "GET", _thread_path(thread_id, "runs", run_id)
         )
         return result
 
     async def latest_run(self, thread_id: str) -> dict[str, Any] | None:
         """Return the newest run on a thread, or None."""
         runs = await self._request(
-            "GET", f"/threads/{thread_id}/runs", params={"limit": 1}
+            "GET", _thread_path(thread_id, "runs"), params={"limit": 1}
         )
         return runs[0] if isinstance(runs, list) and runs else None
 
     async def get_state(self, thread_id: str) -> dict[str, Any]:
         """Return the thread's current state (values, tasks, interrupts)."""
         result: dict[str, Any] = await self._request(
-            "GET", f"/threads/{thread_id}/state"
+            "GET", _thread_path(thread_id, "state")
         )
         return result
 
     async def cancel_run(self, thread_id: str, run_id: str) -> bool:
         """Cancel a run; best-effort. Return whether the agent accepted it."""
         try:
-            await self._request("POST", f"/threads/{thread_id}/runs/{run_id}/cancel")
+            await self._request(
+                "POST", _thread_path(thread_id, "runs", run_id, "cancel")
+            )
         except (LoopbackError, httpx.HTTPError):
             logger.warning("headless_cancel_failed", run_id=run_id)
             return False
@@ -402,7 +432,7 @@ class LoopbackClient:
         headers = {"Accept": "text/event-stream", **await self._tokens.headers()}
         async with self._http.stream(
             "GET",
-            f"{self._base}/threads/{thread_id}/runs/{run_id}/stream",
+            self._base + _thread_path(thread_id, "runs", run_id, "stream"),
             headers=headers,
             timeout=None,
         ) as resp:

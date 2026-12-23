@@ -33,12 +33,12 @@ def _resp(status: int, body=None) -> httpx.Response:
 _STATUS = StatusUpdateInput(auth=AUTH, thread_id="t", workflow_status="success")
 
 
-@pytest.fixture()
+@pytest.fixture
 def client():
     return MagicMock(spec=httpx.AsyncClient)
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent(client):
     @asynccontextmanager
     async def fake_agent(_auth, timeout=30):
@@ -48,7 +48,7 @@ def agent(client):
         yield client
 
 
-@pytest.fixture()
+@pytest.fixture
 def activity_info():
     info = MagicMock(workflow_id="wf-1", workflow_run_id="run-1")
     with (
@@ -278,7 +278,8 @@ class TestRunTokens:
             second = await tokens.headers()
         finally:
             patcher.stop()
-        assert first == second and sessions.issued == 1
+        assert first == second
+        assert sessions.issued == 1
         assert first["x-delegation-ticket"] == "ticket-1"
 
     async def test_renews_before_ticket_ttl_and_revokes_old(self):
@@ -320,7 +321,8 @@ class TestRunTokens:
             await tokens.aclose()
         finally:
             patcher.stop()
-        assert sessions.issued == 0 and sessions.revoked == []
+        assert sessions.issued == 0
+        assert sessions.revoked == []
 
     async def test_identity_error_propagates(self):
         tokens, patcher = self._tokens(_Sessions(error=AccessDenied("gone")), _Clock())

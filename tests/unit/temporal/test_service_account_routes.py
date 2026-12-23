@@ -21,7 +21,7 @@ ALICE = Owner(sub="alice-sub", email="alice@example.com", preferred_username="al
 BASE = "/api/schedules/service-accounts"
 
 
-@pytest.fixture()
+@pytest.fixture
 def container():
     c = MagicMock()
     c.authorizer.developer = AsyncMock(return_value=Caller(ALICE, "builders"))
@@ -34,7 +34,7 @@ def container():
     return c
 
 
-@pytest.fixture()
+@pytest.fixture
 def client(container):
     app = FastAPI()
     app.include_router(routes.router)

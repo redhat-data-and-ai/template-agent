@@ -133,6 +133,35 @@ class TestBuildRunBody:
         assert body["input"] == {"messages": []}
         assert body["metadata"] == {"a": 1}
         assert "config" not in body
+        assert "stream_mode" not in body
+
+    def test_command_replaces_input(self):
+        body = build_run_body(command={"resume": {"i1": {"type": "approve"}}})
+        assert body["command"] == {"resume": {"i1": {"type": "approve"}}}
+        assert "input" not in body
+
+    def test_assistant_id_and_stream_mode(self):
+        body = build_run_body(message="hi", assistant_id="other", stream_mode="values")
+        assert body["assistant_id"] == "other"
+        assert body["stream_mode"] == "values"
+
+    def test_empty_stream_mode_list_is_kept(self):
+        body = build_run_body(message="hi", stream_mode=[])
+        assert body["stream_mode"] == []
+
+    def test_config_merged_and_configurable_wins(self):
+        body = build_run_body(
+            message="hi",
+            config={
+                "tags": ["t"],
+                "configurable": {"user_id": "spoofed", "interactive": True, "k": 1},
+            },
+            configurable={"user_id": "u"},
+        )
+        assert body["config"] == {
+            "tags": ["t"],
+            "configurable": {"user_id": "u", "k": 1},
+        }
 
 
 class TestExtractOutput:
@@ -167,7 +196,8 @@ class TestRun:
         assert result.status == "success"
         assert result.output == "final answer"
         assert client.thread_metadata == {"m": 1}
-        assert beats and beats[0] == ("t1", "r1", 0)
+        assert beats
+        assert beats[0] == ("t1", "r1", 0)
         assert client.patched[-1] == {
             "headless_status": "success",
             "headless_run_id": "r1",
@@ -329,6 +359,28 @@ class TestIdempotency:
         await _runner(client).run(_req())
         resume_body = client.started[1]
         assert resume_body["config"] == {"tags": ["headless_resume_of:r1"]}
+        assert resume_body["assistant_id"] == "agent"
+        assert "stream_mode" not in resume_body
+
+    async def test_resume_keeps_assistant_and_stream_mode(self):
+        client = FakeClient(
+            {"r1": ["interrupted"], "r2": ["success"]},
+            {"r1": _interrupt_state("t"), "r2": DONE_STATE},
+        )
+        body = build_run_body(message="hi", assistant_id="other", stream_mode="updates")
+        await _runner(client).run(HeadlessRequest(run_body=body))
+        resume_body = client.started[1]
+        assert resume_body["assistant_id"] == "other"
+        assert resume_body["stream_mode"] == "updates"
+
+    async def test_resume_keeps_empty_stream_mode_list(self):
+        client = FakeClient(
+            {"r1": ["interrupted"], "r2": ["success"]},
+            {"r1": _interrupt_state("t"), "r2": DONE_STATE},
+        )
+        body = build_run_body(message="hi", stream_mode=[])
+        await _runner(client).run(HeadlessRequest(run_body=body))
+        assert client.started[1]["stream_mode"] == []
 
     async def test_409_same_run_raises(self):
         client = FakeClient({"r1": ["interrupted"]}, {"r1": _interrupt_state("t")})
@@ -729,7 +781,8 @@ class TestRecoveryKeepalive:
         beats: list = []
         runner = _runner(client, beats=beats)
         await runner.start(_req(idempotency_key="k1"))
-        assert beats and all(b == ("", "", 0) for b in beats)
+        assert beats
+        assert all(b == ("", "", 0) for b in beats)
 
     async def test_follow_resumes_repeats_last_point(self):
         client = _chain_client({"r3": ["success"]}, {"r3": DONE_STATE})
@@ -759,4 +812,5 @@ class TestRecordNewerRun:
 
         client.latest_run = broken
         await _runner(client).run(_req())
-        assert client.patched and client.patched[-1]["headless_run_id"] == "r1"
+        assert client.patched
+        assert client.patched[-1]["headless_run_id"] == "r1"
