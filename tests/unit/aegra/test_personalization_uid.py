@@ -23,8 +23,18 @@ def _no_request_user():
 
 
 def test_local_uses_run_metadata_when_no_server_user():
+    from deep_agent.src.infrastructure import backend
+
     runtime = _runtime({"metadata": {"user_id": "johnwick"}})
-    assert _personalization_uid(runtime, None) == "johnwick"
+    with patch.object(backend.settings, "ENABLE_AUTH", False):
+        assert _personalization_uid(runtime, None) == "johnwick"
+
+
+def test_auth_on_without_user_ignores_run_metadata():
+    runtime = _runtime({"metadata": {"user_id": "johnwick"}})
+    with _no_request_user() as var:
+        var.get.return_value = None
+        assert _personalization_uid(runtime, None) is None
 
 
 def test_dev_bypass_user_uses_run_metadata():

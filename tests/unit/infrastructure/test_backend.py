@@ -31,6 +31,15 @@ from deep_agent.src.infrastructure.backend import (
 )
 
 
+@pytest.fixture
+def auth_disabled():
+    """Local dev / no-auth deployment: ENABLE_AUTH=false."""
+    from deep_agent.src.infrastructure import backend
+
+    with patch.object(backend.settings, "ENABLE_AUTH", False):
+        yield
+
+
 class TestBasePython:
     def test_returns_string(self):
         result = _base_python()
@@ -130,11 +139,13 @@ class TestSafeNamespaceUser:
         ctx = _make_ctx(server_info=si)
         assert _safe_namespace_user(ctx) == ("asst-1", "user@example.com")
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_returns_only_assistant_id_when_user_is_none(self):
         si = _make_server_info(assistant_id="asst-1", user_identity="")
         ctx = _make_ctx(server_info=si)
         assert _safe_namespace_user(ctx) == ("asst-1",)
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_returns_only_assistant_id_when_user_identity_empty(self):
         si = MagicMock()
         si.assistant_id = "asst-1"
@@ -143,12 +154,14 @@ class TestSafeNamespaceUser:
         ctx = _make_ctx(server_info=si)
         assert _safe_namespace_user(ctx) == ("asst-1",)
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_returns_only_assistant_id_when_server_info_has_no_user_attr(self):
         si = MagicMock(spec=[])
         si.assistant_id = "asst-1"
         ctx = _make_ctx(server_info=si)
         assert _safe_namespace_user(ctx) == ("asst-1",)
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_falls_back_to_config_when_server_info_is_none(self):
         ctx = _make_ctx(
             server_info=None,
@@ -164,10 +177,12 @@ class TestSafeNamespaceUser:
         )
         assert _safe_namespace_user(ctx) == ("cfg-agent", "user@x.com")
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_falls_back_to_default_when_no_server_info_and_no_config(self):
         ctx = _make_ctx(server_info=None, config=None)
         assert _safe_namespace_user(ctx) == ("default",)
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_appends_metadata_user_id_when_no_server_info(self):
         ctx = _make_ctx(
             server_info=None,
@@ -175,6 +190,7 @@ class TestSafeNamespaceUser:
         )
         assert _safe_namespace_user(ctx) == ("cfg-agent", "johnwick")
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_appends_configurable_user_id_when_no_server_info(self):
         ctx = _make_ctx(
             server_info=None,
@@ -211,7 +227,41 @@ class TestSafeNamespaceUser:
         si.user = MagicMock()
         si.user.identity = ""
         ctx = _make_ctx(server_info=si, config={"metadata": {"user_id": "bob"}})
-        assert _safe_namespace_user(ctx) == ("asst-1",)
+        with pytest.raises(PermissionError):
+            _safe_namespace_user(ctx)
+
+    @pytest.mark.parametrize("bag", ["configurable", "metadata"])
+    def test_auth_on_without_user_fails_closed(self, bag):
+        """Auth on but no user on the runtime: never use client run config."""
+        ctx = _make_ctx(server_info=None, config={bag: {"user_id": "bob"}})
+        with pytest.raises(PermissionError):
+            _safe_namespace_user(ctx)
+
+    def test_auth_on_without_user_ignores_bound_header(self):
+        from deep_agent.utils.pylogger import _user_id_var
+
+        ctx = _make_ctx(server_info=None, config={})
+        token = _user_id_var.set("bob")
+        try:
+            with pytest.raises(PermissionError):
+                _safe_namespace_user(ctx)
+        finally:
+            _user_id_var.reset(token)
+
+    def test_dev_bypass_aegra_default_user_id_does_not_beat_header(self):
+        """Aegra setdefaults configurable.user_id to identity; X-User-ID wins."""
+        from deep_agent.utils.pylogger import _user_id_var
+
+        si = _make_server_info(assistant_id="asst-1", user_identity="dev-user")
+        si.user.auth_bypass = True
+        ctx = _make_ctx(
+            server_info=si, config={"configurable": {"user_id": "dev-user"}}
+        )
+        token = _user_id_var.set("alice")
+        try:
+            assert _safe_namespace_user(ctx) == ("asst-1", "alice")
+        finally:
+            _user_id_var.reset(token)
 
     def test_does_not_decode_service_account_token(self):
         """Scheduled runs carry the SA token; the namespace must be the owner's."""
@@ -371,11 +421,13 @@ class TestSafeNamespaceOrg:
         with patch.dict(os.environ, {"STORE_ORG_ID": "acme"}):
             assert _safe_namespace_org(ctx) == ("acme",)
 
-    def test_defaults_when_no_org_configured(self):
+    def test_raises_when_no_org_configured(self):
+        """No silent shared "default" namespace across orgs."""
         ctx = _make_ctx(server_info=None)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("STORE_ORG_ID", None)
-            assert _safe_namespace_org(ctx) == ("default",)
+            with pytest.raises(RuntimeError, match="STORE_ORG_ID"):
+                _safe_namespace_org(ctx)
 
 
 class TestStoreNamespaceFactories:

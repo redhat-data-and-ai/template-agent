@@ -559,10 +559,13 @@ def resolve_memory_user_id(runtime: Any) -> str | None:
     1. Authenticated user (not the dev bypass user): ``memory_user_id`` set
        at auth time (verified ``preferred_username``, else ``sub``), falling
        back to ``identity``. A client-supplied ``user_id`` is ignored.
-    2. Auth bypass (local dev) or no server user: run ``user_id``, then the
-       request-bound ``X-User-ID`` (as Settings REST uses), then ``identity``.
-       The header is never consulted for authenticated users: a direct
-       Aegra caller controls it.
+    2. Auth enabled but no user on the runtime: ``None``. Client-controlled
+       run config and headers are never used as a fallback.
+    3. Auth bypass (local dev) or auth disabled with no server user: run
+       ``user_id``, then the request-bound ``X-User-ID`` (as Settings REST
+       uses), then ``identity``. A run ``user_id`` equal to ``identity`` is
+       Aegra's ``setdefault``, not a choice by the caller, so it doesn't beat
+       the header.
     """
     from deep_agent.utils.pylogger import _user_id_var
 
@@ -579,12 +582,15 @@ def resolve_memory_user_id(runtime: Any) -> str | None:
             )
         return verified
 
+    if user is None and settings.ENABLE_AUTH:
+        return None
+
+    identity = _str_attr(user, "identity") if user is not None else None
+    claimed = _get_user_id_from_runtime(runtime)
+    if claimed == identity:
+        claimed = None
     bound = (_user_id_var.get() or "").strip() or None
-    return (
-        _get_user_id_from_runtime(runtime)
-        or bound
-        or (_str_attr(user, "identity") if user is not None else None)
-    )
+    return claimed or bound or identity
 
 
 def _safe_namespace_user(ctx: Any) -> tuple[str, ...]:
@@ -605,6 +611,9 @@ def _safe_namespace_user(ctx: Any) -> tuple[str, ...]:
     user_part = resolve_memory_user_id(runtime)
     if user_part:
         return (assistant, user_part)
+    if settings.ENABLE_AUTH:
+        # Never fall back to the assistant-wide namespace for per-user data.
+        raise PermissionError("No authenticated user for user-scoped storage")
     return (assistant,)
 
 
@@ -621,12 +630,17 @@ def _safe_namespace_org(ctx: Any) -> tuple[str, ...]:
 
     ``org_id`` comes from the authenticated user (set by the auth handler)
     or the ``STORE_ORG_ID`` env var, never from the client-supplied run
-    ``context``.
+    ``context``. With neither set this raises, so separate orgs can't
+    silently share one namespace.
     """
     user = _runtime_auth_user(_as_runtime(ctx))
     org_id = (_str_attr(user, "org_id") if user is not None else None) or (
-        os.environ.get("STORE_ORG_ID", "").strip() or "default"
+        os.environ.get("STORE_ORG_ID", "").strip()
     )
+    if not org_id:
+        raise RuntimeError(
+            "Org-scoped storage needs org_id on the authenticated user or STORE_ORG_ID"
+        )
     return (org_id,)
 
 
