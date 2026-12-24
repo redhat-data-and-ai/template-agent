@@ -32,7 +32,6 @@ Aegra automatically provides:
 """
 
 import hashlib
-import json
 import os
 import sys
 import time
@@ -152,44 +151,18 @@ async def _ensure_startup() -> None:  # noqa: E402
     _startup_done = True
 
 
-def _resolve_personalization_uid(user: Any, token: str | None) -> str | None:
-    """Extract the user ID the BFF uses for memory preferences.
+def _personalization_uid(runtime: Any, user: Any) -> str | None:
+    """Memory-prefs / Custom Rules owner key — same id as the Store namespace.
 
-    The BFF sends ``X-User-ID: preferred_username`` while the Aegra auth
-    handler sets ``identity`` to the JWT ``sub`` (a UUID). Memory preferences
-    are stored under the BFF value, so the graph builder must resolve the same ID.
+    Delegates to :func:`resolve_memory_user_id`: the verified auth-time
+    username when authenticated (client run config and ``X-User-ID`` are
+    ignored); under the local auth bypass, the run ``user_id`` or bound
+    ``X-User-ID`` ahead of the dev identity, matching Settings REST.
     """
-    if not token:
-        return None
-    try:
-        import base64
+    from deep_agent.src.infrastructure.backend import resolve_memory_user_id
 
-        payload_b64 = token.split(".")[1]
-        payload_b64 += "=" * (-len(payload_b64) % 4)
-        claims = json.loads(base64.urlsafe_b64decode(payload_b64))
-        return (
-            claims.get("preferred_username")
-            or claims.get("sub")
-            or getattr(user, "identity", None)
-        )
-    except Exception:
-        return None
-
-
-def _personalization_uid(runtime: Any, user: Any, token: str | None) -> str | None:
-    """Resolve memory-prefs user id: JWT (prod), then run metadata, then identity.
-
-    Local Aegra has no JWT. The BFF still puts the session username on the
-    run as ``config.metadata.user_id`` (same value as ``X-User-ID``).
-    """
-    from deep_agent.src.infrastructure.backend import _get_user_id_from_runtime
-    from deep_agent.utils.pylogger import _user_id_var
-
-    return (
-        _resolve_personalization_uid(user, token)
-        or _get_user_id_from_runtime(runtime)
-        or _user_id_var.get()
-        or (getattr(user, "identity", None) if user else None)
+    return resolve_memory_user_id(runtime) or (
+        getattr(user, "identity", None) if user else None
     )
 
 
@@ -310,10 +283,9 @@ async def agent(runtime: ServerRuntime) -> Any:
     tool_names = orchestrator_cfg.get("tools")
     mcp_server_names = orchestrator_cfg.get("mcps", [])
 
-    # Resolve the personalization user ID to match what the BFF proxy
-    # sends as X-User-ID (preferred_username from JWT, not sub UUID).
-    # Local has no JWT — use run metadata / request context instead.
-    personalization_uid = _personalization_uid(runtime, user, sso_token)
+    # Same owner key as Settings REST and the Store namespace: the verified
+    # username when authenticated, never client-supplied run config.
+    personalization_uid = _personalization_uid(runtime, user)
 
     from deep_agent.src.infrastructure.middleware import set_user_info
 

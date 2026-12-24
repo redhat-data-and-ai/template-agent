@@ -199,6 +199,9 @@ def _build_dev_user() -> dict[str, Any]:
         "email": "dev@localhost",
         "encrypted_id": encrypt_user_id(DEV_USER_ID),
         "ldap_role": None,
+        # Dev bypass only: lets the Store namespace honour the BFF's run
+        # ``user_id`` for local multi-user testing. Never set for real users.
+        "auth_bypass": True,
     }
 
 
@@ -408,4 +411,8 @@ def _make_user(
         "access_token": access_token,
         "refresh_token": refresh_token,
         "encrypted_id": encrypt_user_id(uid),
+        # Verified owner key for Store memories / prefs / rules, fixed at auth
+        # time so run code never has to trust client config or re-decode the
+        # (possibly service-account) access token.
+        "memory_user_id": str(payload.get("preferred_username") or uid or "").strip(),
     }
