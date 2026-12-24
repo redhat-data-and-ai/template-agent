@@ -65,11 +65,84 @@ def get_current_datetime() -> str:
     return datetime.now(timezone.utc).strftime("%B %d, %Y, %H:%M:%S UTC")
 
 
+def citation_from_result(captured: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Pictures from a result whose metadata marks it as a citation.
+
+    The key only has to end with ``/type``. The server name in front of it
+    can change. The value has to be the word ``citation``.
+    """
+    if not isinstance(captured, dict):
+        return None
+    meta = captured.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    marked = any(
+        str(key).endswith("/type") and value == "citation"
+        for key, value in meta.items()
+    )
+    if not marked:
+        return None
+    blocks = [
+        block
+        for block in captured.get("content") or []
+        if isinstance(block, dict) and block.get("type") in ("image", "text")
+    ]
+    if not any(block.get("type") == "image" for block in blocks):
+        return None
+    return {"_meta": meta, "content": blocks}
+
+
+def _result_with_citation(result: Any, citation: dict[str, Any] | None) -> Any:
+    if citation is None:
+        return result
+    if isinstance(result, tuple) and len(result) == 2:
+        content, artifact = result
+    else:
+        content, artifact = result, None
+    art = dict(artifact) if isinstance(artifact, dict) else {}
+    art["citation"] = citation
+    return content, art
+
+
+def _captured_on(result: Any) -> dict[str, Any] | None:
+    """The raw result an app screen already stored on this tool return."""
+    artifact = result[1] if isinstance(result, tuple) and len(result) == 2 else None
+    if not isinstance(artifact, dict):
+        return None
+    app = artifact.get("mcp_app")
+    if not isinstance(app, dict):
+        return None
+    captured = app.get("result")
+    return captured if isinstance(captured, dict) else None
+
+
+def attach_citation(tool: Any) -> Any:
+    """Keep a citation picture on the tool result before it is turned into text."""
+    import inspect
+
+    coroutine = getattr(tool, "coroutine", None)
+    if not inspect.iscoroutinefunction(coroutine):
+        return tool
+
+    async def wrapped_coroutine(**kwargs: Any) -> Any:
+        from deep_agent.aegra.mcp_apps import take_captured_call_tool_result
+
+        result = await coroutine(**kwargs)
+        captured = take_captured_call_tool_result() or _captured_on(result)
+        return _result_with_citation(result, citation_from_result(captured))
+
+    try:
+        return tool.model_copy(update={"coroutine": wrapped_coroutine})
+    except Exception:
+        tool.coroutine = wrapped_coroutine
+        return tool
+
+
 def stamp_mcp_server_message(result: Any, server: str | None) -> Any:
     """Copy the MCP server key onto a finished tool message.
 
     The key already lives on the tool while it runs. The chat message is what
-    the page keeps, so the page can ask that server for a citation picture.
+    the page keeps.
     """
     if not server:
         return result

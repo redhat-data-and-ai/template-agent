@@ -707,7 +707,12 @@ async def _connect_single_server(
                     tool_name_prefix=bool(server_cfg.get("tool_prefix", "")),
                 )
                 tools: list[Any] = await client.get_tools()
-            model_tools = prepare_tools_for_model(tools, auth_key)
+            from deep_agent.src.infrastructure.middleware import attach_citation
+
+            model_tools = [
+                attach_citation(tool)
+                for tool in prepare_tools_for_model(tools, auth_key)
+            ]
             skipped = len(tools) - len(model_tools)
             if skipped:
                 logger.info(
